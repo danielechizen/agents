@@ -55,6 +55,7 @@ export function fromChannelRedirectForm(
     entryInboxId: f.entryInboxId ? intFieldOr(f.entryInboxId, 0) || null : null,
     widgetInboxId: f.widgetInboxId,
     redirectMessage: f.redirectMessage,
+    linkButtonLabel: f.linkButtonLabel,
     ...delay("resend", f.resendDelayValue, f.resendDelayUnit),
     maxResends: inRange(
       intFieldOr(f.maxResends, D.maxResends),

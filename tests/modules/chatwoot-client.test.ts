@@ -270,6 +270,36 @@ describe("ChatwootClient", () => {
     }
   });
 
+  test("sendCtaUrlButton is a URL button and the body does not carry the link", async () => {
+    const { fetchImpl, calls } = stub(200, { id: 1 });
+    const client = await createChatwootClient(baseConfig, {
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    const link = "https://chat.example.com/#cw_redirect=tok-123&cw_open=1";
+    await client.sendCtaUrlButton(42, {
+      body: "Fale com a gente por aqui:",
+      label: "Abrir",
+      url: link,
+      sendId: "abc-123",
+    });
+    const posted = calls[0]?.body as {
+      content?: string;
+      content_attributes?: {
+        fazer_ai_send_id?: string;
+        whatsapp_cta_url?: { display_text?: string; url?: string };
+      };
+    };
+    expect(posted.content).toBe("Fale com a gente por aqui:");
+    expect(posted.content).not.toContain("http");
+    expect(posted.content).not.toContain("tok-123");
+    expect(posted.content_attributes?.fazer_ai_send_id).toBe("abc-123");
+    expect(posted.content_attributes?.whatsapp_cta_url).toEqual({
+      display_text: "Abrir",
+      url: link,
+    });
+  });
+
   test("sendTemplate and sendFileAttachment name the send", async () => {
     const bodies: unknown[] = [];
     const fetchImpl = (async (_u: string, init?: RequestInit) => {

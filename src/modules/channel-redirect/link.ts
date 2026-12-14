@@ -93,3 +93,13 @@ export function buildWidgetUrl(p: WidgetLink): string {
   url.hash = frag.toString();
   return url.toString();
 }
+
+// The per-lead part of a redirect link: the fragment
+// (`#cw_redirect=<token>&cw_open=1`, or without `cw_open` when the widget stays
+// closed). An approved template keeps the website address fixed and appends
+// this. A button that drops the hash leaves the token off the page; the token
+// stays in the fragment.
+export function redirectTemplateUrlSuffix(url: string): string {
+  const hash = new URL(url).hash;
+  return hash.length > 1 ? hash : url;
+}

@@ -737,6 +737,7 @@ function toChannelRedirectForm(
     entryInboxId: cfg.entryInboxId === null ? "" : String(cfg.entryInboxId),
     widgetInboxId: cfg.widgetInboxId,
     redirectMessage: cfg.redirectMessage,
+    linkButtonLabel: cfg.linkButtonLabel,
     resendDelayValue: String(cfg.resendDelayValue),
     resendDelayUnit: cfg.resendDelayUnit,
     maxResends: String(cfg.maxResends),

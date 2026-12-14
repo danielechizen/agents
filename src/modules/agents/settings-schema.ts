@@ -689,7 +689,8 @@ const channelRedirectShape = z.looseObject({
   widgetInboxId: chatwootId().describe(
     "the widget chatwootInboxId; set via the console",
   ),
-  redirectMessage: z.string().optional().describe("must carry {link}"),
+  redirectMessage: z.string().optional().describe("{link} is removed"),
+  linkButtonLabel: z.string().optional().describe("max 20"),
   resendDelayValue: delayValue(),
   resendDelayUnit: oneOf(REDIRECT_DELAY_UNITS).optional(),
   maxResends: ranged(CHANNEL_REDIRECT_RANGES.maxResends).optional(),
@@ -705,7 +706,7 @@ const channelRedirectShape = z.looseObject({
   waFollowupEnabled: z.boolean().optional(),
   waFollowupDelayValue: delayValue(),
   waFollowupDelayUnit: oneOf(REDIRECT_DELAY_UNITS).optional(),
-  waFollowupMessage: z.string().optional().describe("must carry {link}"),
+  waFollowupMessage: z.string().optional().describe("{link} is removed"),
   closingEnabled: z.boolean().optional(),
   closingDelayValue: delayValue(),
   closingDelayUnit: oneOf(REDIRECT_DELAY_UNITS).optional(),

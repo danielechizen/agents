@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  redirectButtonDelivery,
+  withRedirectUrlSuffix,
+} from "@/modules/channel-redirect/gate";
+import {
   buildWidgetUrl,
   classifyWidgetHealth,
   normalizeWebsiteUrl,
+  redirectTemplateUrlSuffix,
 } from "@/modules/channel-redirect/link";
 import {
   CHANNEL_REDIRECT_DEFAULTS,
@@ -165,6 +170,76 @@ describe("buildWidgetUrl", () => {
     });
     expect(url.startsWith("https://cliente.com/atendimento#")).toBe(true);
     expect(parseFrag(url).get("cw_redirect")).toBe("tok_4");
+  });
+
+  test("the template suffix is the fragment, and nothing else is added to it", () => {
+    const url = buildWidgetUrl({
+      websiteUrl: "https://cliente.com/atendimento",
+      token: "tok_abc123",
+      open: true,
+    });
+    expect(redirectTemplateUrlSuffix(url)).toBe(
+      "#cw_redirect=tok_abc123&cw_open=1",
+    );
+    const closed = buildWidgetUrl({
+      websiteUrl: "https://cliente.com/atendimento",
+      token: "tok_abc123",
+      open: false,
+    });
+    expect(redirectTemplateUrlSuffix(closed)).toBe("#cw_redirect=tok_abc123");
+  });
+});
+
+describe("redirect button delivery", () => {
+  const url = buildWidgetUrl({
+    websiteUrl: "https://cliente.com/atendimento",
+    token: "tok_abc123",
+    open: true,
+  });
+
+  test("the send is a URL button, and the body does not carry the link", () => {
+    const delivery = redirectButtonDelivery(
+      "Fale com a gente por aqui: {link}",
+      url,
+      "Abrir",
+    );
+    expect(delivery.label).toBe("Abrir");
+    expect(delivery.url).toBe(url);
+    expect(delivery.body).toBe("Fale com a gente por aqui:");
+    expect(delivery.body).not.toContain("http");
+    expect(delivery.body).not.toContain("tok_abc123");
+    expect(delivery.body).not.toContain("{link}");
+    const frag = new URLSearchParams(new URL(delivery.url).hash.slice(1));
+    expect([...frag.keys()].sort()).toEqual(["cw_open", "cw_redirect"]);
+  });
+
+  test("a message that is only the placeholder still has a body", () => {
+    expect(redirectButtonDelivery("{link}", url, "  ").body).toBe(
+      "Toque no botão para continuar.",
+    );
+    expect(redirectButtonDelivery("{link}", url, "  ").label).toBe("Abrir");
+  });
+
+  test("the template button parameter is the fragment, not the address in the body", () => {
+    const payload = withRedirectUrlSuffix(
+      {
+        content: "Volte ao chat.",
+        name: "volta_site",
+        category: "UTILITY",
+        language: "pt_BR",
+        processedParams: {
+          body: { "1": "Cliente" },
+          buttons: [{ type: "static" }, { type: "url", parameter: "exemplo" }],
+        },
+      },
+      url,
+    );
+    expect(payload.content).toBe("Volte ao chat.");
+    expect(payload.content).not.toContain("tok_abc123");
+    expect(payload.processedParams.buttons).toEqual([
+      { type: "static" },
+      { type: "url", parameter: "#cw_redirect=tok_abc123&cw_open=1" },
+    ]);
   });
 });
 

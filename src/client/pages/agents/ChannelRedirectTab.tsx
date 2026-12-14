@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   FormField,
+  Input,
   NumberInput,
   Select,
   Switch,
@@ -14,7 +15,10 @@ import {
   CHANNEL_REDIRECT_RANGES,
   delayRange,
 } from "@/modules/agents/number-ranges";
-import type { RedirectDelayUnit } from "@/modules/channel-redirect/service";
+import {
+  REDIRECT_BUTTON_LABEL_MAX,
+  type RedirectDelayUnit,
+} from "@/modules/channel-redirect/service";
 import { FieldSize } from "./CallFloor";
 import { Section, SectionNav } from "./SectionNav";
 import { TabActionBar } from "./TabActionBar";
@@ -27,6 +31,7 @@ export interface ChannelRedirectFormState {
   entryInboxId: string; // chatwootInboxId as string; "" = none
   widgetInboxId: number | null; // chatwootInboxId of the picked web-widget inbox; null = none
   redirectMessage: string;
+  linkButtonLabel: string;
   resendDelayValue: string; // numeric held as string; unit picks the meaning
   resendDelayUnit: RedirectDelayUnit;
   maxResends: string;
@@ -119,10 +124,6 @@ type InboxesData = Awaited<
   ReturnType<typeof api.api.v1.chatwoot.inboxes.get>
 >["data"];
 type Inbox = NonNullable<InboxesData>["inboxes"][number];
-
-// The redirect message must carry this placeholder — the per-lead website-chat link is interpolated
-// into it at send time. Kept as a value (not a JSX literal) so it can be shown inline.
-const LINK_TOKEN = "{link}";
 
 function isWhatsappInbox(channelType: string | null | undefined): boolean {
   return !!channelType && channelType.toLowerCase().includes("whatsapp");
@@ -224,12 +225,6 @@ export function ChannelRedirectTab({
   const entryNotBound = !!selectedEntry && !boundToThis(selectedEntry);
   const widgetNotBound = !!selectedWidget && !boundToThis(selectedWidget);
 
-  const missingLink = cr.enabled && !cr.redirectMessage.includes(LINK_TOKEN);
-  // The WhatsApp follow-up re-sends the link, so its message must carry {link} too (when enabled).
-  const waMissingLink =
-    cr.enabled &&
-    cr.waFollowupEnabled &&
-    !cr.waFollowupMessage.includes(LINK_TOKEN);
   // Item 4: redirect is on but an inbox is missing → it can't run. A warning, not a hard block: the
   // runtime already no-ops without both inboxes, and the operator may be mid-configuration.
   const missingInbox =
@@ -308,7 +303,7 @@ export function ChannelRedirectTab({
                 <p className="text-text-muted mt-1 text-sm">
                   {t(
                     "editor.channelRedirect.intro",
-                    "Receive the lead on WhatsApp, reply with an automatic link that sends them to your website chat, and handle the conversation there, with no per-message WhatsApp cost.",
+                    "Receive the lead on WhatsApp, reply with a button that opens your website chat, and handle the conversation there, with no per-message WhatsApp cost.",
                   )}
                 </p>
               </div>
@@ -509,9 +504,28 @@ export function ChannelRedirectTab({
             )}
             description={t(
               "editor.channelRedirect.step3Desc",
-              "The automatic reply sent on WhatsApp with the link to the website chat.",
+              "The automatic reply sent on WhatsApp. The chat link is a button under this text.",
             )}
           >
+            <FormField
+              label={t(
+                "editor.channelRedirect.linkButtonLabel",
+                "Button label",
+              )}
+              description={t(
+                "editor.channelRedirect.linkButtonLabelHint",
+                "The WhatsApp button that opens the chat. Up to {{max}} characters.",
+                { max: REDIRECT_BUTTON_LABEL_MAX },
+              )}
+            >
+              <Input
+                value={cr.linkButtonLabel}
+                maxLength={REDIRECT_BUTTON_LABEL_MAX}
+                onChange={(e) =>
+                  setCr({ ...cr, linkButtonLabel: e.target.value })
+                }
+              />
+            </FormField>
             <FormField
               label={t(
                 "editor.channelRedirect.redirectMessage",
@@ -519,8 +533,7 @@ export function ChannelRedirectTab({
               )}
               description={t(
                 "editor.channelRedirect.redirectMessageHint",
-                "Must contain {{token}}: the per-lead chat link is interpolated there.",
-                { token: LINK_TOKEN },
+                "Short text above the button. The chat link is the button. Any {link} left in the text is removed before sending.",
               )}
             >
               <Textarea
@@ -529,18 +542,8 @@ export function ChannelRedirectTab({
                 onChange={(e) =>
                   setCr({ ...cr, redirectMessage: e.target.value })
                 }
-                error={missingLink}
               />
             </FormField>
-            {missingLink && (
-              <p className="text-error text-xs">
-                {t(
-                  "editor.channelRedirect.redirectMessageMissingLink",
-                  "The message is missing {{token}}, so the lead won't get the chat link.",
-                  { token: LINK_TOKEN },
-                )}
-              </p>
-            )}
             <div className="flex flex-col gap-1.5">
               <SwitchField
                 checked={cr.openWidget}
@@ -705,8 +708,7 @@ export function ChannelRedirectTab({
                     )}
                     description={t(
                       "editor.channelRedirect.waFollowupMessageHint",
-                      "Fixed message sent on WhatsApp, like the redirect message. Must contain {{token}}: the chat link is interpolated there.",
-                      { token: LINK_TOKEN },
+                      "Short text above the button, like the redirect message. The chat link is the button.",
                     )}
                   >
                     <Textarea
@@ -715,18 +717,8 @@ export function ChannelRedirectTab({
                       onChange={(e) =>
                         setCr({ ...cr, waFollowupMessage: e.target.value })
                       }
-                      error={waMissingLink}
                     />
                   </FormField>
-                  {waMissingLink && (
-                    <p className="text-error text-xs">
-                      {t(
-                        "editor.channelRedirect.waFollowupMissingLink",
-                        "The message is missing {{token}}, so the lead won't get the chat link.",
-                        { token: LINK_TOKEN },
-                      )}
-                    </p>
-                  )}
                 </div>
               )}
             </div>
@@ -786,7 +778,7 @@ export function ChannelRedirectTab({
             <p className="text-text-muted text-xs">
               {t(
                 "editor.channelRedirect.serviceWindowNote",
-                "WhatsApp messages sent outside the 24h window use the template set in Behavior → WhatsApp 24h window.",
+                "Inside the 24h window the reply is a URL button. Outside it, set an approved template with one dynamic URL button under Behavior, WhatsApp 24h window.",
               )}
             </p>
           </Section>
@@ -798,7 +790,6 @@ export function ChannelRedirectTab({
         saving={saving}
         onSave={onSave}
         onDiscard={onDiscard}
-        saveDisabled={missingLink || waMissingLink}
         onOpenPlayground={onOpenPlayground}
       />
     </div>

@@ -4210,7 +4210,39 @@ async function maybeConsumeCommandOrGate(params: {
         clonedMessage: n.message?.content ?? null,
         now: new Date(),
         base,
-        send: postPublicMessage,
+        send: async (message) => {
+          // NOTE: The same two checks as postPublicMessage. A conversation taken over
+          // mid-flight, or an agent switched off, must not spend the one-shot.
+          try {
+            const client = await personaClient();
+            if (!(await stillOurs())) {
+              logger.info(
+                "chatwoot: public message withheld (conv=%s) — the conversation is no longer the bot's",
+                String(conversationId),
+              );
+              return false;
+            }
+            if (
+              ctx.agentId !== null &&
+              !(await agentStillSpeaks(tenantId, ctx.agentId, base))
+            ) {
+              logger.info(
+                "chatwoot: public message withheld (conv=%s) — the agent was switched off or flipped to monitoring",
+                String(conversationId),
+              );
+              return false;
+            }
+            await client.sendCtaUrlButton(conversationId, message);
+            return true;
+          } catch (err) {
+            logger.warn(
+              "chatwoot: public message not sent (conv=%s): %s",
+              String(conversationId),
+              errMsg(err),
+            );
+            return false;
+          }
+        },
       });
       if (outcome !== "misconfigured") return true;
     }

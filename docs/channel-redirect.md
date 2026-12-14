@@ -15,7 +15,8 @@ created and wired **manually** in Chatwoot, then selected in the tab (see setup 
 Lead → [WhatsApp entry inbox] → webhook: redirect gate (NO AI)
    │  • sets the contact identifier (fzwa:<chatwootContactId>)
    │  • mints a single-use token on Chatwoot (carries {identifier, cloned message}, fixed 24h TTL)
-   │  • replies with the fixed redirectMessage, {link} = <website_url>#cw_redirect=<token>&cw_open=1
+   │  • replies with a CTA URL button (label, default Abrir). The body is redirectMessage
+   │    with {link} removed. The button URL is <website_url>#cw_redirect=<token>&cw_open=1
    │  • records redirectSentAt/redirectCount (one-shot + cooldown)
    ▼
 Lead clicks → customer site (website_url) → patched widget SDK reads #cw_redirect
@@ -129,8 +130,9 @@ webhook reaches the gate).
 2. Open the agent → **Redirect** tab → enable it, then:
    - **Entry (WhatsApp):** pick the official WhatsApp inbox (the paid one).
    - **Website chat:** pick the web-widget inbox you created in step 1.
-   - **Redirect message:** the fixed WhatsApp auto-reply; it **must** contain `{link}` (the per-lead link
-     is interpolated there).
+   - **Button label:** the WhatsApp button (default `Abrir`, at most 20 characters).
+   - **Redirect message:** the short text above the button. The address is the button, not the text.
+     A `{link}` left in a message saved earlier is removed before sending.
    - **Resend interval / max resends:** a value + unit picker (the re-send cooldown only; the link itself has a fixed 24h TTL).
    - **Follow-up:** the cross-channel chase (chat → WhatsApp → closing), on by default with a short
      cadence (15 min in the chat, 60 min on WhatsApp) and a value + unit picker per stage.
@@ -166,6 +168,19 @@ The widget patch and the two endpoints live in the fazer.ai Chatwoot fork (not t
 
 ## Caveats
 
+- **The in-window send is a CTA URL button**, posted on the same messages create the WhatsApp channel
+  already delivers (`content` = body, `content_attributes.whatsapp_cta_url` = `{ display_text, url }`).
+  The fork's `Whatsapp::Providers::WhatsappCloudService#send_message` does not map that key: it posts
+  `content` as text, and `input_select` as reply or list buttons, never `interactive.type = cta_url`.
+  Until that sender grows the branch, WhatsApp receives the body and not the sheet. Reply buttons are
+  not used: a reply button posts a message back, it does not open the in-app sheet.
+- **Outside the 24h window** the WhatsApp follow-up uses the service-window template for kind
+  `channel_redirect` (or the agent's default). The dynamic URL button's parameter is the fragment
+  `#cw_redirect=<token>&cw_open=1` (without `cw_open` when the widget stays closed). The approved
+  template's URL is the website address plus one dynamic suffix. A payload that already has a URL
+  button keeps that button's position; one that has none gains a single URL parameter, and a template
+  that is not a dynamic URL button is rejected by WhatsApp for the parameter count. A button that
+  drops the hash leaves the token off the page; the token is not moved onto the path.
 - The **WhatsApp entry inbox is not hard-checked** to be `whatsapp_cloud` at runtime — the gate keys only
   on the selected inbox id + `enabled`. The editor warns when the selected entry channel has no
   per-message cost (redirecting it saves nothing).

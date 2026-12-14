@@ -15,6 +15,12 @@ export const CHATWOOT_AUTH_HEADER = "api-access-token";
 // Chatwoot's own keys (`in_reply_to`, `is_reaction`) and with the operator's own automations.
 export const CHATWOOT_SEND_ID_KEY = "fazer_ai_send_id";
 
+// A session-message CTA URL button (`display_text` + `url`), the shape WhatsApp's
+// in-app sheet reads. The fork's cloud sender does not map this key: it posts
+// `content` as text, and `input_select` as reply or list buttons, never
+// `interactive.type = cta_url`.
+export const CHATWOOT_CTA_URL_KEY = "whatsapp_cta_url";
+
 // The name a create carries when its caller did not give one. Every message the engine creates on
 // the bot token carries SOME name, so a message from the managed bot without one is a message the
 // engine did not send (`foreignBotMessageOf`).

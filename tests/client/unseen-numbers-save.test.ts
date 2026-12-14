@@ -67,6 +67,7 @@ const form = (over: Partial<ChannelRedirectFormState>) =>
     entryInboxId: "",
     widgetInboxId: null,
     redirectMessage: "{link}",
+    linkButtonLabel: "Abrir",
     resendDelayValue: "2",
     resendDelayUnit: "hours",
     maxResends: "1",

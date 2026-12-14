@@ -14,6 +14,7 @@ const CREATES = [
   "sendAudioMessage",
   "sendFileAttachment",
   "sendTemplate",
+  "sendCtaUrlButton",
 ] as const satisfies readonly (keyof ChatwootClient)[];
 
 // A turn that sends more than this is a runaway, and the line it is written on is bounded.
