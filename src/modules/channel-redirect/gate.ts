@@ -6,9 +6,16 @@ import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { clipText } from "@/lib/text";
 import { ChatwootApiError } from "@/modules/chatwoot/client";
 import { loadChatwootClient } from "@/modules/chatwoot/instance";
-import { buildWidgetUrl, normalizeWebsiteUrl } from "./link";
+import type { TemplatePayload } from "@/modules/service-window/service";
 import {
+  buildWidgetUrl,
+  normalizeWebsiteUrl,
+  redirectTemplateUrlSuffix,
+} from "./link";
+import {
+  CHANNEL_REDIRECT_DEFAULTS,
   type ChannelRedirectConfig,
+  clampButtonLabel,
   REDIRECT_LINK_TTL_SECONDS,
   shouldSendRedirect,
 } from "./service";
@@ -175,13 +182,73 @@ export async function resolveRedirectLink(
   }
 }
 
-// Interpolate the per-lead link into a message template: replace every `{link}` (or append if the
-// template lacks the placeholder). Shared by the gate (redirectMessage) and the follow-up
-// (waFollowupMessage).
+// Interpolate the per-lead link into a message the operator reads (the private note left when a
+// follow-up cannot be delivered). The customer-facing send is a URL button; `{link}` does not stay
+// in that body.
 export function interpolateLink(template: string, url: string): string {
   return template.includes("{link}")
     ? template.replaceAll("{link}", url)
     : `${template} ${url}`;
+}
+
+const LINK_PLACEHOLDER = "{link}";
+
+// WhatsApp refuses a CTA whose body is empty. A stored message that is only the
+// placeholder still needs a sentence above the button.
+export const REDIRECT_BUTTON_BODY_FALLBACK = "Toque no botão para continuar.";
+
+export function redirectButtonBody(template: string): string {
+  const stripped = template
+    .replaceAll(LINK_PLACEHOLDER, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .trim();
+  return stripped.length > 0 ? stripped : REDIRECT_BUTTON_BODY_FALLBACK;
+}
+
+export function redirectButtonLabel(raw: string): string {
+  return clampButtonLabel(raw, CHANNEL_REDIRECT_DEFAULTS.linkButtonLabel);
+}
+
+// What the customer receives inside the 24h window: short body, a URL button, the
+// link from `buildWidgetUrl` on the button.
+export interface RedirectButtonSend {
+  body: string;
+  label: string;
+  url: string;
+}
+
+export function redirectButtonDelivery(
+  template: string,
+  url: string,
+  label: string,
+): RedirectButtonSend {
+  return {
+    body: redirectButtonBody(template),
+    label: redirectButtonLabel(label),
+    url,
+  };
+}
+
+// The out-of-window template's dynamic URL button carries the fragment. A payload
+// that already names a URL button keeps that button's position and takes this
+// suffix; one that names none gains a single URL button, which the approved
+// template has to be or WhatsApp rejects the parameter count.
+export function withRedirectUrlSuffix(
+  payload: TemplatePayload,
+  url: string,
+): TemplatePayload {
+  const suffix = redirectTemplateUrlSuffix(url);
+  const buttons = payload.processedParams.buttons ?? [];
+  const next = buttons.some((b) => b.type === "url")
+    ? buttons.map((b) =>
+        b.type === "url" ? { type: "url", parameter: suffix } : b,
+      )
+    : [...buttons, { type: "url", parameter: suffix }];
+  return {
+    ...payload,
+    processedParams: { ...payload.processedParams, buttons: next },
+  };
 }
 
 export interface RunRedirectGateParams {
@@ -202,10 +269,10 @@ export interface RunRedirectGateParams {
   clonedMessage: string | null;
   now: Date;
   base: PrismaClient;
-  // Sends a message as the persona bot (the webhook's public post). Reused so the reply is attributed
-  // to the bot. Returns whether it actually left: the caller's send can decline (a conversation taken
-  // over mid-flight) or fail, and the watermark below is what makes that difference permanent.
-  send: (text: string) => Promise<boolean>;
+  // Sends the URL button as the persona bot (the webhook's public post). Returns whether it
+  // actually left: the caller's send can decline (a conversation taken over mid-flight) or fail,
+  // and the watermark below is what makes that difference permanent.
+  send: (message: RedirectButtonSend) => Promise<boolean>;
 }
 
 export async function runRedirectGate(
@@ -256,7 +323,11 @@ export async function runRedirectGate(
   // The stamp belongs to the DELIVERY, not to the attempt. `redirectSentAt` closes the one-shot and
   // `redirectCount` spends one of `maxResends`, so stamping a link nobody received costs the lead the
   // link outright — permanently at the default maxResends of 0.
-  if (!(await p.send(interpolateLink(cfg.redirectMessage, url)))) {
+  if (
+    !(await p.send(
+      redirectButtonDelivery(cfg.redirectMessage, url, cfg.linkButtonLabel),
+    ))
+  ) {
     logger.info(
       "channel-redirect: link withheld, watermark untouched (conv=%s)",
       String(p.conversationId),

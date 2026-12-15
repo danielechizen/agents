@@ -40,7 +40,12 @@ import {
   type TemplateOccasion,
 } from "@/modules/service-window/service";
 import { episodeOriginQuery, episodeTestActivatedAt } from "./episode";
-import { interpolateLink, resolveRedirectLink } from "./gate";
+import {
+  interpolateLink,
+  redirectButtonDelivery,
+  resolveRedirectLink,
+  withRedirectUrlSuffix,
+} from "./gate";
 import {
   type ChannelRedirectConfig,
   REDIRECT_LINK_TTL_SECONDS,
@@ -401,11 +406,12 @@ export interface SendWhatsAppFollowUpParams {
   now: Date;
 }
 
-// Stage 2: re-send the redirect LINK on the WhatsApp sibling as a FIXED message (cfg.waFollowupMessage),
+// Stage 2: re-send the redirect link on the WhatsApp sibling as a FIXED message (cfg.waFollowupMessage),
 // NOT an AI nudge — the lead may have left the chat, so this fixed link is what pulls them back. Re-mints
 // the token (a fresh, valid link) and posts via the persona bot, honoring the 24h window on official
-// WhatsApp: free-form inside (and on no-window channels like baileys), a template outside if configured,
-// else a private note (the lead's next WhatsApp message re-triggers the gate, which re-sends the link).
+// WhatsApp: a CTA URL button inside (and on no-window channels like baileys), a template whose dynamic
+// URL suffix is the fragment outside if configured, else a private note (the lead's next WhatsApp
+// message re-triggers the gate, which re-sends the link).
 export async function sendWhatsAppFollowUp(
   p: SendWhatsAppFollowUpParams,
 ): Promise<WhatsAppFollowUpOutcome> {
@@ -431,7 +437,12 @@ export async function sendWhatsAppFollowUp(
     base: p.base,
   });
   if (url === null) return "misconfigured";
-  const text = interpolateLink(p.cfg.waFollowupMessage, url);
+  const delivery = redirectButtonDelivery(
+    p.cfg.waFollowupMessage,
+    url,
+    p.cfg.linkButtonLabel,
+  );
+  const noteText = interpolateLink(p.cfg.waFollowupMessage, url);
 
   const bot = await loadAgentBot(p.tenantId, p.instanceId, p.agentId, p.base);
   const client = await loadChatwootClient(p.tenantId, p.instanceId, {
@@ -494,7 +505,10 @@ export async function sendWhatsAppFollowUp(
     );
     if (payload) {
       const sent = await withinLimit(async () => {
-        await client.sendTemplate(sibling.chatwootConversationId, payload);
+        await client.sendTemplate(
+          sibling.chatwootConversationId,
+          withRedirectUrlSuffix(payload, url),
+        );
       });
       return outcomeOf(sent);
     }
@@ -502,7 +516,7 @@ export async function sendWhatsAppFollowUp(
     // free-form send).
   }
   if (mode !== "freeform") {
-    await client.sendMessage(sibling.chatwootConversationId, text, {
+    await client.sendMessage(sibling.chatwootConversationId, noteText, {
       private: true,
     });
     emitWindowNote(
@@ -522,9 +536,7 @@ export async function sendWhatsAppFollowUp(
     return "sent";
   }
   const sent = await withinLimit(async () => {
-    await client.sendMessage(sibling.chatwootConversationId, text, {
-      private: false,
-    });
+    await client.sendCtaUrlButton(sibling.chatwootConversationId, delivery);
   });
   return outcomeOf(sent);
 }

@@ -66,6 +66,18 @@ describe("a muted Chatwoot client", () => {
     expect(calls).toEqual([]);
   });
 
+  test("refuses a CTA URL button, which posts to the same endpoint", async () => {
+    const { c, calls } = client(true);
+    await expect(
+      c.sendCtaUrlButton(9, {
+        body: "oi",
+        label: "Abrir",
+        url: "https://chat.example/#cw_redirect=t",
+      }),
+    ).rejects.toBeInstanceOf(ChatwootMutedError);
+    expect(calls).toEqual([]);
+  });
+
   test("refuses a template, which posts to the same endpoint by another name", async () => {
     const { c } = client(true);
     await expect(

@@ -1340,6 +1340,22 @@ describe.skipIf(!dbUp)("a ladder retired while claimed", () => {
       expect(sent[0]?.template_params?.processed_params.body).toEqual({
         cliente: "Cliente",
       });
+      const postedMessage = sent[0] as {
+        content?: string;
+        template_params?: {
+          processed_params: {
+            buttons?: Array<{ type: string; parameter?: string }>;
+          };
+        };
+      };
+      expect(postedMessage.content).not.toContain("tok-1");
+      expect(postedMessage.content).not.toContain("http");
+      expect(postedMessage.template_params?.processed_params.buttons).toEqual([
+        {
+          type: "url",
+          parameter: "#cw_redirect=tok-1&cw_open=1",
+        },
+      ]);
     } finally {
       await suDb.agent.update({
         where: { id: agentId },
@@ -2075,8 +2091,27 @@ describe.skipIf(!dbUp)("a ladder retired while claimed", () => {
     // posts it to the chat, does not stand in for one that messages the customer.
     expect(posts).toHaveLength(1);
     expect(posts[0]?.[0]).toContain(`/conversations/${ENTRY_CONV}/messages`);
-    expect(posts[0]?.[1]).toContain("Ainda dá tempo: ");
-    expect(posts[0]?.[1]).toContain("tok-1");
+    const body = JSON.parse(posts[0]?.[1] ?? "{}") as {
+      content?: string;
+      content_attributes?: {
+        whatsapp_cta_url?: { display_text?: string; url?: string };
+      };
+    };
+    expect(body.content).toBe("Ainda dá tempo:");
+    expect(body.content).not.toContain("tok-1");
+    expect(body.content).not.toContain("http");
+    expect(body.content_attributes?.whatsapp_cta_url?.display_text).toBe(
+      "Abrir",
+    );
+    const buttonUrl = new URL(
+      body.content_attributes?.whatsapp_cta_url?.url ??
+        "https://invalid.example",
+    );
+    expect(buttonUrl.search).toBe("");
+    const frag = new URLSearchParams(buttonUrl.hash.slice(1));
+    expect(frag.get("cw_redirect")).toBe("tok-1");
+    expect(frag.get("cw_open")).toBe("1");
+    expect([...frag.keys()].sort()).toEqual(["cw_open", "cw_redirect"]);
     expect(result.outcome).toBe("reschedule");
   });
 

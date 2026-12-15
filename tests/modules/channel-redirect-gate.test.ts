@@ -11,6 +11,7 @@ import { PrismaClient } from "@/../generated/prisma/client";
 import { encryptJson } from "@/api/lib/crypto";
 import {
   identifierQueueKey,
+  type RedirectButtonSend,
   runRedirectGate,
 } from "@/modules/channel-redirect/gate";
 import { readChannelRedirectConfig } from "@/modules/channel-redirect/service";
@@ -230,6 +231,21 @@ function installChatwootDouble(): void {
   }) as typeof globalThis.fetch;
 }
 
+function expectUrlButton(message: RedirectButtonSend | undefined): void {
+  expect(message?.label).toBe("Abrir");
+  expect(message?.body).toBe("Fale com a gente por aqui:");
+  expect(message?.body).not.toContain("http");
+  expect(message?.body).not.toContain("tok-123");
+  expect(message?.body).not.toContain("{link}");
+  const url = new URL(message?.url ?? "https://invalid.example");
+  expect(url.origin + url.pathname).toBe("https://chat.example.com/");
+  expect(url.search).toBe("");
+  const frag = new URLSearchParams(url.hash.slice(1));
+  expect(frag.get("cw_redirect")).toBe("tok-123");
+  expect(frag.get("cw_open")).toBe("1");
+  expect([...frag.keys()].sort()).toEqual(["cw_open", "cw_redirect"]);
+}
+
 const cfg = readChannelRedirectConfig({
   channelRedirect: {
     enabled: true,
@@ -361,7 +377,7 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
 
   test("a delivered link is stamped and spends one", async () => {
     const conv = await seedConversation(7302);
-    const sent: string[] = [];
+    const sent: RedirectButtonSend[] = [];
     const outcome = await runRedirectGate({
       tenantId,
       instanceId,
@@ -376,14 +392,14 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
       clonedMessage: null,
       now: new Date(),
       base: appDb,
-      send: async (text: string) => {
-        sent.push(text);
+      send: async (message: RedirectButtonSend) => {
+        sent.push(message);
         return true;
       },
     });
 
     expect(outcome).toBe("sent");
-    expect(sent[0]).toContain("https://chat.example.com");
+    expectUrlButton(sent[0]);
     const row = await suDb.conversation.findUnique({
       where: { id: conv.id },
       select: { redirectSentAt: true, redirectCount: true },
@@ -400,7 +416,7 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
       conv.chatwootContactId,
       `fzwa:${conv.chatwootContactId}`,
     );
-    const sent: string[] = [];
+    const sent: RedirectButtonSend[] = [];
 
     const outcome = await runRedirectGate({
       tenantId,
@@ -416,8 +432,8 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
       clonedMessage: null,
       now: new Date(),
       base: appDb,
-      send: async (text: string) => {
-        sent.push(text);
+      send: async (message: RedirectButtonSend) => {
+        sent.push(message);
         return true;
       },
     });
@@ -439,7 +455,7 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
     // token is minted for something else, since the widget identifies by the token's value.
     seedChatwootContact(conv.chatwootContactId, "554899990000@lid");
     seedChatwootContact(99003, `fzwa:${conv.chatwootContactId}`);
-    const sent: string[] = [];
+    const sent: RedirectButtonSend[] = [];
 
     const outcome = await runRedirectGate({
       tenantId,
@@ -455,8 +471,8 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
       clonedMessage: null,
       now: new Date(),
       base: appDb,
-      send: async (text: string) => {
-        sent.push(text);
+      send: async (message: RedirectButtonSend) => {
+        sent.push(message);
         return true;
       },
     });
@@ -485,7 +501,7 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
     // failure would silently rotate the identifier of every lead it touched. Only the FIRST write
     // fails here, so a second attempt would visibly succeed if the guard were not there.
     failFirstStampWith = 500;
-    const sent: string[] = [];
+    const sent: RedirectButtonSend[] = [];
 
     const outcome = await runRedirectGate({
       tenantId,
@@ -501,8 +517,8 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
       clonedMessage: null,
       now: new Date(),
       base: appDb,
-      send: async (text: string) => {
-        sent.push(text);
+      send: async (message: RedirectButtonSend) => {
+        sent.push(message);
         return true;
       },
     });
@@ -524,7 +540,7 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
     // stamping it answers 422; without the recovery every later redirect for this lead dies there.
     seedChatwootContact(conv.chatwootContactId, null);
     seedChatwootContact(99001, `fzwa:${conv.chatwootContactId}`);
-    const sent: string[] = [];
+    const sent: RedirectButtonSend[] = [];
 
     const outcome = await runRedirectGate({
       tenantId,
@@ -540,14 +556,14 @@ describe.skipIf(!dbUp)("runRedirectGate delivery accounting", () => {
       clonedMessage: null,
       now: new Date(),
       base: appDb,
-      send: async (text: string) => {
-        sent.push(text);
+      send: async (message: RedirectButtonSend) => {
+        sent.push(message);
         return true;
       },
     });
 
     expect(outcome).toBe("sent");
-    expect(sent[0]).toContain("https://chat.example.com");
+    expectUrlButton(sent[0]);
 
     // Ours now, under a value nobody could have claimed in advance.
     const taken = contacts.get(conv.chatwootContactId)?.identifier;

@@ -1,3 +1,4 @@
+import { clipText } from "@/lib/text";
 import {
   CHANNEL_REDIRECT_RANGES,
   DELAY_MAX_MINUTES,
@@ -23,8 +24,11 @@ export interface ChannelRedirectConfig {
   entryInboxId: number | null;
   // The Channel::WebWidget inbox the lead is redirected to (chatwootInboxId). null → not provisioned yet.
   widgetInboxId: number | null;
-  // The no-AI auto-reply sent on WhatsApp. Must contain the `{link}` placeholder (the per-lead widget URL).
+  // The no-AI auto-reply sent on WhatsApp, the body above the URL button. `{link}` is
+  // removed before sending: the address lives on the button.
   redirectMessage: string;
+  // The WhatsApp CTA label (Abrir). At most 20 characters, the CTA display_text limit.
+  linkButtonLabel: string;
   // Re-send the link at most once per this interval if the lead keeps messaging WhatsApp without clicking.
   resendDelayValue: number;
   resendDelayUnit: RedirectDelayUnit;
@@ -40,9 +44,9 @@ export interface ChannelRedirectConfig {
   chatFollowupDelayValue: number;
   chatFollowupDelayUnit: RedirectDelayUnit;
   chatFollowupInstructions: string;
-  // Step 2 — re-send the LINK on WhatsApp (the sibling conversation) if still idle after the chat
+  // Step 2 — re-send the link on WhatsApp (the sibling conversation) if still idle after the chat
   // follow-up: a fixed message (NOT AI — the lead may have left the chat, so this pulls them back), like
-  // the first redirect message. Must contain `{link}` (the per-lead widget URL is interpolated in).
+  // the first redirect message. The address is the URL button; `{link}` is removed from this body.
   waFollowupEnabled: boolean;
   waFollowupDelayValue: number;
   waFollowupDelayUnit: RedirectDelayUnit;
@@ -64,7 +68,8 @@ export const CHANNEL_REDIRECT_DEFAULTS: ChannelRedirectConfig = {
   entryInboxId: null,
   widgetInboxId: null,
   redirectMessage:
-    "Olá! Para te atender melhor, vamos continuar a conversa pelo nosso chat. É só acessar o link: {link}",
+    "Olá! Para te atender melhor, vamos continuar a conversa pelo nosso chat.",
+  linkButtonLabel: "Abrir",
   resendDelayValue: 60,
   resendDelayUnit: "minutes",
   maxResends: 3,
@@ -79,7 +84,7 @@ export const CHANNEL_REDIRECT_DEFAULTS: ChannelRedirectConfig = {
   waFollowupDelayValue: 45,
   waFollowupDelayUnit: "minutes",
   waFollowupMessage:
-    "Vi que você começou um atendimento pelo nosso chat e não finalizou. É só acessar o link para retomar de onde parou: {link}",
+    "Vi que você começou um atendimento pelo nosso chat e não finalizou. Toque no botão para retomar de onde parou.",
   closingEnabled: true,
   closingDelayValue: 60,
   closingDelayUnit: "minutes",
@@ -150,6 +155,19 @@ function delayValueIn(v: unknown, unit: unknown, fallback: number): number {
   );
 }
 
+// WhatsApp's CTA display_text is at most 20 characters. A blank label is the default.
+export const REDIRECT_BUTTON_LABEL_MAX = 20;
+
+export function clampButtonLabel(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  const label = trimmed.length > 0 ? trimmed : fallback;
+  return clipText(label, REDIRECT_BUTTON_LABEL_MAX);
+}
+
+function buttonLabel(v: unknown, fallback: string): string {
+  return clampButtonLabel(typeof v === "string" ? v : "", fallback);
+}
+
 // A chatwootInboxId reference: a positive integer, or null when absent/invalid.
 function inboxRef(v: unknown): number | null {
   return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
@@ -170,6 +188,7 @@ export function readChannelRedirectConfig(
     entryInboxId: inboxRef(bag.entryInboxId),
     widgetInboxId: inboxRef(bag.widgetInboxId),
     redirectMessage: str(bag.redirectMessage, D.redirectMessage),
+    linkButtonLabel: buttonLabel(bag.linkButtonLabel, D.linkButtonLabel),
     resendDelayValue: delayValueIn(
       bag.resendDelayValue,
       delayUnit(bag.resendDelayUnit, D.resendDelayUnit),

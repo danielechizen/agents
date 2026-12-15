@@ -18,6 +18,7 @@ import {
   type ActivityNoteKind,
   CHATWOOT_ACTIVITY_NOTE_KEY,
   CHATWOOT_AUTH_HEADER,
+  CHATWOOT_CTA_URL_KEY,
   CHATWOOT_PLATFORM_SENT_KEY,
   CHATWOOT_REPLY_BY_OPERATOR_KEY,
   CHATWOOT_REPLY_TEXT_KEY,
@@ -952,6 +953,33 @@ export class ChatwootClient {
           category: p.category,
           language: p.language,
           processed_params: p.processedParams,
+        },
+      },
+    );
+  }
+
+  // A session-window CTA URL button, on the same messages create the WhatsApp
+  // channel already delivers. `content` is the body. The button is
+  // `content_attributes.whatsapp_cta_url` (`display_text`, `url`). The fork's
+  // cloud sender does not map that key: it posts `content` as text, and
+  // `input_select` as reply or list buttons, never `interactive.type = cta_url`.
+  sendCtaUrlButton(
+    conversationId: number,
+    p: { body: string; label: string; url: string; sendId?: string },
+  ): Promise<unknown> {
+    return this.request(
+      this.config.botToken,
+      "POST",
+      `/conversations/${conversationId}/messages`,
+      {
+        content: p.body,
+        message_type: "outgoing",
+        content_attributes: {
+          [CHATWOOT_SEND_ID_KEY]: p.sendId ?? engineSendId(),
+          [CHATWOOT_CTA_URL_KEY]: {
+            display_text: p.label,
+            url: p.url,
+          },
         },
       },
     );
