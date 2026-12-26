@@ -1,5 +1,6 @@
 import type { VisualAttachment } from "@/modules/vision/extract-message";
 import type { UnreadFile } from "@/modules/vision/unread";
+import { type AdReferral, adReferralFrom } from "./ad-referral";
 import {
   ACTIVITY_NOTE_KINDS,
   type ActivityNoteKind,
@@ -14,6 +15,7 @@ import {
   activityStatusFrom,
   activityTypeFrom,
   bodyImageVisuals,
+  buttonReplyOf,
   chatwootTimestamp,
   cloudEchoMarked,
   emailSubjectFrom,
@@ -21,8 +23,10 @@ import {
   isVisualFileType,
   messageTypeOf,
   metaString,
+  phoneReplyMarked,
 } from "./normalize";
 import {
+  type AttendantRenderable,
   cleanTranscription,
   type RenderableLocation,
   type RenderableMessage,
@@ -50,6 +54,12 @@ export interface ChatwootMessageRow {
   // STT transcription, read back from the FIRST attachment's meta.transcribed_text (set by the
   // eager STT pass). Null when absent (text message, or audio not yet/never transcribed).
   transcribedText: string | null;
+  // Only from the stash: the arrival pass could not download the voice note, on a failure that may
+  // pass, and the reply's turn tries it again.
+  transcriptionUnavailable?: boolean;
+  // Set by the turn that renders it: the voice note's transcription was still running when the reply
+  // stopped waiting for it.
+  transcriptionLate?: boolean;
   // Vision extraction, read back from attachment meta (set by the eager vision pass). Null when
   // absent (vision off/failed/unsupported, or not an image/document).
   imageDescription: string | null;
@@ -81,11 +91,16 @@ export interface ChatwootMessageRow {
   location: RenderableLocation | null;
   // content_attributes.in_reply_to — the quoted/replied-to message id, if any.
   inReplyTo: number | null;
+  // The button this message is a tap on, present only on one (`content_attributes.button_reply`).
+  buttonReply?: { type: string; id: string; title: string };
   // content_attributes.is_reaction — true when this message is an emoji reaction (content = emoji).
   isReaction: boolean;
   // The email's Subject header, from `content_attributes.email.subject`. Null on every message no
   // mailbox wrote.
   emailSubject: string | null;
+  // The Click-to-WhatsApp ad or post the contact came from, from `content_attributes.referral`.
+  // Absent or null on every message that followed no ad click.
+  adReferral?: AdReferral | null;
   // `content_attributes.activity.type`: non-null on activity rows that declare what they narrate (a
   // status change, a Linear event), null on those that carry only a localized sentence, which is
   // where a label change lives.
@@ -102,6 +117,9 @@ export interface ChatwootMessageRow {
   // replies write no claim row here, and exempting them from the outgoing boundary would read its
   // answers as ours.
   senderId: number | null;
+  // `sender.name`, when the page named one: in a WhatsApp group the participant who wrote it, each
+  // of them a contact of their own. Optional because a hand-built row carries none.
+  senderName?: string | null;
   // `content_attributes.external_sender_name`: a person answering on the phone paired to the inbox's
   // number. The fork stores that echo sender-less, so `senderType` is null, and this is the only
   // field that separates it from Chatwoot's own sender-less outgoing messages (automation rule,
@@ -127,6 +145,8 @@ export interface ChatwootMessageRow {
   // writes it only while the message is `failed`, so its presence is the refusal. Optional because a
   // hand-built row carries none.
   externalError?: string | null;
+  // Chatwoot has it as `failed`: the customer did not get it. Absent otherwise.
+  failed?: true;
   // `CHATWOOT_REPLY_TEXT_KEY`: the reply a voice note was rendered from, which a resend sends as
   // text. Optional because a hand-built row carries none.
   replyText?: string;
@@ -350,6 +370,7 @@ export function parseChatwootMessages(raw: unknown): ChatwootMessageRow[] {
     const ca = isRecord(item.content_attributes)
       ? item.content_attributes
       : null;
+    const buttonReply = buttonReplyOf(ca?.button_reply);
     out.push({
       id,
       content: typeof item.content === "string" ? item.content : "",
@@ -365,12 +386,18 @@ export function parseChatwootMessages(raw: unknown): ChatwootMessageRow[] {
       audio: audioFrom(item.attachments),
       location: locationFrom(item.attachments),
       inReplyTo: ca ? num(ca.in_reply_to) : null,
+      ...(buttonReply ? { buttonReply } : {}),
       isReaction: ca?.is_reaction === true,
       emailSubject: emailSubjectFrom(ca),
+      adReferral: adReferralFrom(ca),
       activityType: activityTypeFrom(ca),
       activityStatus: activityStatusFrom(ca),
       senderType: senderTypeOf(item.sender),
       senderId: isRecord(item.sender) ? num(item.sender.id) : null,
+      senderName:
+        isRecord(item.sender) && typeof item.sender.name === "string"
+          ? item.sender.name
+          : null,
       externalSenderName:
         typeof ca?.external_sender_name === "string"
           ? ca.external_sender_name
@@ -380,6 +407,7 @@ export function parseChatwootMessages(raw: unknown): ChatwootMessageRow[] {
       ...(typeof ca?.external_error === "string" && ca.external_error.trim()
         ? { externalError: ca.external_error }
         : {}),
+      ...(item.status === "failed" ? { failed: true as const } : {}),
       ...(typeof ca?.[CHATWOOT_REPLY_TEXT_KEY] === "string" &&
       (ca[CHATWOOT_REPLY_TEXT_KEY] as string).trim()
         ? { replyText: ca[CHATWOOT_REPLY_TEXT_KEY] as string }
@@ -429,6 +457,8 @@ export function toRenderable(row: ChatwootMessageRow): RenderableMessage {
   return {
     text: row.content,
     transcribedText: row.transcribedText,
+    transcriptionUnavailable: row.transcriptionUnavailable,
+    transcriptionLate: row.transcriptionLate,
     imageDescription: row.imageDescription,
     extractedText: row.extractedText,
     attachmentsUnread: row.attachmentsUnread,
@@ -440,6 +470,40 @@ export function toRenderable(row: ChatwootMessageRow): RenderableMessage {
     inReplyTo: row.inReplyTo,
     isReaction: row.isReaction,
     emailSubject: row.emailSubject,
+    adReferral: row.adReferral ?? null,
+  };
+}
+
+// A message a PERSON on the team wrote to the customer, by either route `foreignReplyBoundary` trusts:
+// the Chatwoot composer (a `user` row the platform did not post under an admin token), or the phone
+// paired to the inbox's number (a sender-less row marked as the session's, trusted only where the
+// provider reserves echo ids). A WhatsApp template a person sent is theirs too (`template`, as there).
+// A reaction is a nod, not a request, and an imported row is old history sorted under a new id.
+// Shared with occurrence analysis, which asks it of a row with media (./occurrences/media.ts).
+export function personWrote(
+  r: ChatwootMessageRow,
+  opts: { whatsappProvider: string | null },
+): boolean {
+  if (r.messageType !== "outgoing" && r.messageType !== "template")
+    return false;
+  if (r.private || r.isReaction || r.imported) return false;
+  if (r.senderType === "user") return !r.platformSent;
+  return r.senderType === null && phoneReplyMarked(r, opts.whatsappProvider);
+}
+
+// The attendant's counterpart of `toRenderable`, shared by every reader of a page that renders an
+// outgoing row (the monitoring transcript, the snoozed follow-up's anchor): what the inbox's reader
+// read of the file, from the attachment's meta or the in-process overlay.
+export function toAttendantRenderable(
+  row: ChatwootMessageRow,
+): AttendantRenderable {
+  return {
+    text: row.content ?? "",
+    attachmentTypes: row.attachmentTypes,
+    transcribedText: row.transcribedText,
+    imageDescription: row.imageDescription,
+    extractedText: row.extractedText,
+    attachmentsUnread: row.attachmentsUnread,
   };
 }
 
@@ -450,14 +514,15 @@ export function toRenderable(row: ChatwootMessageRow): RenderableMessage {
 export function hasAnswerableContent(
   m: Pick<
     ChatwootMessageRow,
-    "content" | "attachmentTypes" | "emailSubject" | "bodyImages"
+    "content" | "attachmentTypes" | "emailSubject" | "bodyImages" | "adReferral"
   >,
 ): boolean {
   return (
     m.content.trim().length > 0 ||
     m.attachmentTypes.length > 0 ||
     (m.emailSubject ?? "").trim().length > 0 ||
-    (m.bodyImages ?? 0) > 0
+    (m.bodyImages ?? 0) > 0 ||
+    m.adReferral != null
   );
 }
 

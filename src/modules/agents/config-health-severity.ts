@@ -24,8 +24,16 @@ const SEVERITY: Record<ConfigIssueKey, ConfigIssueSeverity> = {
   decisions: "blocking",
   // Fail-open: the analysis is skipped and every message is delivered as if it had been screened.
   guardrails: "blocking",
+  // The same: the chat model the checks run on cannot be dialed, so they are skipped.
+  guardrailsNoEndpoint: "blocking",
+  guardrailsBadEndpoint: "blocking",
   // The same consequence, observed rather than deduced: those turns already went out unscreened.
   guardrailsFailing: "blocking",
+  // Fail-open the same way: with no key the review never runs, so calls run and replies go out
+  // unreviewed.
+  turnReview: "blocking",
+  // Fail-open too: with no key the grounding check never runs and replies go out unchecked.
+  groundingKey: "blocking",
   // The gate fails closed, so the agent goes silent for every contact.
   contactAuth: "blocking",
   // The same, from the other direction: an enabled gate with no endpoint refuses every message.
@@ -43,6 +51,8 @@ const SEVERITY: Record<ConfigIssueKey, ConfigIssueSeverity> = {
   suggestionReviewModel: "degraded",
   // The agent still answers; every choice-guarded tool is refused.
   choiceCheckModel: "degraded",
+  // The agent still answers; no follow-up step of either ladder is sent.
+  followUpModel: "degraded",
   // The one override whose whole purpose is the day the primary fails.
   modelFallback: "degraded",
   vision: "degraded",
@@ -52,6 +62,12 @@ const SEVERITY: Record<ConfigIssueKey, ConfigIssueSeverity> = {
   embedding: "degraded",
   // The funnel is inert; the runtime no-ops.
   redirect: "degraded",
+  // The classifier still decides, and that one rule acts on nothing.
+  decisionsRuleNotGranted: "degraded",
+  // The turns run untraced.
+  langfuse: "degraded",
+  // The agent still answers; that connection's tools answer unavailable.
+  mcpCredential: "degraded",
 
   // Both switches are legitimate on their own, so config-health says it rather than resolving it.
   contactAuthUnlockHandoff: "advisory",

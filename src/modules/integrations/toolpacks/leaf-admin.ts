@@ -2,6 +2,7 @@ import type { StructuredToolInterface } from "@langchain/core/tools";
 import { z } from "zod";
 import type { Prisma } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
+import { acted, type Outcome } from "@/graph/tools/call-scope";
 import {
   failableTool,
   type ToolFailure,
@@ -61,8 +62,8 @@ function fail(secret: string, message: string): ToolFailure {
   return toolFailure(scrub(message, secret));
 }
 
-function say(secret: string, message: string): string {
-  return scrub(message, secret);
+function say(secret: string, message: string): Outcome {
+  return acted(scrub(message, secret));
 }
 
 function errText(err: unknown): string {
@@ -1035,7 +1036,7 @@ async function renderPayment(
   type: PaymentType,
   invoiceId: string,
   body: Record<string, unknown>,
-): Promise<string | ToolFailure> {
+): Promise<Outcome | ToolFailure> {
   if (type === "pix") {
     const copyPaste = rawText(body.copyPaste);
     const qr = rawText(body.qr) ?? rawText(body.qrCode);

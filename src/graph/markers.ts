@@ -1,4 +1,5 @@
 import {
+  AIMessage,
   type BaseMessage,
   HumanMessage,
   ToolMessage,
@@ -22,7 +23,21 @@ type SystemMarker =
   | "human_handback"
   | "undelivered_reply"
   | "undelivered_proactive"
-  | "called_off";
+  | "called_off"
+  | "turn_review_veto"
+  | "turn_review_held"
+  | "set_aside"
+  | "proactive_record";
+
+// A message's type, read like `msgType` (./trace.ts): one rebuilt from a checkpoint may carry only
+// `_getType`. Every reader of tool results here uses it, so a pairing and the predicate it feeds
+// never disagree about the same message.
+function typeOf(m: BaseMessage | undefined): string {
+  const t = m as
+    | { getType?: () => string; _getType?: () => string }
+    | undefined;
+  return t?.getType?.() ?? t?._getType?.() ?? "";
+}
 
 function hasMarker(message: BaseMessage, marker: SystemMarker): boolean {
   return message.additional_kwargs?.[MARKER_KWARG] === marker;
@@ -112,6 +127,72 @@ export function sourceStamp(
 export function stampedSource(message: BaseMessage): string | null {
   const raw = message.additional_kwargs?.[SOURCE_KWARG];
   return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+// Every Chatwoot message whose words a reactive turn's input carries: the one message on the direct
+// path, the members of the burst on a flush, never a voice note still waiting on its transcription.
+// The source stamp names only the newest, and a reply that reads this input later answers all of
+// them. Written even when empty, so the source fallback below cannot bring back an excluded one.
+const MESSAGE_IDS_KWARG = "fazerMessageIds";
+
+export function messageIdsStamp(
+  ids: readonly number[],
+): Record<string, unknown> {
+  return { [MESSAGE_IDS_KWARG]: [...ids] };
+}
+
+// The stamp above. An input written without it answers nothing here: its source stamp names the
+// message, not whether the model had its words (a voice note awaiting STT was stamped the same way).
+export function stampedMessageIds(message: BaseMessage): number[] {
+  const raw = message.additional_kwargs?.[MESSAGE_IDS_KWARG];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((id): id is number => Number.isInteger(id));
+}
+
+// What of a customer message can still arrive on a later delivery of the same id: a voice note's
+// words, and what the vision pass reads from its files (images and documents, one part, since the
+// pass picks the kind from the downloaded file and not from Chatwoot's type). The caption, the
+// subject and a pin come with the message and are never late.
+export type LatePart = "audio" | "files";
+
+const LATE_PARTS: readonly LatePart[] = ["audio", "files"];
+
+// Which messages a thread message holds only in part, and which parts it lacks: written on a turn's
+// input beside the message-ids stamp (a voice note still waiting on its words is there as a
+// placeholder) and on every ingestion append. Absent means the message, where named, is held whole,
+// which is also how every message written before this stamp reads.
+const PENDING_PARTS_KWARG = "fazerPendingParts";
+
+export function pendingPartsStamp(
+  pending: Readonly<Record<number, readonly LatePart[]>>,
+): Record<string, unknown> {
+  const entries = Object.entries(pending).filter(
+    ([, parts]) => parts.length > 0,
+  );
+  if (entries.length === 0) return {};
+  return {
+    [PENDING_PARTS_KWARG]: Object.fromEntries(
+      entries.map(([id, parts]) => [id, [...parts]]),
+    ),
+  };
+}
+
+// The stamp above, read back. An unreadable entry is dropped rather than guessed.
+export function stampedPendingParts(
+  message: BaseMessage,
+): Map<number, LatePart[]> {
+  const raw = message.additional_kwargs?.[PENDING_PARTS_KWARG];
+  const out = new Map<number, LatePart[]>();
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, parts] of Object.entries(raw as Record<string, unknown>)) {
+    const id = Number(key);
+    if (!Number.isInteger(id) || !Array.isArray(parts)) continue;
+    out.set(
+      id,
+      parts.filter((p): p is LatePart => LATE_PARTS.includes(p as LatePart)),
+    );
+  }
+  return out;
 }
 
 // Which attendance the thread is on: the last stamped message's, not "any message stamped with X". A
@@ -220,6 +301,85 @@ export function nudgeMessage(
       ...sourceStamp(source),
     },
   });
+}
+
+// THE SEND RECORD OF A PROACTIVE MESSAGE (../modules/proactive-messages/record.ts): an automatic
+// message the business system sent the customer, written into the agent's thread so the next turn
+// knows what the customer is answering. Our words about someone else's send, so it carries a marker
+// like the attendant's note does, and the conversation it went out on (NULL claims no attendance, as
+// for an ingested message). `answerUntil` is when a reply stops counting as an answer to it, which
+// the memory compaction reads to keep the record while that window is open.
+const PROACTIVE_RECORD_KWARG = "fazerProactiveRecord";
+
+export function proactiveRecordMessage(
+  conversationId: number | null,
+  text: string,
+  record: { dispatchId: string; answerUntil: Date | null; tap?: boolean },
+  id?: string,
+  sentAt?: Date | null,
+): HumanMessage {
+  return new HumanMessage({
+    ...(id ? { id } : {}),
+    content: text,
+    additional_kwargs: {
+      [MARKER_KWARG]: "proactive_record" satisfies SystemMarker,
+      [PROACTIVE_RECORD_KWARG]: {
+        dispatchId: record.dispatchId,
+        answerUntil: record.answerUntil?.toISOString() ?? null,
+        ...(record.tap === true ? { tap: true } : {}),
+      },
+      ...(conversationId === null ? {} : conversationStamp(conversationId)),
+      ...sentAtStamp(sentAt),
+    },
+  });
+}
+
+export function isProactiveRecord(message: BaseMessage): boolean {
+  return hasMarker(message, "proactive_record");
+}
+
+// The dispatch a send record answers for. Null for any other message.
+export function proactiveRecordDispatch(message: BaseMessage): string | null {
+  if (!isProactiveRecord(message)) return null;
+  const bag = message.additional_kwargs?.[PROACTIVE_RECORD_KWARG] as
+    | { dispatchId?: unknown }
+    | undefined;
+  return typeof bag?.dispatchId === "string" ? bag.dispatchId : null;
+}
+
+// The send record of a message the channel refused, in the place of the one that said it was received:
+// the same id, attendance and date, with the new text and no answer window. Null when `message` is not
+// that dispatch's send record: the record of a tap on it is not.
+export function refusedProactiveRecord(
+  message: BaseMessage,
+  dispatchId: string,
+  text: string,
+): HumanMessage | null {
+  if (!isProactiveRecord(message)) return null;
+  const bag = message.additional_kwargs?.[PROACTIVE_RECORD_KWARG] as
+    | { dispatchId?: unknown; tap?: unknown }
+    | undefined;
+  if (bag?.dispatchId !== dispatchId || bag.tap === true) return null;
+  return new HumanMessage({
+    ...(message.id === undefined ? {} : { id: message.id }),
+    content: text,
+    additional_kwargs: {
+      ...message.additional_kwargs,
+      [PROACTIVE_RECORD_KWARG]: { dispatchId, answerUntil: null },
+    },
+  });
+}
+
+// Whether a send record still answers for its dispatch at `now`: its window has not closed. A record
+// with no readable window is not kept, so a damaged stamp can never pin a message forever.
+export function proactiveRecordOpen(message: BaseMessage, now: Date): boolean {
+  if (!isProactiveRecord(message)) return false;
+  const bag = message.additional_kwargs?.[PROACTIVE_RECORD_KWARG] as
+    | { answerUntil?: unknown }
+    | undefined;
+  const until =
+    typeof bag?.answerUntil === "string" ? Date.parse(bag.answerUntil) : NaN;
+  return Number.isFinite(until) && until > now.getTime();
 }
 
 // The playground's simulated follow-up carries the same marker, unstamped: a session belongs to no
@@ -408,16 +568,240 @@ export function calledOffToolResult(call: {
 }
 
 export function isCalledOffToolResult(message: BaseMessage): boolean {
-  return message.getType() === "tool" && hasMarker(message, "called_off");
+  return typeOf(message) === "tool" && hasMarker(message, "called_off");
+}
+
+// What a write call gets back when the turn review flags it: the reviewer's note for the model, and
+// the MARKER for the side-effect accounting (./refused-turn.ts), which counts the call as never run.
+// The answer to a call the graph set aside without running it: a handoff beside a close
+// (./contradicted-handoff.ts) or a call a grounding rewrite may not make (./revision-calls.ts).
+export function setAsideToolResult(
+  call: { id?: string; name: string },
+  content: string,
+): ToolMessage {
+  return new ToolMessage({
+    tool_call_id: call.id ?? "",
+    name: call.name,
+    content,
+    status: "error",
+    additional_kwargs: { [MARKER_KWARG]: "set_aside" },
+  });
+}
+
+// The same marker on a result some other boundary wrote for a call it refused before running it
+// (a precondition, a tool the set lacks, arguments its schema rejects), so a reader of the record
+// does not take it for a call that ran and failed.
+export function markedSetAside<T extends BaseMessage>(message: T): T {
+  message.additional_kwargs = {
+    ...message.additional_kwargs,
+    [MARKER_KWARG]: "set_aside",
+  };
+  return message;
+}
+
+// A call that ran and reported, on its own config (fence-report.ts), that it did not do what it was
+// asked: a fence or a precondition refused it, or the write changed nothing. To the model that is an
+// ordinary result, so the fact is kept beside it, for a reader that asks whether a tool really acted
+// (a turn-review rule's `unlessTools`). A key of its own: the call did run, so none of the readers
+// of the markers above may take it for a call set aside.
+const NO_EFFECT_KWARG = "fazerNoEffect";
+export function markedNoEffect<M extends BaseMessage>(message: M): M {
+  message.additional_kwargs = {
+    ...message.additional_kwargs,
+    [NO_EFFECT_KWARG]: true,
+  };
+  return message;
+}
+export const reportedNoEffect = (message: BaseMessage): boolean =>
+  message.additional_kwargs?.[NO_EFFECT_KWARG] === true;
+
+// A call handed back to the model to be made again with what its result gives (a write over text the
+// model was shown cut, answered with the whole text). It did nothing, and it is not one of the turn's
+// tool calls: counted, it would spend the budget the call it asks for needs, and an agent allowed one
+// call could never make it. Bounded by the tool that hands it back, which does so once per turn.
+const HANDED_BACK_KWARG = "fazerHandedBack";
+export function markedHandedBack<M extends BaseMessage>(message: M): M {
+  message.additional_kwargs = {
+    ...message.additional_kwargs,
+    [HANDED_BACK_KWARG]: true,
+  };
+  return message;
+}
+export const wasHandedBack = (message: BaseMessage): boolean =>
+  message.additional_kwargs?.[HANDED_BACK_KWARG] === true;
+
+// A call whose response met the condition its operator declared for "this call acted" (an HTTP
+// tool's `actedWhen`): the only proof an operator's tool gives a turn review rule
+// (docs/turn-review.md, "What excuses a rule").
+const DECLARED_ACTED_KWARG = "fazerDeclaredActed";
+export function markedDeclaredActed<M extends BaseMessage>(
+  message: M,
+  ref: string,
+): M {
+  message.additional_kwargs = {
+    ...message.additional_kwargs,
+    [DECLARED_ACTED_KWARG]: ref,
+  };
+  return message;
+}
+// The ref of the tool that declared it acted (`http:<id>`), or null.
+export const reportedDeclaredActed = (message: BaseMessage): string | null => {
+  const v = message.additional_kwargs?.[DECLARED_ACTED_KWARG];
+  return typeof v === "string" ? v : null;
+};
+
+export function turnReviewVetoToolResult(
+  call: { id?: string; name: string },
+  note: string,
+): ToolMessage {
+  return new ToolMessage({
+    tool_call_id: call.id ?? "",
+    name: call.name,
+    content: note,
+    status: "error",
+    additional_kwargs: { [MARKER_KWARG]: "turn_review_veto" },
+  });
+}
+
+// What every call of a batch gets back when the turn review stopped it: a review held
+// (`onFailure: "hold"`), or a call still flagged past the attempts. Nothing ran, and the turn is NOT
+// called off: the caller still owns the conversation and applies the review's decision, so this
+// marker must never read as `called_off`, whose callers exit before it.
+export const TURN_REVIEW_HELD_TOOL_RESULT =
+  "Not executed: the turn review stopped this step, and the turn ends here.";
+
+export function turnReviewHeldToolResult(call: {
+  id?: string;
+  name: string;
+}): ToolMessage {
+  return new ToolMessage({
+    tool_call_id: call.id ?? "",
+    name: call.name,
+    content: TURN_REVIEW_HELD_TOOL_RESULT,
+    // An error like the veto: a refused read must not read as a source that answered.
+    status: "error",
+    additional_kwargs: { [MARKER_KWARG]: "turn_review_held" },
+  });
+}
+
+// Whether a tool result is the turn review keeping its call from running: a veto, or a held batch.
+// Every reader that decides something from a call (silence, recovery, what the turn did, evidence)
+// reads such a call as one that never happened.
+export function isTurnReviewRefusal(message: BaseMessage): boolean {
+  return (
+    typeOf(message) === "tool" &&
+    (hasMarker(message, "turn_review_veto") ||
+      hasMarker(message, "turn_review_held"))
+  );
+}
+
+// Each tool call of a slice with the result that answers it: by id, or, for a call a provider sent
+// with no id (its result then carries `""`), by name among the id-less results. Results are taken
+// one by one from their own batch in call order, so a sibling with a result of its own, or a second
+// call repeating an id, is never handed one already paired. The one pairing every reader of call
+// outcomes uses.
+export function pairedResults(
+  slice: readonly BaseMessage[],
+): Map<ToolCallLike, ToolMessage> {
+  const out = new Map<ToolCallLike, ToolMessage>();
+  slice.forEach((m, i) => {
+    if (typeOf(m) !== "ai") return;
+    const results: ToolMessage[] = [];
+    for (let j = i + 1; typeOf(slice[j]) === "tool"; j++)
+      results.push(slice[j] as ToolMessage);
+    const calls =
+      (m as unknown as { tool_calls?: ToolCallLike[] }).tool_calls ?? [];
+    for (const c of calls) {
+      const k = results.findIndex((r) =>
+        c.id ? r.tool_call_id === c.id : !r.tool_call_id && r.name === c.name,
+      );
+      if (k >= 0) out.set(c, results.splice(k, 1)[0] as ToolMessage);
+    }
+  });
+  return out;
+}
+
+type ToolCallLike = { id?: string; name: string; args?: unknown };
+
+// The calls of a slice the turn review kept from running (`isTurnReviewRefusal`).
+export function callsRefusedByReview(
+  slice: readonly BaseMessage[],
+): Set<ToolCallLike> {
+  const out = new Set<ToolCallLike>();
+  for (const [c, r] of pairedResults(slice))
+    if (isTurnReviewRefusal(r)) out.add(c);
+  return out;
+}
+
+// The tag a turn-review rule's note travels in, inside the veto that answers a refused call. Only
+// the gate writes it (the operator's and the reviewer's text are escaped), so a veto that carries it
+// is a rule saying the customer is still owed a reply.
+export const TURN_RULE_NOTE_TAG = "orientacao_do_operador";
+// A refused REPLY leaves no tool result, and the thread never holds the refused draft. What the
+// thread keeps of it is the redo, when that one calls a tool and so stays in the thread: marked
+// here, it says the same thing a rule's veto does.
+const RULE_REDO_KWARG = "fazerRuleRedo";
+export function markedRuleRedo<M extends BaseMessage>(message: M): M {
+  message.additional_kwargs = {
+    ...message.additional_kwargs,
+    [RULE_REDO_KWARG]: true,
+  };
+  return message;
+}
+// A draft written beside a call that was held back for carrying JSON stays in the
+// thread as its call alone, marked here: it was the latest thing the model wrote, so a recovery
+// stops at it instead of reaching an older draft no review saw.
+const JSON_HELD_KWARG = "fazerJsonHeld";
+export function markedJsonHeld<M extends BaseMessage>(message: M): M {
+  message.additional_kwargs = {
+    ...message.additional_kwargs,
+    [JSON_HELD_KWARG]: true,
+  };
+  return message;
+}
+export function isJsonHeld(message: BaseMessage): boolean {
+  return message.additional_kwargs?.[JSON_HELD_KWARG] === true;
+}
+export function isTurnRuleVeto(message: BaseMessage): boolean {
+  if (message.additional_kwargs?.[RULE_REDO_KWARG] === true) return true;
+  return (
+    typeOf(message) === "tool" &&
+    hasMarker(message, "turn_review_veto") &&
+    typeof message.content === "string" &&
+    message.content.includes(`<${TURN_RULE_NOTE_TAG}>`)
+  );
+}
+
+// Whether a tool result says its call never ran: called off, vetoed by the turn review, refused by
+// a held review, or set aside by the graph.
+export function isUnranToolResult(message: BaseMessage): boolean {
+  return (
+    typeOf(message) === "tool" &&
+    (hasMarker(message, "called_off") ||
+      hasMarker(message, "turn_review_veto") ||
+      hasMarker(message, "turn_review_held") ||
+      hasMarker(message, "set_aside"))
+  );
 }
 
 // Whether the tool boundary refused this invoke's calls, asked by the caller of what `graph.invoke`
 // returned because its own fence may answer differently now: the channel-redirect one reads
 // `agent.enabled` on every ask, so an agent switched off and back on during the call would look like
 // an ordinary SILENT turn, and the caller would mark the message handled without rolling back. Read
-// positionally, as the boundary emits it (the refusals, then the empty turn): an OLDER refusal still
-// in the thread cannot sit second to last, because every later invoke appends its own turn after it.
+// off the terminator alone, which the rollback takes away: the refused calls stay, and the message
+// that was owed, answered again by another turn, puts its reply right after them.
 export function turnWasCalledOff(produced: readonly BaseMessage[]): boolean {
-  const beforeLast = produced.at(-2);
-  return beforeLast !== undefined && isCalledOffToolResult(beforeLast);
+  const last = produced.at(-1);
+  return (
+    last !== undefined && typeOf(last) === "ai" && hasMarker(last, "called_off")
+  );
+}
+
+// The empty message a called-off turn ends on, at the tool boundary or in the agent node (a reply's
+// review awaited while the turn was lost).
+export function calledOffTerminator(): AIMessage {
+  return new AIMessage({
+    content: "",
+    additional_kwargs: { [MARKER_KWARG]: "called_off" },
+  });
 }

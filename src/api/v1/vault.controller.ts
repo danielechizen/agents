@@ -15,6 +15,7 @@ import {
   updateVaultEntry,
   vaultReferences,
 } from "@/modules/vault/service";
+import type { TokenConfigInput } from "@/modules/vault/token-config";
 
 // Tenant secret vault (per-tenant). TENANT_ADMIN. The secret VALUE is write-only: it is never
 // returned by any endpoint (only the names + their kind + reference usage). Entries are addressed
@@ -29,6 +30,7 @@ import {
 // translate('errors.credentialKindUnusableOutbound', 'The "{{kind}}" credential type is read inside this product and is never sent to another service, so it cannot authenticate a request. Pick a different credential.')
 // translate('errors.emptyVaultSecret', 'A vault secret must not be empty.')
 // translate('errors.invalidSecretType', 'That secret type is not valid.')
+// translate('errors.vaultBaseUrlProactive', 'The base URL of a credential cannot use proactive.<field>. Write it in the URL of the tool.')
 // translate('errors.invalidVaultBaseUrl', 'Base URL must be a valid http(s) URL')
 // translate('errors.invalidVaultName', 'Name must be 1 to 128 characters')
 // translate('errors.invalidVaultParamName', 'Param name contains invalid characters')
@@ -36,15 +38,33 @@ import {
 // translate('errors.invalidVaultValue', 'The secret value must be an object for this credential type')
 // translate('errors.vaultFieldRequired', 'The "{{field}}" field must not be empty')
 // translate('errors.vaultFieldUnknown', 'This credential type has no field called "{{field}}"')
+// translate('errors.vaultFieldTooShort', 'The "{{field}}" field must be at least {{min}} characters long, so it can be removed from tool responses without matching ordinary text.')
+// translate('errors.vaultFieldCount', 'A multi-field credential holds from 1 to {{max}} fields.')
+// translate('errors.vaultFieldsUnreadable', 'The attached multi-field credential cannot be read: its stored value does not decrypt, or is not a map of text fields. Fill it again in the vault.')
+// translate('errors.vaultFieldName', 'The field name "{{field}}" may use only letters, digits and _ (up to 64 characters), since a tool reads it by that name (secret.<field>).')
 // translate('errors.vaultBaseUrlRequired', 'This credential type requires a base URL.')
 // translate('errors.vaultLeafBaseUrl', 'The ERP base URL {{problem}}.')
 // translate('errors.vaultBaseUrlNotApplicable', 'The "{{kind}}" credential type does not use a base URL. The types that do are: {{kinds}}.')
 // translate('errors.vaultNameInUse', 'A secret with this name and type already exists')
 // translate('errors.vaultParamNameRequired', 'Param name is required for this credential type')
 // translate('errors.vaultParamNameNotApplicable', 'The "{{kind}}" credential type does not use a param name. The types that do are: {{kinds}}.')
+// translate('errors.vaultTokenUrlRequired', 'This credential type needs the URL of its token endpoint')
+// translate('errors.vaultTokenUrlInvalid', 'The token URL must be a valid https URL, with no user, password or #fragment')
+// translate('errors.vaultTokenParamReserved', '"{{name}}" is one of the credential\'s own fields and cannot be an extra parameter')
+// translate('errors.vaultOauthInvalid', '"{{field}}" is not valid for this credential type')
+// translate('errors.vaultOauthNotApplicable', 'The "{{kind}}" credential type does not obtain a token, so it takes no token settings')
+// translate('errors.vaultTokenRejected', 'the token endpoint answered HTTP {{status}}')
+// translate('errors.vaultTokenRejectedCode', 'the token endpoint answered HTTP {{status}} ({{code}})')
+// translate('errors.vaultTokenInvalidResponse', 'the token endpoint answered without a usable access token')
+// translate('errors.vaultTokenUnreachable', 'the token endpoint could not be reached')
+// translate('errors.vaultTokenTimeout', 'the token endpoint did not answer in time')
+// translate('errors.vaultTokenBlockedUrl', 'the token URL is not allowed')
+// translate('errors.vaultTokenRequestFailed', 'The credential could not obtain an access token: {{reason}}')
 // translate('errors.vaultRefNotFound', 'That vault reference does not point to any credential: {{ref}}')
 // translate('errors.vaultFieldWhitespace', 'The "{{field}}" field must not begin or end with a space or line break. Remove it and save again.')
 // translate('errors.vaultSecretWhitespace', 'A vault secret must not begin or end with a space or line break. Remove it and save again.')
+// translate('errors.vaultFieldIllFormed', 'The "{{field}}" field holds an invalid character (an unpaired UTF-16 surrogate) that cannot be sent to the provider. Type or paste the value again and save.')
+// translate('errors.vaultSecretIllFormed', 'A vault secret holds an invalid character (an unpaired UTF-16 surrogate) that cannot be sent to the provider. Type or paste the value again and save.')
 
 function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (!ctx) throw new ForbiddenError();
@@ -57,6 +77,45 @@ const idParams = t.Object({
     description: "Vault entry id (BigInt serialized as a decimal string).",
   }),
 });
+
+const oauthBody = t.Object(
+  {
+    tokenUrl: t.String({
+      description: "https URL of the token endpoint.",
+    }),
+    scope: t.Optional(
+      t.Nullable(t.String({ description: "Scope to ask for, when one is." })),
+    ),
+    params: t.Optional(
+      t.Nullable(
+        t.Record(t.String(), t.String(), {
+          description:
+            "Extra form parameters of the token request, such as `audience`. Readable, so never a secret.",
+        }),
+      ),
+    ),
+    clientAuth: t.Optional(
+      t.Nullable(
+        t.Union([t.Literal("body"), t.Literal("basic")], {
+          description:
+            "How the client authenticates: `body` (form fields, the default) or `basic` (HTTP Basic).",
+        }),
+      ),
+    ),
+    tokenPrefix: t.Optional(
+      t.Nullable(
+        t.String({
+          description:
+            "Text written before the token in its header. Absent or null is `Bearer` in Authorization and nothing in any other header; an empty string is none.",
+        }),
+      ),
+    ),
+  },
+  {
+    description:
+      "How an `oauth_client_credentials` entry obtains its token. Not a secret: returned by the list. Replaced whole.",
+  },
+);
 
 export const vaultController = new Elysia({
   prefix: "/v1/vault",
@@ -73,7 +132,7 @@ export const vaultController = new Elysia({
       requireRole: "TENANT_ADMIN",
       detail: doc(
         "List vault entries",
-        "Returns the tenant's secret names, kinds and reference usage; the secret value is never returned.",
+        "Returns the tenant's secret names, kinds and reference usage; the secret value is never returned. An `oauth_client_credentials` entry also returns its `oauth` settings and `token`, where its token stands.",
       ),
       response: errors(401, 403, 404),
     },
@@ -87,6 +146,7 @@ export const vaultController = new Elysia({
         kind?: string | null;
         baseUrl?: string;
         paramName?: string;
+        oauth?: TokenConfigInput;
       };
       const { id, ref } = await createVaultEntry(ctxOrThrow(tenantContext), {
         name: b.name,
@@ -94,6 +154,7 @@ export const vaultController = new Elysia({
         kind: b.kind,
         baseUrl: b.baseUrl ?? null,
         paramName: b.paramName ?? null,
+        oauth: b.oauth ?? null,
       });
       return { instance: instanceIdentity, id: String(id), ref };
     },
@@ -130,6 +191,7 @@ export const vaultController = new Elysia({
               "Parameter name for credential kinds injected as a named query or header field.",
           }),
         ),
+        oauth: t.Optional(oauthBody),
       }),
       response: errors(400, 401, 403, 404, 409, 422),
     },
@@ -142,6 +204,7 @@ export const vaultController = new Elysia({
         value?: string | Record<string, string>;
         baseUrl?: string | null;
         paramName?: string;
+        oauth?: TokenConfigInput;
       };
       const entryId = requireDbId(params.id);
       const id = await updateVaultEntry(ctxOrThrow(tenantContext), entryId, b);
@@ -184,6 +247,7 @@ export const vaultController = new Elysia({
             description: "New parameter name for named-field credential kinds.",
           }),
         ),
+        oauth: t.Optional(oauthBody),
       }),
       response: errors(400, 401, 403, 404, 409, 422),
     },
@@ -214,9 +278,10 @@ export const vaultController = new Elysia({
     async ({ body }) => {
       const b = body as {
         kind: string;
-        value: string;
+        value: string | Record<string, string>;
         baseURL?: string | null;
         paramName?: string | null;
+        oauth?: TokenConfigInput;
       };
       const result = await testVaultValue(
         b.kind,
@@ -224,6 +289,7 @@ export const vaultController = new Elysia({
         b.baseURL ?? null,
         {},
         b.paramName ?? null,
+        b.oauth ?? null,
       );
       return { instance: instanceIdentity, ...result };
     },
@@ -231,16 +297,23 @@ export const vaultController = new Elysia({
       requireRole: "TENANT_ADMIN",
       detail: doc(
         "Test a typed secret value",
-        "Runs the SSRF-guarded credential probe against a value supplied in the request, without persisting it; the secret is never echoed back.",
+        "Runs the SSRF-guarded credential probe against a value supplied in the request, without persisting it; the secret is never echoed back. For `oauth_client_credentials` the probe asks the token endpoint for a token.",
       ),
       body: t.Object({
         kind: t.String({
           description: "Credential kind that selects how the probe is built.",
         }),
-        value: t.String({
-          minLength: 1,
-          description: "Write-only secret value to probe; never echoed back.",
-        }),
+        value: t.Union(
+          [
+            t.String({ minLength: 1 }),
+            // Elysia turns "" and a number into {} to fit a record, so the floor is on both members.
+            t.Record(t.String(), t.String(), { minProperties: 1 }),
+          ],
+          {
+            description:
+              "Write-only secret value to probe; never echoed back. A map of named fields for `oauth_client_credentials`.",
+          },
+        ),
         baseURL: t.Optional(
           t.Union([t.String(), t.Null()], {
             description: "Base http(s) URL to probe, for host-targeted kinds.",
@@ -251,6 +324,7 @@ export const vaultController = new Elysia({
             description: "Parameter name for named-field credential kinds.",
           }),
         ),
+        oauth: t.Optional(oauthBody),
       }),
       response: errors(400, 401, 403, 422),
     },
@@ -271,7 +345,7 @@ export const vaultController = new Elysia({
       requireRole: "TENANT_ADMIN",
       detail: doc(
         "Test a stored secret",
-        "Runs the SSRF-guarded credential probe against a stored vault entry by id; the secret is never echoed back.",
+        "Runs the SSRF-guarded credential probe against a stored vault entry by id; the secret is never echoed back. For `oauth_client_credentials` it obtains a new token and keeps it.",
       ),
       params: idParams,
       body: t.Optional(

@@ -41,6 +41,7 @@ import {
   grantSetChanged,
 } from "@/modules/agents/audit-projection";
 import { readBehaviorSettings } from "@/modules/agents/behavior-settings";
+import { assertConditionalTexts } from "@/modules/agents/conditional-texts";
 import { collectCredentialRefWrites } from "@/modules/agents/credential-paths";
 import { readLimitsConfig } from "@/modules/agents/limits";
 import { protectedResolveLabels } from "@/modules/agents/resolve-labels";
@@ -65,6 +66,16 @@ import type { LoadChatwootClientDeps } from "@/modules/chatwoot/instance";
 import { renameAgentBots } from "@/modules/chatwoot/provisioning";
 import { invalidateRouteTokenCache } from "@/modules/chatwoot/route-token-cache";
 import { invalidContactAuthRule } from "@/modules/contact-auth/settings";
+import {
+  armHeldByAgent,
+  armSwitchedOn,
+  lockAccountsOfAgent,
+  retireAgent,
+} from "@/modules/conversations/held";
+import { readColumns } from "@/modules/data-tables/columns";
+import { agentColumns } from "@/modules/data-tables/lookup";
+import { dataTableQueryToolName } from "@/modules/data-tables/slug";
+import { tableNotFound } from "@/modules/data-tables/store";
 import { sampleArgsUnfit } from "@/modules/decisions/arguments";
 import { isNativeDecisionTool } from "@/modules/decisions/config";
 import {
@@ -83,7 +94,18 @@ import {
 import { ensureTenantSweep } from "@/modules/followups/handlers";
 import { readFollowUpConfig } from "@/modules/followups/settings";
 import { readSnoozedFollowUpConfig } from "@/modules/followups/snoozed-settings";
-import { readGuardrailsConfig } from "@/modules/guardrails/settings";
+import {
+  isTurnRuleNameableTool,
+  isTurnRuleOperatorToolName,
+  isTurnRuleOperatorToolRef,
+  MAX_TURN_REVIEW_RULES,
+  operatorToolRef,
+  readGuardrailsConfig,
+  storeTurnRuleTools,
+  storeTurnRuleToolsInPlace,
+  turnRuleUsable,
+  withTurnReviewJudgeInPlace,
+} from "@/modules/guardrails/settings";
 import { getCatalogEntry } from "@/modules/integrations/catalog";
 import {
   getToolpackToolNames,
@@ -94,8 +116,13 @@ import {
   assertSettingsServiceWindow,
 } from "@/modules/service-window/save";
 import { isOneOf, SIGNATURE_CHOICES } from "@/modules/signature/domains";
-import { lockToolNames } from "@/modules/tool-definitions/namespace";
-import { requireVaultRefFor } from "@/modules/vault/service";
+import { readActedWhen } from "@/modules/tool-definitions/acted-when";
+import { readAppointmentDeclaration } from "@/modules/tool-definitions/appointment";
+import {
+  lockToolNames,
+  resolveByModelName,
+} from "@/modules/tool-definitions/namespace";
+import { readableVaultRef, requireVaultRefFor } from "@/modules/vault/service";
 import { syncVoiceAgentInboxes } from "@/modules/voice-call/inboxes";
 import {
   keepCallsSystemFields,
@@ -947,6 +974,14 @@ function expectedType(type: string): Expected {
   };
 }
 
+// What a turn review rule may name, for the static refusal and for the write's own question about
+// the account's tools (`assertTurnRuleTools`).
+const TURN_RULE_TOOL_EXPECTED: Expected = {
+  message:
+    "a product tool, or one of your HTTP tools that declares when it acted",
+  key: "errors.settingsExpectedTurnRuleTool",
+};
+
 function describeExpected(issue: z.core.$ZodIssue): Expected {
   if (issue.code === "invalid_value") {
     const values = issue.values.map((v) => JSON.stringify(v)).join(", ");
@@ -992,6 +1027,39 @@ function describeExpected(issue: z.core.$ZodIssue): Expected {
           params: { max },
         };
   }
+  // A text refused for its length says the bound: "a valid value" would leave the caller guessing.
+  if (issue.code === "too_big" && issue.origin === "string") {
+    const max = String(issue.maximum);
+    return {
+      message: `a text of at most ${max} characters`,
+      key: "errors.settingsExpectedMaxChars",
+      params: { max },
+    };
+  }
+  if (
+    (issue.code === "too_small" && issue.origin === "string") ||
+    (issue.code === "custom" && issue.params?.expected === "required")
+  ) {
+    return {
+      message: "a text that is not empty",
+      key: "errors.settingsExpectedNotEmpty",
+    };
+  }
+  if (issue.code === "custom" && issue.params?.expected === "httpUrl") {
+    return {
+      message: "an http(s) URL",
+      key: "errors.settingsExpectedHttpUrl",
+    };
+  }
+  if (issue.code === "custom" && issue.params?.expected === "turnRuleTool") {
+    return TURN_RULE_TOOL_EXPECTED;
+  }
+  if (issue.code === "custom" && issue.params?.expected === "regex") {
+    return {
+      message: "a regular expression that compiles",
+      key: "errors.settingsExpectedRegex",
+    };
+  }
   if (issue.code === "invalid_format" && "pattern" in issue && issue.pattern) {
     const pattern = String(issue.pattern);
     return {
@@ -1017,6 +1085,9 @@ interface ClosedValueIssue {
   // Where the write boundary asks "did this write change it?" when that is not `path` itself: a
   // refinement over a whole object (`params.wholeBlock`) is changed by any edit to that object.
   changedAt?: PropertyKey[];
+  // A text the reader trims (`params.trimmed`): padding alone is not a change, so a stored value
+  // handed back through any reader's projection (a merge, a preview's `after`, a GET) is unchanged.
+  trimmed?: boolean;
   // A key that no longer exists, refused by name with the schema's own sentence.
   unknownField?: string;
   // The sibling key whose change also changes this value's meaning (a delay's unit): the write
@@ -1132,6 +1203,9 @@ function closedValueIssues(bag: Record<string, unknown>): ClosedValueIssue[] {
           ? { outOfRange: true }
           : {}),
         ...(typeof paired === "string" ? { pairedWith: paired } : {}),
+        ...(issue.code === "custom" && issue.params?.trimmed === true
+          ? { trimmed: true }
+          : {}),
         ...(issue.code === "custom" && issue.params?.problem === "unknown_field"
           ? { unknownField: issue.message }
           : {}),
@@ -1179,12 +1253,15 @@ export function assertSettingsClosedValues(
     unknownField,
     outOfRange,
     pairedWith,
+    trimmed,
   } of closedValueIssues(bag)) {
+    const read = (v: unknown) =>
+      trimmed && typeof v === "string" ? v.trim() : v;
     if (
       changedAt &&
       isDeepStrictEqual(
-        valueAt(bag[block], changedAt),
-        valueAt(storedBag?.[block], changedAt),
+        read(valueAt(bag[block], changedAt)),
+        read(valueAt(storedBag?.[block], changedAt)),
       )
     )
       continue;
@@ -1455,6 +1532,47 @@ export function dropUnusableImportedSettingsInPlace(
     if (raw === null || parseToolPreconditionList(raw) !== null) continue;
     delete (guards as Record<string, unknown>)[name];
     takePath(dropped, `toolPreconditions.${name}`);
+  }
+  // A turn review rule the reader does not take (a field missing, a pattern that does not compile)
+  // is dropped whole and named, for the same reason: taking out the one bad field would leave a
+  // rule the settings list and the runtime never runs.
+  const turnRules = plainObject(plainObject(bag.guardrails)?.turnReview)?.rules;
+  // The same for a usable rule past the count the reader runs: stored, it would be a guard that
+  // is listed and inactive. Named by its place in the bundle.
+  if (Array.isArray(turnRules)) {
+    const kept: unknown[] = [];
+    for (const [i, rule] of turnRules.entries()) {
+      if (!turnRuleUsable(rule) || kept.length >= MAX_TURN_REVIEW_RULES) {
+        takePath(dropped, `guardrails.turnReview.rules.${i}`);
+        continue;
+      }
+      // A tool a rule may not name: the rule stays and that name goes, as the reader answers. Taken
+      // out here, before the list is compacted, so it is named by its own place. Stored as a list,
+      // with the single-tool form beside it for a one-tool rule (`storeTurnRuleTools`).
+      const r = rule as Record<string, unknown>;
+      const listed = Array.isArray(r.unlessTools);
+      const asked: unknown[] = listed
+        ? (r.unlessTools as unknown[])
+        : r.unlessTool == null
+          ? []
+          : [r.unlessTool];
+      const tools: string[] = [];
+      for (const [j, raw] of asked.entries()) {
+        const name = typeof raw === "string" ? raw.trim() : raw;
+        if (isTurnRuleNameableTool(name)) {
+          if (!tools.includes(name)) tools.push(name);
+        } else
+          takePath(
+            dropped,
+            listed
+              ? `guardrails.turnReview.rules.${i}.unlessTools.${j}`
+              : `guardrails.turnReview.rules.${i}.unlessTool`,
+          );
+      }
+      storeTurnRuleTools(r, tools);
+      kept.push(rule);
+    }
+    turnRules.splice(0, turnRules.length, ...kept);
   }
   // The contact gate's local rule, on the same terms: the reader drops one that does not parse,
   // so it is taken out and named rather than stored as a list the runtime never reads.
@@ -2048,6 +2166,135 @@ export async function assertReferenceKnowledgeBasesUsable(
   );
 }
 
+// The entries of each turn review rule, each where the writer put it: `rules.<i>.unlessTools.<j>`, or
+// `rules.<i>.unlessTool` for a rule written in the single-tool form, with a setter that rewrites it.
+function turnRuleEntries(
+  settings: unknown,
+): { path: string; value: unknown; set: (v: string) => void }[] {
+  const rules = (
+    (settings as { guardrails?: { turnReview?: { rules?: unknown } } } | null)
+      ?.guardrails?.turnReview as { rules?: unknown } | undefined
+  )?.rules;
+  if (!Array.isArray(rules)) return [];
+  const out: { path: string; value: unknown; set: (v: string) => void }[] = [];
+  for (const [i, rule] of rules.entries()) {
+    const r = plainObject(rule);
+    if (!r) continue;
+    const at = `guardrails.turnReview.rules.${i}`;
+    if (Array.isArray(r.unlessTools)) {
+      const list = r.unlessTools as unknown[];
+      for (const [j, v] of list.entries())
+        out.push({
+          path: `${at}.unlessTools.${j}`,
+          value: typeof v === "string" ? v.trim() : v,
+          set: (to) => {
+            list[j] = to;
+          },
+        });
+    } else if (r.unlessTool != null)
+      out.push({
+        path: `${at}.unlessTool`,
+        value:
+          typeof r.unlessTool === "string" ? r.unlessTool.trim() : r.unlessTool,
+        set: (to) => {
+          r.unlessTool = to;
+        },
+      });
+  }
+  return out;
+}
+
+// The account's HTTP tools that declare when they acted, by ref, and the ref of the one tool a name
+// reaches, as the grants resolve it (`resolveByModelName`): over every HTTP tool, declared or not, so
+// a name that two legacy rows answer to resolves to neither, and the declaration is asked of the row
+// it did reach.
+export async function declaredOperatorTools(db: ScopedDb): Promise<{
+  refs: Set<string>;
+  refOfName: (name: string) => string | undefined;
+}> {
+  const rows = await db.toolDefinition.findMany({
+    select: { id: true, name: true, actedWhen: true, appointment: true },
+  });
+  const refs = new Set<string>();
+  for (const t of rows)
+    if (
+      readActedWhen(t.actedWhen, readAppointmentDeclaration(t.appointment)) !==
+      null
+    )
+      refs.add(operatorToolRef(t.id));
+  return {
+    refs,
+    refOfName: (name) => {
+      const m = resolveByModelName(rows, name);
+      return m.kind === "one" ? operatorToolRef(m.id) : undefined;
+    },
+  };
+}
+
+// A rule that names one of the operator's own tools is excused only by a call whose response met that
+// tool's declaration of when it acted, so the write takes the tool by its ref (`http:<id>`) or by its
+// name, which it turns into the ref, and asks that it be one of the account's HTTP tools with the
+// declaration on. A ref the stored rules already carry is not asked again, wherever it now sits: a
+// rule whose tool was since switched off or deleted saves untouched and fires as before. Asked on the
+// bag as the writer sent it, so a refusal names the writer's own field. Rewrites the bag in place.
+async function resolveTurnRuleTools(
+  db: ScopedDb,
+  settings: unknown,
+  stored: unknown,
+): Promise<void> {
+  const entries = turnRuleEntries(settings).filter(
+    (e) =>
+      isTurnRuleOperatorToolRef(e.value) || isTurnRuleOperatorToolName(e.value),
+  );
+  if (entries.length === 0) return;
+  const kept = new Set(
+    turnRuleEntries(stored)
+      .map((e) => e.value)
+      .filter(isTurnRuleOperatorToolRef),
+  );
+  const declared = await declaredOperatorTools(db);
+  for (const e of entries) {
+    const value = e.value as string;
+    const ref = isTurnRuleOperatorToolRef(value)
+      ? value
+      : declared.refOfName(value);
+    if (ref !== undefined && (kept.has(ref) || declared.refs.has(ref))) {
+      e.set(ref);
+      continue;
+    }
+    throw new InvalidSettingsValueError(
+      e.path,
+      TURN_RULE_TOOL_EXPECTED,
+      JSON.stringify(value),
+    );
+  }
+}
+
+// The same question for a preview, as the apply asks it, on a copy of the bag.
+export async function assertTurnRuleToolsUsable(
+  ctx: TenantContext,
+  settings: unknown,
+  stored: unknown,
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  await runScopedOn(base, ctx, (db) =>
+    resolveTurnRuleTools(db, structuredClone(settings), stored),
+  );
+}
+
+// For a patch merged into the stored bag through the readers, which keep only refs: its names are
+// turned into refs first, in place, or the merge would drop them without a word.
+export async function resolveTurnRuleToolsInPlace(
+  ctx: TenantContext,
+  settings: unknown,
+  stored: unknown,
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  await runScopedOn(base, ctx, (db) =>
+    resolveTurnRuleTools(db, settings, stored),
+  );
+}
+
 // The same question for a preview, which holds no transaction: what `assertDecisionActionArgs` would
 // refuse on the apply, asked so a dry run does not approve what the write then refuses.
 export async function assertDecisionActionArgsUsable(
@@ -2331,6 +2578,10 @@ export async function updateAgentAndGrants(
       assertSettingsBlocksKept(rest.settings, before?.settings);
     }
     assertSettingsTextSizes(rest.settings, before?.settings);
+    assertConditionalTexts(
+      { systemPrompt: rest.systemPrompt, settings: rest.settings },
+      { systemPrompt: beforeRow?.systemPrompt, settings: before?.settings },
+    );
     assertSettingsDebugWindow(rest.settings, before?.settings);
     assertSettingsModelFallback(rest.settings, before?.settings, "replace");
     assertSettingsSignature(rest.settings, before?.settings);
@@ -2372,8 +2623,11 @@ export async function updateAgentAndGrants(
     });
     await assertDecisionActionArgs(db, rest.settings, before?.settings);
     await assertReferenceKnowledgeBases(db, rest.settings, before?.settings);
+    await resolveTurnRuleTools(db, rest.settings, before?.settings);
+    storeTurnRuleToolsInPlace(rest.settings);
     // See settingsForStorage: what is STORED is normalized on the way in, on every write path, not
     // only when it is read back.
+    withTurnReviewJudgeInPlace(rest.settings, before?.settings);
     const normalizedSettings = settingsForStorage(rest.settings);
     if (normalizedSettings) updateData.settings = normalizedSettings;
     if (before) {
@@ -2434,6 +2688,16 @@ export async function updateAgentAndGrants(
         }
       }
       throw new NotFoundError("agent not found");
+    }
+    // Switched off: what its bot was holding goes to the team, armed with the switch so neither
+    // happens without the other. Switched on, only what the switch caught in the middle is looked at:
+    // what the team got stays with the team.
+    if (before && ctx.tenantId !== null) {
+      const switched = { tenantId: ctx.tenantId, agentId: id };
+      if (before.enabled && rest.enabled === false)
+        await armHeldByAgent(db, switched);
+      if (!before.enabled && rest.enabled === true)
+        await armSwitchedOn(db, switched);
     }
     const view =
       grants && tenantId !== null
@@ -2598,6 +2862,10 @@ export function assertAgentCreatable(input: AgentCreate): {
 } {
   assertPromptSize(input.systemPrompt);
   assertSettingsTextSizes(input.settings, undefined);
+  assertConditionalTexts({
+    systemPrompt: input.systemPrompt,
+    settings: input.settings,
+  });
   assertSettingsDebugWindow(input.settings, undefined);
   assertSettingsModelFallback(input.settings, undefined, "replace");
   assertSettingsSignature(input.settings, undefined);
@@ -2676,6 +2944,9 @@ export async function createAgent(
     await assertCredentialRefsResolve(db, data, {});
     await assertDecisionActionArgs(db, data.settings, undefined);
     await assertReferenceKnowledgeBases(db, data.settings, undefined);
+    await resolveTurnRuleTools(db, data.settings, undefined);
+    storeTurnRuleToolsInPlace(data.settings);
+    withTurnReviewJudgeInPlace(data.settings, undefined);
     const createShape = {
       enabled: data.enabled ?? true,
       // NOTE: New agents are born in test mode (operator opt-in before going live).
@@ -2741,6 +3012,8 @@ export async function deleteAgent(
     // OF, and after the statement there is nothing left to name it with. Unlocked, a rename that
     // commits between this read and the delete leaves an `agent.update` saying A→B followed by an
     // `agent.delete` claiming A was what went.
+    // The Chatwoot accounts its bots live on come before its own row (see `lockAccountsOfAgent`).
+    await lockAccountsOfAgent(db, id);
     const doomedRows = await db.$queryRaw<Array<{ name: string }>>`
       SELECT name FROM agents WHERE id = ${id} FOR UPDATE`;
     const doomed = doomedRows[0];
@@ -2781,6 +3054,10 @@ export async function deleteAgent(
         "errors.agentClientTurnRunning",
       );
     }
+    // The conversations its bot holds go to the team (modules/conversations/held.ts). Before the
+    // binding and the bot rows go, which are what says where they are.
+    if (ctx.tenantId !== null)
+      await retireAgent(db, { tenantId: ctx.tenantId, agentId: id });
     // Inbox.agentId and Experiment.agentId are plain references (no FK cascade) — null them so a
     // deleted agent leaves no dangling binding. AgentToolSelection cascades via its FK.
     await db.inbox.updateMany({
@@ -2887,6 +3164,7 @@ export async function cloneAgent(
         integrationInstanceId: true,
         documentTemplateId: true,
         codeToolDefinitionId: true,
+        dataTableId: true,
         knowledgeBaseIds: true,
         enabledTools: true,
       },
@@ -2920,6 +3198,7 @@ export async function cloneAgent(
           integrationInstanceId: g.integrationInstanceId,
           documentTemplateId: g.documentTemplateId,
           codeToolDefinitionId: g.codeToolDefinitionId,
+          dataTableId: g.dataTableId,
           knowledgeBaseIds: g.knowledgeBaseIds,
           enabledTools: g.enabledTools,
         })),
@@ -2949,6 +3228,7 @@ const AGENT_TOOL_SOURCES = [
   "INTEGRATION",
   "DOCUMENT",
   "CODE",
+  "DATA_TABLE",
 ] as const;
 type AgentToolSourceLit = (typeof AGENT_TOOL_SOURCES)[number];
 
@@ -2959,6 +3239,7 @@ export interface ToolGrantInput {
   integrationInstanceId?: string | null;
   documentTemplateId?: string | null;
   codeToolDefinitionId?: string | null;
+  dataTableId?: string | null;
   knowledgeBaseIds?: string[];
   enabledTools?: string[];
 }
@@ -2970,6 +3251,7 @@ export interface ToolGrantDto {
   integrationInstanceId: string | null;
   documentTemplateId: string | null;
   codeToolDefinitionId: string | null;
+  dataTableId: string | null;
   knowledgeBaseIds: string[];
   enabledTools: string[];
 }
@@ -3001,6 +3283,7 @@ export interface ToolSelectionView {
       name: string;
       enabled: boolean;
       slug: string;
+      credentialRef: string | null;
     }[];
     integrationInstances: {
       id: string;
@@ -3040,6 +3323,17 @@ export interface ToolSelectionView {
       // assembly does, or it draws a tool that is not in the graph.
       available: boolean;
     }[];
+    dataTables: {
+      id: string;
+      name: string;
+      // What the agent calls it by, `query_<slug>`.
+      toolName: string;
+      description: string | null;
+      enabled: boolean;
+      // Whether the agent would get the tool: on, and with a column it may see.
+      available: boolean;
+      rowCount: number;
+    }[];
     knowledgeBases: {
       id: string;
       name: string;
@@ -3062,6 +3356,7 @@ export interface NormalizedGrant {
   integrationInstanceId: bigint | null;
   documentTemplateId: bigint | null;
   codeToolDefinitionId: bigint | null;
+  dataTableId: bigint | null;
   knowledgeBaseIds: bigint[];
   enabledTools: string[];
 }
@@ -3105,6 +3400,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
   const mcpSeen = new Set<string>();
   const intSeen = new Set<string>();
   const docSeen = new Set<string>();
+  const tableSeen = new Set<string>();
   const nativeSet = new Set<string>(NATIVE_TOOL_NAMES);
   const ragSet = new Set<string>(RAG_TOOL_NAMES);
   for (const g of input) {
@@ -3138,6 +3434,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: null,
           documentTemplateId: null,
           codeToolDefinitionId: null,
+          dataTableId: null,
           knowledgeBaseIds: [],
           enabledTools,
         });
@@ -3180,6 +3477,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: null,
           documentTemplateId: null,
           codeToolDefinitionId: null,
+          dataTableId: null,
           knowledgeBaseIds,
           enabledTools: ragTools,
         });
@@ -3203,6 +3501,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: null,
           documentTemplateId: null,
           codeToolDefinitionId: null,
+          dataTableId: null,
           knowledgeBaseIds: [],
           enabledTools: [],
         });
@@ -3226,6 +3525,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: null,
           documentTemplateId: null,
           codeToolDefinitionId: null,
+          dataTableId: null,
           knowledgeBaseIds: [],
           enabledTools,
         });
@@ -3249,6 +3549,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: id,
           documentTemplateId: null,
           codeToolDefinitionId: null,
+          dataTableId: null,
           knowledgeBaseIds: [],
           enabledTools,
         });
@@ -3272,6 +3573,7 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: null,
           documentTemplateId: id,
           codeToolDefinitionId: null,
+          dataTableId: null,
           // NOTE: no enabledTools. A template grant exposes exactly one tool — the one derived from
           // that template — so there is nothing to narrow, and an allowlist here would be a second
           // switch for the grant itself.
@@ -3298,7 +3600,32 @@ export function normalizeGrants(input: ToolGrantInput[]): NormalizedGrant[] {
           integrationInstanceId: null,
           documentTemplateId: null,
           codeToolDefinitionId: id,
+          dataTableId: null,
           // NOTE: one tool per grant, like a document template: nothing to narrow.
+          knowledgeBaseIds: [],
+          enabledTools: [],
+        });
+        break;
+      }
+      case "DATA_TABLE": {
+        const id = bigOrThrow(g.dataTableId, "dataTableId");
+        if (tableSeen.has(String(id))) {
+          throw new AppError(
+            "duplicate DATA_TABLE grant",
+            400,
+            "errors.toolGrantDuplicate",
+            { source: "DATA_TABLE" },
+          );
+        }
+        tableSeen.add(String(id));
+        out.push({
+          source: "DATA_TABLE",
+          toolDefinitionId: null,
+          mcpServerConnectionId: null,
+          integrationInstanceId: null,
+          documentTemplateId: null,
+          codeToolDefinitionId: null,
+          dataTableId: id,
           knowledgeBaseIds: [],
           enabledTools: [],
         });
@@ -3323,6 +3650,7 @@ function toGrantDto(g: {
   integrationInstanceId: bigint | null;
   documentTemplateId: bigint | null;
   codeToolDefinitionId: bigint | null;
+  dataTableId: bigint | null;
   knowledgeBaseIds: bigint[];
   enabledTools: string[];
 }): ToolGrantDto {
@@ -3338,6 +3666,7 @@ function toGrantDto(g: {
       g.documentTemplateId === null ? null : String(g.documentTemplateId),
     codeToolDefinitionId:
       g.codeToolDefinitionId === null ? null : String(g.codeToolDefinitionId),
+    dataTableId: g.dataTableId === null ? null : String(g.dataTableId),
     knowledgeBaseIds: g.knowledgeBaseIds.map((k) => String(k)),
     enabledTools: g.enabledTools,
   };
@@ -3360,6 +3689,7 @@ async function readGrantSet(
       integrationInstanceId: true,
       documentTemplateId: true,
       codeToolDefinitionId: true,
+      dataTableId: true,
       knowledgeBaseIds: true,
       enabledTools: true,
     },
@@ -3381,6 +3711,7 @@ async function buildToolSelectionView(
       integrationInstanceId: true,
       documentTemplateId: true,
       codeToolDefinitionId: true,
+      dataTableId: true,
       knowledgeBaseIds: true,
       enabledTools: true,
     },
@@ -3397,7 +3728,7 @@ async function buildToolSelectionView(
     orderBy: { name: "asc" },
   });
   const mcpConnections = await db.mcpServerConnection.findMany({
-    select: { id: true, name: true, enabled: true },
+    select: { id: true, name: true, enabled: true, credentialRef: true },
     orderBy: { name: "asc" },
   });
   const integrationInstances = await db.integrationInstance.findMany({
@@ -3429,6 +3760,18 @@ async function buildToolSelectionView(
       blocks: true,
       fields: true,
       style: true,
+    },
+    orderBy: { name: "asc" },
+  });
+  const dataTables = await db.dataTable.findMany({
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      description: true,
+      enabled: true,
+      columns: true,
+      _count: { select: { rows: true } },
     },
     orderBy: { name: "asc" },
   });
@@ -3470,6 +3813,8 @@ async function buildToolSelectionView(
         name: m.name,
         enabled: m.enabled,
         slug: mcpServerSlug(m.name),
+        // The vault ref, never a secret: config-health judges whether its entry can be read.
+        credentialRef: readableVaultRef(m.credentialRef),
       })),
       // NOTE: A WEBHOOK entry (GENERIC) has no tools to grant: offering it here would list a
       // selectable integration that gives the agent nothing.
@@ -3508,6 +3853,15 @@ async function buildToolSelectionView(
         enabled: d.enabled,
         available:
           d.enabled && parseTemplateContent(d.blocks, d.fields, d.style).ok,
+      })),
+      dataTables: dataTables.map((d) => ({
+        id: String(d.id),
+        name: d.name,
+        toolName: dataTableQueryToolName(d.slug),
+        description: d.description,
+        enabled: d.enabled,
+        available: d.enabled && agentColumns(readColumns(d.columns)).length > 0,
+        rowCount: d._count.rows,
       })),
     },
   };
@@ -3631,6 +3985,13 @@ async function assertGrantTargetsExist(
         .map((g) => g.codeToolDefinitionId as bigint),
     ),
   ];
+  const tableIds = [
+    ...new Set(
+      grants
+        .filter((g) => g.source === "DATA_TABLE")
+        .map((g) => g.dataTableId as bigint),
+    ),
+  ];
   const kbIds = [...new Set(grants.flatMap((g) => g.knowledgeBaseIds))];
 
   await assertAllPresent(
@@ -3668,6 +4029,13 @@ async function assertGrantTargetsExist(
     (ids) => db.codeToolDefinition.count({ where: { id: { in: ids } } }),
     () => {
       throw new NotFoundError("code tool not found", "errors.codeToolNotFound");
+    },
+  );
+  await assertAllPresent(
+    tableIds,
+    (ids) => db.dataTable.count({ where: { id: { in: ids } } }),
+    () => {
+      throw tableNotFound();
     },
   );
   // `FOR KEY SHARE`, the lock an FK's referencing insert takes: no foreign key covers the array, so
@@ -3765,6 +4133,7 @@ async function writeGrantSet(
         integrationInstanceId: g.integrationInstanceId,
         documentTemplateId: g.documentTemplateId,
         codeToolDefinitionId: g.codeToolDefinitionId,
+        dataTableId: g.dataTableId,
         knowledgeBaseIds: g.knowledgeBaseIds,
         enabledTools: g.enabledTools,
       })),

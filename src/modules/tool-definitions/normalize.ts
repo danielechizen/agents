@@ -5,6 +5,9 @@
 // converts them. Called at every write edge, at tool build time (so older rows self-heal) and by the
 // editor. Pure and dependency-free: safe to import from the client bundle.
 
+import { isProactiveName } from "./proactive-placeholder";
+import { isSecretName, PLACEHOLDER_NAME_SOURCE } from "./secret-placeholder";
+
 export interface ToolShapePatch {
   urlTemplate?: string;
   query?: unknown;
@@ -198,10 +201,14 @@ function collectUnknownTokens(
 }
 
 // Every {{name}} a tool's templates RENDER: the URL, header values, query values, a raw body, kv body
-// values and legacy fixed fields. ONE reader for both askers: the write refuses a tool rendering
-// `{{conversation_ref}}` without naming its integration, and the runtime mints the ref only for a
-// tool that renders it. Two readers could disagree, leaving a tool accepted that refuses every call.
-const DOUBLE_BRACE = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
+// values and legacy fixed fields. For what the request carries, ask `sentVariableNames`.
+const DOUBLE_BRACE = new RegExp(
+  `\\{\\{\\s*(${PLACEHOLDER_NAME_SOURCE})\\s*\\}\\}`,
+  "g",
+);
+const LONE_DOUBLE_BRACE = new RegExp(
+  `^\\{\\{\\s*(${PLACEHOLDER_NAME_SOURCE})\\s*\\}\\}$`,
+);
 
 export function renderedVariableNames(shapes: {
   urlTemplate?: unknown;
@@ -209,6 +216,8 @@ export function renderedVariableNames(shapes: {
   query?: unknown;
   body?: unknown;
   inputSchema?: unknown;
+  // When given, a body is read only for a method that sends one (POST, PUT, PATCH), as at runtime.
+  method?: unknown;
 }): Set<string> {
   const names = new Set<string>();
   const add = (tpl: unknown) => {
@@ -216,23 +225,199 @@ export function renderedVariableNames(shapes: {
     for (const m of tpl.matchAll(DOUBLE_BRACE)) names.add(m[1] as string);
   };
   add(shapes.urlTemplate);
-  if (isPlainObject(shapes.headers))
-    for (const v of Object.values(shapes.headers)) add(v);
-  if (isPlainObject(shapes.query))
-    for (const v of Object.values(shapes.query)) add(v);
-  const body = shapes.body;
+  // Header and query values are read the way the runtime reads them: a stored non-string is
+  // stringified (`["{{secret}}"]` becomes `{{secret}}`), a null query value is skipped, and a legacy
+  // array-shaped map is walked by its entries like an object. A value that cannot be stringified is
+  // skipped rather than thrown: this scan runs while an agent's tools are assembled, where one bad
+  // row must not take the others down (its own call still fails, as it always did).
+  for (const v of storedValues(shapes.headers)) add(stringified(v));
+  for (const v of storedValues(shapes.query))
+    if (v != null) add(stringified(v));
+  const body = sendsBody(shapes.method) ? shapes.body : undefined;
   if (isPlainObject(body)) {
     if (body.mode === "raw") add(body.raw);
     if (body.mode === "kv" && Array.isArray(body.rows)) {
       for (const row of body.rows) if (isPlainObject(row)) add(row.value);
     }
   }
-  if (isPlainObject(shapes.inputSchema)) {
-    for (const f of Object.values(shapes.inputSchema)) {
-      if (isPlainObject(f) && f.source === "fixed") add(f.value);
-    }
+  for (const f of storedValues(shapes.inputSchema)) {
+    if (isPlainObject(f) && f.source === "fixed") add(f.value);
   }
   return names;
+}
+
+// What of `renderedVariableNames` the request CARRIES. `buildHttpTool` drops a query value whose key the
+// URL already has, a body its method does not send, a body row a later one replaces, and a fixed field
+// nothing reads. A name found only there must not choose a message, ask for one or mint a reference.
+//
+// Given a call's values, the answer is that call's. Without them it is every name some call may carry:
+// a part whose fate depends on the values counts. Of a relative URL so do every fixed field and every
+// query value: the credential's base URL in front of it may read one, or change what the `?` starts.
+export function sentVariableNames(
+  shapes: Parameters<typeof renderedVariableNames>[0],
+  call?: CallValues,
+): Set<string> {
+  const { urlTemplate, headers, method } = shapes;
+  // An older row may hold the fields as an array, which the runtime reads by its entries.
+  const schema: Record<string, unknown> =
+    typeof shapes.inputSchema === "object" && shapes.inputSchema !== null
+      ? { ...shapes.inputSchema }
+      : {};
+  const baseUnseen =
+    typeof urlTemplate === "string" && urlTemplate.startsWith("/");
+  const inUrl = baseUnseen
+    ? new Set<string>()
+    : urlQueryKeys(urlTemplate, schema, call);
+  const given = Object.entries(
+    typeof shapes.query === "object" && shapes.query !== null
+      ? shapes.query
+      : {},
+  ).filter(([, v]) => v != null);
+  const query = Object.fromEntries(given.filter(([k]) => !inUrl.has(k)));
+  const stored = shapes.body;
+  const body =
+    isPlainObject(stored) && stored.mode === "kv" && Array.isArray(stored.rows)
+      ? { ...stored, rows: keptRows(stored.rows, schema, call) }
+      : stored;
+  const names = renderedVariableNames({
+    urlTemplate,
+    headers,
+    query,
+    body,
+    method,
+  });
+  // A body that is neither raw nor kv is the older shape, where the fields themselves are the body, or
+  // the query of a method with no body and no query of its own.
+  const mode = isPlainObject(shapes.body) ? shapes.body.mode : undefined;
+  const byField = mode !== "raw" && mode !== "kv";
+  const fields = Object.entries(schema).filter(([name]) => {
+    // A field named like the credential is never read by its name: the credential is.
+    if (baseUnseen || (names.has(name) && !isSecretName(name))) return true;
+    if (!byField) return false;
+    return sendsBody(method) || (given.length === 0 && !inUrl.has(name));
+  });
+  for (const n of renderedVariableNames({
+    inputSchema: Object.fromEntries(fields),
+  })) {
+    names.add(n);
+  }
+  return names;
+}
+
+// What a call resolves names from: the model's arguments and the conversation's values.
+export interface CallValues {
+  input: Record<string, unknown>;
+  context: Record<string, unknown>;
+}
+
+// The query keys a URL template writes out for certain. A name not known here is probed under two
+// spellings, so the key it makes is in only one of the readings and takes nothing out.
+function urlQueryKeys(
+  urlTemplate: unknown,
+  schema: Record<string, unknown>,
+  call?: CallValues,
+): Set<string> {
+  if (typeof urlTemplate !== "string") return new Set();
+  const keys = (unknown: string): string[] => {
+    const filled = urlTemplate.replace(DOUBLE_BRACE, (_token, name: string) => {
+      const value = knownValue(name, schema, call);
+      return value === null ? unknown : encodeURIComponent(value);
+    });
+    try {
+      return [...new URL(filled, "http://base.invalid").searchParams.keys()];
+    } catch {
+      return [];
+    }
+  };
+  const other = new Set(keys("__unknown_b__"));
+  return new Set(keys("__unknown_a__").filter((k) => other.has(k)));
+}
+
+// The text a name renders in the URL, in the order the runtime looks it up, or null when it is not
+// known: the credential, a value minted later, or any value but a fixed one when there is no call.
+function knownValue(
+  name: string,
+  schema: Record<string, unknown>,
+  call?: CallValues,
+): string | null {
+  if (isSecretName(name) || isRuntimeName(name)) return null;
+  if (call?.input[name] != null) return String(call.input[name]);
+  const inContext = (n: string) =>
+    !isSecretName(n) && call?.context[n] != null
+      ? String(call.context[n])
+      : null;
+  const field = Object.hasOwn(schema, name) ? schema[name] : undefined;
+  if (!isPlainObject(field) || field.source !== "fixed") return inContext(name);
+  if (typeof field.value !== "string") return "";
+  let known = true;
+  const text = field.value.replace(DOUBLE_BRACE, (_token, n: string) => {
+    const value = inContext(n);
+    if (value === null) known = false;
+    return value ?? "";
+  });
+  return known ? text : null;
+}
+
+// The rows of a kv body that reach it: of two with one key, the later writes over the earlier. A row
+// that is only a field the model may leave out can write nothing, so it replaces no other.
+function keptRows(
+  rows: unknown[],
+  schema: Record<string, unknown>,
+  call?: CallValues,
+): unknown[] {
+  const written = new Set<string>();
+  return rows
+    .toReversed()
+    .filter((row) => {
+      if (!isPlainObject(row) || typeof row.key !== "string") return false;
+      const key = row.key.trim();
+      if (!key || written.has(key)) return false;
+      const value = typeof row.value === "string" ? row.value : "";
+      const lone = value.match(LONE_DOUBLE_BRACE)?.[1];
+      if (lone === undefined || !leftOut(lone, schema, call)) written.add(key);
+      return true;
+    })
+    .toReversed();
+}
+
+function isRuntimeName(name: string): boolean {
+  return name === "conversation_ref" || isProactiveName(name);
+}
+
+// Whether the call comes without this field of the model, or could when there is no call to ask. An
+// entry that is not an object is a field with no settings, as the runtime reads it. A name the runtime
+// supplies is never one, whatever an older row declares.
+function leftOut(
+  name: string,
+  schema: Record<string, unknown>,
+  call?: CallValues,
+): boolean {
+  if (isRuntimeName(name)) return false;
+  if (!Object.hasOwn(schema, name)) return false;
+  const field = schema[name];
+  if (isPlainObject(field) && field.source === "fixed") return false;
+  if (call) return call.input[name] == null;
+  return !isPlainObject(field) || !field.required;
+}
+
+function sendsBody(method: unknown): boolean {
+  if (typeof method !== "string") return true;
+  const m = method.toUpperCase();
+  return m === "POST" || m === "PUT" || m === "PATCH";
+}
+
+// The values of a stored map, which older rows may hold as an array.
+function storedValues(map: unknown): unknown[] {
+  return typeof map === "object" && map !== null ? Object.values(map) : [];
+}
+
+function stringified(v: unknown): string | undefined {
+  if (typeof v === "string") return v;
+  try {
+    return String(v);
+  } catch {
+    return undefined;
+  }
 }
 
 function fieldNames(schema: unknown): string[] {

@@ -42,6 +42,7 @@ import type { SchedulerJobKind } from "@/modules/scheduler/service";
 import { factsLine } from "../database/facts";
 import { type Formatters, formatters } from "../database/format";
 import { InstanceAlertChannels } from "./InstanceAlertChannels";
+import { jobKindLabel } from "./job-kinds";
 import {
   formatSignalValue,
   historyPeak,
@@ -173,7 +174,10 @@ function ThresholdModal({
         signal
           ? choices
             ? t("instanceHealth.kindThresholdTitle", "Thresholds: {{kind}}", {
-                kind: throughputOfSignal(signal.signal)?.kind ?? "",
+                kind: jobKindLabel(
+                  throughputOfSignal(signal.signal)?.kind ?? "",
+                  t,
+                ),
               })
             : t("instanceHealth.thresholdTitle", "Threshold: {{signal}}", {
                 signal: signalLabel(signal.signal, t),
@@ -325,7 +329,7 @@ function SignalCard({
   // as a curve on the right, not as an hour.
   windowMs: number;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const firing = (alerts ?? [signal]).find(
     (s) => s.firing && (s.signal === signal.signal || !s.stale),
   );
@@ -346,7 +350,9 @@ function SignalCard({
           {signal.stale && (
             <Badge variant="warning">
               {t("instanceHealth.signalStale", "Not updated since {{time}}", {
-                time: signal.at ? new Date(signal.at).toLocaleTimeString() : "",
+                time: signal.at
+                  ? new Date(signal.at).toLocaleTimeString(i18n.language)
+                  : "",
               })}
             </Badge>
           )}
@@ -509,7 +515,10 @@ function signalDetail(
     const kinds = Object.entries(health.schedulerKinds)
       .filter(([kind]) => JOB_LANE[kind as SchedulerJobKind] === lane)
       .sort(([, a], [, b]) => b - a)
-      .map(([kind, age]) => `${kind} ${formatSignalValue(age, "ms")}`);
+      .map(
+        ([kind, age]) =>
+          `${jobKindLabel(kind, t)} ${formatSignalValue(age, "ms")}`,
+      );
     return kinds.length > 0
       ? kinds.join(" · ")
       : t("instanceHealth.laneIdle", "No job overdue");
@@ -632,7 +641,7 @@ export function InstanceHealthPage({ pollMs = POLL_MS }: { pollMs?: number }) {
             {t(
               "instanceHealth.stale",
               "Could not refresh since {{time}}: the figures below are from before then.",
-              { time: staleSince.toLocaleTimeString() },
+              { time: staleSince.toLocaleTimeString(i18n.language) },
             )}
           </div>
         )}

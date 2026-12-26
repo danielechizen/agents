@@ -10,6 +10,7 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  Table2,
   Webhook,
   Wrench,
 } from "lucide-react";
@@ -35,6 +36,10 @@ import {
   McpServerInstructions,
   McpToolArgs,
 } from "@/client/components/mcp/DiscoveredMcpTools";
+import {
+  ChatwootTargetsWarning,
+  useChatwootTargets,
+} from "@/client/hooks/useChatwootTargets";
 import { api } from "@/client/lib/api";
 import { apiErrorMessage } from "@/client/lib/apiError";
 import { nativeToolMeta } from "@/client/lib/nativeTools";
@@ -44,6 +49,10 @@ import {
 } from "@/client/lib/toolpackTools";
 import { cn } from "@/client/lib/utils";
 import { CodeToolEditModal } from "@/client/pages/resources/CodeToolEditModal";
+import {
+  TableModal,
+  type TableModalPayload,
+} from "@/client/pages/resources/data-tables/TableModal";
 import {
   DocumentStarterModal,
   type Starter,
@@ -61,10 +70,16 @@ import { TOOL_INSTRUCTIONS_MAX } from "@/modules/agents/text-caps";
 import { DECISION_ACTION_TOOLS } from "@/modules/decisions/config";
 import { FieldSize, SourceTokens, ToolTokens } from "./CallFloor";
 import {
+  ConversationPriorityFields,
+  type ConversationPriorityState,
+} from "./ConversationPriorityFields";
+import {
   CrossInboxCaseFields,
   type CrossInboxCaseState,
 } from "./CrossInboxCaseFields";
 import { nativeToolAnchor } from "./editorTabs";
+import { HandoffDestinationsFields } from "./HandoffDestinationsFields";
+import type { ConditionAttributes } from "./PromptConditions";
 import {
   ResolveConversationFields,
   type ResolveConversationState,
@@ -138,10 +153,18 @@ const OPEN_CASE_TOOL = "open_case_in_inbox";
 const SEND_IMAGE_TOOL = "send_image";
 // resolve_conversation can write the operator's labels on close.
 const RESOLVE_TOOL = "resolve_conversation";
+// set_conversation_priority takes a note and a list of the priorities it may set.
+const PRIORITY_TOOL = "set_conversation_priority";
+
+// Past this many tables the choice between them starts to go wrong.
+const MANY_TABLES = 5;
 
 interface Props {
   // The agent being edited: scopes the handoff target picker to the accounts it serves.
   agentId: string;
+  // The attributes this agent selects in Data in context: a condition in a case text that reads
+  // another is refused on save, so the editor marks it first.
+  conditionAttributes?: ConditionAttributes;
   // WHETHER THIS AGENT ONLY WATCHES. A monitoring turn builds its Chatwoot client MUTED, and the
   // assembly drops every tool that puts something in front of the customer (the natives flagged
   // `deliversToCustomer`, the document tools, a toolpack's delivery tools), so offering those grants
@@ -170,6 +193,8 @@ interface Props {
   // steps), appended to its model-facing description. Persisted in agent.settings.kanban.instructions.
   kanbanInstructions: string;
   setKanbanInstructions: (v: string) => void;
+  kanbanRequireBasis: boolean;
+  setKanbanRequireBasis: (v: boolean) => void;
   // Operator-authored guidance for set_custom_attribute + set_labels (when to use each scope/label/
   // attribute), appended to their model-facing descriptions. Persisted in agent.settings.toolGuidance.
   customAttributeInstructions: string;
@@ -185,6 +210,9 @@ interface Props {
   // The labels resolve_conversation writes before it closes (agent.settings.resolveConversation).
   resolveConversation: ResolveConversationState;
   setResolveConversation: (v: ResolveConversationState) => void;
+  // set_conversation_priority's note and allowed priorities (toolGuidance, setConversationPriority).
+  conversationPriority: ConversationPriorityState;
+  setConversationPriority: (v: ConversationPriorityState) => void;
   // The refused note this editor draws, if the standing refusal is about one -- see ToolRefusals.
   refusals: ToolRefusals;
   setCustomAttributeInstructions: (v: string) => void;
@@ -564,6 +592,7 @@ export function offeredPackTools<T extends { deliversToCustomer?: boolean }>(
 // the Knowledge tab; this component preserves any RAG grant untouched.
 export function ToolGrantsEditor({
   agentId,
+  conditionAttributes,
   observing,
   voice,
   decides,
@@ -577,6 +606,8 @@ export function ToolGrantsEditor({
   setHandoff,
   kanbanInstructions,
   setKanbanInstructions,
+  kanbanRequireBasis,
+  setKanbanRequireBasis,
   customAttributeInstructions,
   crossInboxCase,
   setCrossInboxCase,
@@ -584,6 +615,8 @@ export function ToolGrantsEditor({
   setSendImage,
   resolveConversation,
   setResolveConversation,
+  conversationPriority,
+  setConversationPriority,
   refusals,
   setCustomAttributeInstructions,
   labelInstructions,
@@ -617,6 +650,10 @@ export function ToolGrantsEditor({
   const codeToolModal = useModalController<{ id?: string }>();
   const mcpModal = useModalController<{ id?: string }>();
   const integrationModal = useModalController<{ id?: string }>();
+  const tableModal = useModalController<TableModalPayload>();
+  const [openingTable, setOpeningTable] = useState<string | null>(null);
+  const tableSession = useRef(0);
+  const grantedTables = grants.filter((g) => g.source === "DATA_TABLE").length;
   // Documents are the one grant whose target has a PICTURE, and the row alone (name, tool name, one
   // line of description) does not answer the question the operator is actually asking here: what
   // does this print? The same modal Components uses, so the preview and the wording are editable
@@ -719,6 +756,13 @@ export function ToolGrantsEditor({
   const resolveEntry = offeredToRules(RESOLVE_TOOL)
     ? catalog.native.find((n) => n.name === RESOLVE_TOOL)
     : undefined;
+  const priorityEnabled = selectedNative.has(PRIORITY_TOOL);
+  const priorityEntry = offeredToRules(PRIORITY_TOOL)
+    ? catalog.native.find((n) => n.name === PRIORITY_TOOL)
+    : undefined;
+  const priorityConfigured =
+    (!decides && conversationPriority.instructions.trim() !== "") ||
+    conversationPriority.allowed.length > 0;
 
   // True when any ENABLED configurable native tool holds non-default config: surfaces a dot on the
   // collapsed section header so the operator knows hidden settings are in play. Mirrors each card's
@@ -728,7 +772,8 @@ export function ToolGrantsEditor({
       (handoff.mode !== "route" ||
         handoff.instructions.trim() !== "" ||
         !transferWithSummary)) ||
-    (kanbanEnabled && kanbanInstructions.trim() !== "") ||
+    (kanbanEnabled &&
+      (kanbanInstructions.trim() !== "" || kanbanRequireBasis)) ||
     (attrEnabled && customAttributeInstructions.trim() !== "") ||
     (labelEnabled &&
       (labelInstructions.trim() !== "" ||
@@ -738,41 +783,13 @@ export function ToolGrantsEditor({
     (updateKanbanEnabled && updateKanbanTaskInstructions.trim() !== "") ||
     (openCaseEnabled && crossInboxCase.targetInboxId !== "") ||
     (sendImageEnabled && !sendImageNoHost) ||
-    (resolveEnabled && resolveConversation.assignLabels.length > 0);
+    (resolveEnabled && resolveConversation.assignLabels.length > 0) ||
+    (priorityEnabled && priorityConfigured);
 
   // Agents/teams + the accounts the agent serves, for the "pinned" handoff target picker. Scoped to
   // the agent (by its bound inboxes): a pinned target is account-scoped, so it is only offered when the
   // agent serves exactly ONE account. Fetched once the handoff tool is enabled (degrades to empty).
-  const [handoffData, setHandoffData] = useState<{
-    agents: Array<{ id: number; name: string }>;
-    teams: Array<{ id: number; name: string }>;
-    accounts: Array<{
-      instanceId: string;
-      accountId: number;
-      accountName: string | null;
-    }>;
-  } | null>(null);
-  useEffect(() => {
-    if (!handoffEnabled || handoffData) return;
-    void (async () => {
-      try {
-        const { data } = await api.api.v1.chatwoot["agents-teams"]({
-          agentId,
-        }).get();
-        setHandoffData(
-          data
-            ? {
-                agents: data.agents,
-                teams: data.teams,
-                accounts: data.accounts,
-              }
-            : { agents: [], teams: [], accounts: [] },
-        );
-      } catch {
-        setHandoffData({ agents: [], teams: [], accounts: [] });
-      }
-    })();
-  }, [handoffEnabled, handoffData, agentId]);
+  const handoffData = useChatwootTargets(agentId, handoffEnabled);
   // PICKING a pinned target needs exactly one account (0 ⇒ no inbox bound, ≥2 ⇒ the listing comes
   // back empty, because agent and team ids are account-scoped). `pinnedHint` explains why it is
   // disabled; `pinnedInstanceId` is stored with the target.
@@ -796,24 +813,81 @@ export function ToolGrantsEditor({
   // A pinned target that stands even though this editor cannot offer the list: shown read-only.
   const pinnedKept =
     handoff.mode === "pinned" && pinnedStoredUsable && !!storedPinnedAccount;
+  // A saved agent the listing no longer offers, someone who is not a member of this agent's inboxes:
+  // the runtime still assigns the pin as configured, to someone who does not see the conversations,
+  // so the picker names the saved id as unavailable and asks for a replacement. Only when Chatwoot returned the list: a saved target from
+  // a list it did not return is kept as saved, unjudged.
+  const pinnedItems = [
+    ...(handoffData?.agents ?? []).map((a) => ({
+      value: `agent:${a.id}`,
+      label: a.name,
+      description: t("editor.handoffAgents", "Agents"),
+    })),
+    ...(handoffData?.teams ?? []).map((tm) => ({
+      value: `team:${tm.id}`,
+      label: tm.name,
+      description: t("editor.handoffTeams", "Teams"),
+    })),
+  ];
+  const handoffUnreadable = handoffData?.unreadable ?? [];
+  const handoffFailed = !!handoffData?.failed;
+  // CHOOSING a new pin needs something to choose: a connected account whose inboxes have no member
+  // and which has no team offers nothing, and a pin saved from an empty list has no target at all.
+  // A pin already saved is kept regardless (see the mode's `disabled` below).
+  const pinnedSelectable = pinnedOfferable && pinnedItems.length > 0;
+  const pinnedSavedUnlisted =
+    handoff.mode === "pinned" &&
+    pinnedOfferable &&
+    !!handoff.target &&
+    !pinnedItems.some((i) => i.value === handoff.target);
+  const pinnedUnverified =
+    pinnedSavedUnlisted &&
+    handoffUnreadable.includes(
+      handoff.target.startsWith("agent:") ? "members" : "teams",
+    );
+  const pinnedUnavailable =
+    pinnedSavedUnlisted &&
+    !pinnedUnverified &&
+    handoff.target.startsWith("agent:");
+  // A pinned agent who is a member of some of this agent's inboxes but not all: transfers from the
+  // others still go to them, without them seeing those conversations, so the inboxes are named.
+  const pinnedGaps =
+    handoff.mode === "pinned" &&
+    pinnedOfferable &&
+    handoff.target.startsWith("agent:")
+      ? (handoffData?.pinGaps[handoff.target.slice("agent:".length)] ?? [])
+      : [];
   const pinnedHint = !handoffData
     ? t("common.loading", "Loading…")
-    : handoffAccounts.length === 0
+    : handoffFailed
       ? t(
-          "editor.handoffPinnedNoInbox",
-          "Attach this agent to at least one inbox in the Channels tab first, to answer or to observe it.",
+          "editor.handoffTargetsLoadFailed",
+          "Could not load the agents and teams from Chatwoot. Reload the page to try again.",
         )
-      : handoffAccounts.length > 1
-        ? decides
-          ? t(
-              "editor.handoffPinnedMultiAccountDecisions",
-              "This agent serves inboxes in different Chatwoot accounts; use Chatwoot routing.",
-            )
-          : t(
-              "editor.handoffPinnedMultiAccount",
-              "This agent serves inboxes in different Chatwoot accounts; use “Let the AI choose”.",
-            )
-        : undefined;
+      : handoffAccounts.length === 0
+        ? t(
+            "editor.handoffPinnedNoInbox",
+            "Attach this agent to at least one inbox in the Channels tab first, to answer or to observe it.",
+          )
+        : handoffAccounts.length > 1
+          ? decides
+            ? t(
+                "editor.handoffPinnedMultiAccountDecisions",
+                "This agent serves inboxes in different Chatwoot accounts; use Chatwoot routing.",
+              )
+            : t(
+                "editor.handoffPinnedMultiAccount",
+                "This agent serves inboxes in different Chatwoot accounts; use “Let the AI choose”.",
+              )
+          : !pinnedSelectable
+            ? handoffUnreadable.length > 0
+              ? // NOTE: the incomplete-list warning, shown in every mode, already says why.
+                undefined
+              : t(
+                  "editor.handoffPinnedNoTargets",
+                  "No member of this agent's inboxes and no team to choose from in Chatwoot. Add members to the inbox or create a team in Chatwoot first.",
+                )
+            : undefined;
   // NOTE: auto-switch a "pinned" target to "agent_choice" once the fetched data shows it can no
   // longer be used ANYWHERE (its account is not among the agent's, or it has no account recorded and
   // the agent serves several), and mark the Tools section unsaved. No loop: after it, mode !== "pinned".
@@ -1103,6 +1177,39 @@ export function ToolGrantsEditor({
     if (hasGrant((g) => g.source === "DOCUMENT" && g.documentTemplateId === id))
       return;
     addGrant({ source: "DOCUMENT", documentTemplateId: id });
+  }
+
+  function toggleTable(id: string) {
+    const on = (g: GrantState) =>
+      g.source === "DATA_TABLE" && g.dataTableId === id;
+    emit(
+      nonRag.some(on)
+        ? nonRag.filter((g) => !on(g))
+        : [...nonRag, { source: "DATA_TABLE", dataTableId: id }],
+    );
+  }
+
+  async function openTable(id: string) {
+    // The last click wins: a slower answer to an earlier one opens nothing.
+    const session = ++tableSession.current;
+    setOpeningTable(id);
+    try {
+      const { data, error: err } = await api.api.v1["data-tables"]({
+        id,
+      }).get();
+      if (session !== tableSession.current) return;
+      if (err || !data) throw err;
+      tableModal.open({ table: data.table });
+    } catch (e) {
+      if (session !== tableSession.current) return;
+      showToast(
+        apiErrorMessage(e) ||
+          t("editor.tools.tableOpenError", "Could not open this table."),
+        "error",
+      );
+    } finally {
+      if (session === tableSession.current) setOpeningTable(null);
+    }
   }
 
   const loadStarters = useCallback(async (locale: string) => {
@@ -1627,6 +1734,99 @@ export function ToolGrantsEditor({
         </Section>
       )}
 
+      {!decides && (
+        <Section
+          id="tools-tables"
+          icon={Table2}
+          title={t("editor.tools.tables", "Tables")}
+          description={t(
+            "editor.tools.tablesDesc",
+            "Tables this agent looks up to answer with the exact value. What it reads can be said to the customer.",
+          )}
+          action={
+            <CreateButton
+              label={t("editor.tools.createNew", "New")}
+              onClick={() => {
+                // An edit still being fetched must not open over the new table.
+                tableSession.current++;
+                setOpeningTable(null);
+                tableModal.open({});
+              }}
+            />
+          }
+        >
+          {grantedTables > MANY_TABLES && (
+            <p className="border-warning bg-warning-soft text-text-primary rounded-lg border px-3 py-2 text-xs">
+              {t(
+                "editor.tools.manyTables",
+                "{{n}} tables are on. Each one adds to every call, and with many of them the agent can look in the wrong one. Keep only the ones it needs.",
+                { n: grantedTables },
+              )}
+            </p>
+          )}
+          {catalog.dataTables.length === 0 ? (
+            <p className="text-text-muted text-xs">
+              {t(
+                "editor.tools.noTables",
+                "No tables yet. Create one with New, or from a CSV in Components.",
+              )}
+            </p>
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {catalog.dataTables.map((table) => (
+                <EditableCard
+                  key={table.id}
+                  editLabel={t("common.edit", "Edit")}
+                  onEdit={() => void openTable(table.id)}
+                  busy={openingTable === table.id}
+                >
+                  <SelectableCard
+                    selected={nonRag.some(
+                      (g) =>
+                        g.source === "DATA_TABLE" && g.dataTableId === table.id,
+                    )}
+                    onToggle={() => toggleTable(table.id)}
+                    icon={Table2}
+                    title={table.name}
+                    meta={
+                      <ToolTokens
+                        tool={{ name: table.toolName, kind: "table" }}
+                      />
+                    }
+                    badge={
+                      <Badge
+                        variant={table.rowCount === 0 ? "warning" : "secondary"}
+                      >
+                        {table.rowCount === 0
+                          ? t("editor.tools.tableEmpty", "No rows")
+                          : t("editor.tools.tableRows", "Rows: {{rows}}", {
+                              rows: table.rowCount.toLocaleString(
+                                i18n.language,
+                              ),
+                            })}
+                      </Badge>
+                    }
+                    description={
+                      table.available
+                        ? (table.description ?? undefined)
+                        : table.enabled
+                          ? t(
+                              "editor.tools.tableHidden",
+                              "Every column is hidden from agents, so the agent will not see this table.",
+                            )
+                          : t(
+                              "editor.tools.tableDisabled",
+                              "Off: the agent will not see this table.",
+                            )
+                    }
+                  />
+                </EditableCard>
+              ))}
+            </div>
+          )}
+        </Section>
+      )}
+
       {/* A DOCUMENT IS AN ATTACHMENT TO THE CUSTOMER, so the muted assembly does not build one: the
           tools this section grants would exist in the console and never in the turn. */}
       {!observing && !voice && !decides && (
@@ -1750,7 +1950,8 @@ export function ToolGrantsEditor({
                 n.name !== UPDATE_KANBAN_TOOL &&
                 n.name !== OPEN_CASE_TOOL &&
                 n.name !== SEND_IMAGE_TOOL &&
-                n.name !== RESOLVE_TOOL,
+                n.name !== RESOLVE_TOOL &&
+                n.name !== PRIORITY_TOOL,
             )
             .map((n) => {
               const meta = nativeToolMeta(n.name, t);
@@ -1856,7 +2057,7 @@ export function ToolGrantsEditor({
                     // Never disable the mode the config is ALREADY in and the runtime still honors:
                     // a disabled current value reads as "this is broken, fix it" about a setting
                     // that works.
-                    disabled: !pinnedOfferable && !pinnedKept,
+                    disabled: handoff.mode !== "pinned" && !pinnedSelectable,
                     disabledHint: pinnedHint,
                   },
                   // Not offered where no model chooses. A stored one stays visible, disabled, so the
@@ -1876,9 +2077,32 @@ export function ToolGrantsEditor({
                 ]}
               />
             </FormField>
-            {handoffData && !pinnedOfferable && !pinnedKept && (
-              <p className="text-text-muted text-xs">{pinnedHint}</p>
+            {!!handoffData?.inboxesWithoutMembers.length && (
+              <p className="text-warning text-xs" role="status">
+                {t(
+                  "editor.handoffInboxWithoutMembers",
+                  "These inboxes have no members in Chatwoot: {{inboxes}}. Until you add members to the inbox in Chatwoot, no agent is offered for their conversations, and a handoff to a team sets the team without assigning anyone in it.",
+                  {
+                    inboxes: handoffData.inboxesWithoutMembers
+                      .map((i) => i.name)
+                      .join(", "),
+                  },
+                )}
+              </p>
             )}
+            {/* One incomplete-list warning for every mode: a member list Chatwoot did not return
+                means the inboxes named above may not be all, whatever the mode. */}
+            <ChatwootTargetsWarning
+              data={handoffData}
+              needs={["members", "teams"]}
+            />
+            {handoffData &&
+              !handoffFailed &&
+              !pinnedSelectable &&
+              !pinnedKept &&
+              pinnedHint && (
+                <p className="text-text-muted text-xs">{pinnedHint}</p>
+              )}
             {pinnedKept && !pinnedOfferable && (
               <p className="text-text-muted text-xs">
                 {t(
@@ -1898,7 +2122,7 @@ export function ToolGrantsEditor({
                 group
                 description={t(
                   "editor.handoffPickHint",
-                  "Loaded from your Chatwoot instance.",
+                  "The members of this agent's inboxes and the account's teams, loaded from Chatwoot.",
                 )}
               >
                 <Dropdown
@@ -1913,38 +2137,77 @@ export function ToolGrantsEditor({
                     })
                   }
                   items={[
-                    ...(handoffData?.agents ?? []).map((a) => ({
-                      value: `agent:${a.id}`,
-                      label: a.name,
-                      description: t("editor.handoffAgents", "Agents"),
-                    })),
-                    ...(handoffData?.teams ?? []).map((tm) => ({
-                      value: `team:${tm.id}`,
-                      label: tm.name,
-                      description: t("editor.handoffTeams", "Teams"),
-                    })),
+                    ...pinnedItems,
+                    ...(pinnedUnavailable || pinnedUnverified
+                      ? [
+                          {
+                            value: handoff.target,
+                            label: pinnedUnverified
+                              ? t(
+                                  "editor.handoffSavedTarget",
+                                  "Saved (#{{id}})",
+                                  {
+                                    id: handoff.target.split(":")[1] ?? "",
+                                  },
+                                )
+                              : t(
+                                  "editor.handoffUnavailableTarget",
+                                  "Unavailable (#{{id}})",
+                                  { id: handoff.target.split(":")[1] ?? "" },
+                                ),
+                            disabled: true,
+                          },
+                        ]
+                      : []),
                   ]}
                 />
-                {handoffData &&
-                  handoffData.agents.length === 0 &&
-                  handoffData.teams.length === 0 && (
-                    <span className="text-text-muted text-xs">
-                      {t(
-                        "editor.handoffNoTargets",
-                        "No agents or teams found. Connect a Chatwoot instance first.",
-                      )}
-                    </span>
-                  )}
+                {pinnedUnavailable && (
+                  <span className="text-warning text-xs" role="status">
+                    {t(
+                      "editor.handoffUnavailableTargetHint",
+                      "The saved agent is not a member of this agent's inboxes in Chatwoot, or left the account. Transfers still try to assign them. Choose another agent or team.",
+                    )}
+                  </span>
+                )}
+                {pinnedGaps.length > 0 && (
+                  <span className="text-warning text-xs" role="status">
+                    {t(
+                      "editor.handoffPinnedNotInInboxes",
+                      "This agent is not a member of these inboxes in Chatwoot: {{inboxes}}. Transfers from their conversations still try to assign them.",
+                      { inboxes: pinnedGaps.join(", ") },
+                    )}
+                  </span>
+                )}
+                {/* No "no targets" line: a connected account with no member in any inbox is named by
+                    the warning above, and a list Chatwoot did not return by the incomplete-list one. */}
               </FormField>
             )}
             {handoff.mode === "agent_choice" && !decides && (
               <p className="text-text-muted text-xs">
-                {t(
-                  "editor.handoffAgentChoiceHint",
-                  "The AI automatically sees your Chatwoot agents and teams and picks one when handing off. Optionally steer it from the instructions (e.g. send billing questions to Finance).",
-                )}
+                {handoff.destinations.length > 0
+                  ? t(
+                      "editor.handoffAgentChoiceListHint",
+                      "The AI picks one of the destinations selected below when handing off. Optionally steer it from the instructions (e.g. send billing questions to Finance).",
+                    )
+                  : t(
+                      "editor.handoffAgentChoiceHint",
+                      "The AI sees the members of the conversation's inbox and your Chatwoot teams, and picks one when handing off. Optionally steer it from the instructions (e.g. send billing questions to Finance).",
+                    )}
               </p>
             )}
+            {handoff.mode === "agent_choice" &&
+              !decides &&
+              handoffData &&
+              !handoffFailed &&
+              (pinnedOfferable || handoff.destinations.length > 0) && (
+                <HandoffDestinationsFields
+                  handoff={handoff}
+                  setHandoff={setHandoff}
+                  teams={handoffData.teams}
+                  agents={handoffData.agents}
+                  instanceId={pinnedInstanceId}
+                />
+              )}
             {!decides && (
               <FormField
                 label={t("editor.handoffInstructions", "Transfer instructions")}
@@ -1985,7 +2248,10 @@ export function ToolGrantsEditor({
             title={nativeToolMeta(KANBAN_TOOL, t).label}
             meta={<ToolTokens tool={{ name: KANBAN_TOOL, kind: "native" }} />}
             description={nativeToolMeta(KANBAN_TOOL, t).description}
-            configured={!decides && kanbanInstructions.trim() !== ""}
+            configured={
+              !decides &&
+              (kanbanInstructions.trim() !== "" || kanbanRequireBasis)
+            }
           >
             {!decides && (
               <FormField
@@ -2013,6 +2279,21 @@ export function ToolGrantsEditor({
                   sentWith="toolDescription"
                 />
               </FormField>
+            )}
+            {/* Asked of a model: questions and rules have none, and no rule moves the card. */}
+            {!decides && (
+              <SwitchField
+                checked={kanbanRequireBasis}
+                onCheckedChange={setKanbanRequireBasis}
+                label={t(
+                  "editor.kanbanRequireBasis",
+                  "Check what the customer said before moving the card",
+                )}
+                help={t(
+                  "editor.kanbanRequireBasisHelp",
+                  "Before moving the card, the AI must pick from a list what the conversation says about the target step. If it marks that the customer is only asking or that the step hasn't happened yet, the card stays put and the AI is told which step it's in.\n\nTurn this on if your agent uses gpt-6-luna and customers often ask about status, deadlines, cancellations or what might happen. In tests, this helped keep the AI from moving the card and telling the customer they'd canceled when they'd only asked about a fee.\n\nWith other models, leave this off by default, as they rarely moved cards by mistake in tests and one stopped recording quoted prices on the card. With it on, even after “go ahead and confirm,” the AI may say it can't confirm the booking and hand off to a human.",
+                )}
+              />
             )}
           </ConfigurableToolCard>
         )}
@@ -2083,6 +2364,7 @@ export function ToolGrantsEditor({
           >
             <CrossInboxCaseFields
               agentId={agentId}
+              conditionAttributes={conditionAttributes}
               value={crossInboxCase}
               onChange={setCrossInboxCase}
             />
@@ -2131,6 +2413,25 @@ export function ToolGrantsEditor({
               agentId={agentId}
               value={resolveConversation}
               onChange={setResolveConversation}
+            />
+          </ConfigurableToolCard>
+        )}
+        {priorityEntry && (
+          <ConfigurableToolCard
+            selected={priorityEnabled}
+            id={nativeToolAnchor(PRIORITY_TOOL)}
+            onToggle={() => toggleNative(PRIORITY_TOOL)}
+            icon={nativeToolMeta(PRIORITY_TOOL, t).icon}
+            title={nativeToolMeta(PRIORITY_TOOL, t).label}
+            meta={<ToolTokens tool={{ name: PRIORITY_TOOL, kind: "native" }} />}
+            description={nativeToolMeta(PRIORITY_TOOL, t).description}
+            configured={priorityConfigured}
+          >
+            <ConversationPriorityFields
+              conversationPriority={conversationPriority}
+              setConversationPriority={setConversationPriority}
+              showInstructions={!decides}
+              instructionsError={refusals.priorityInstructions}
             />
           </ConfigurableToolCard>
         )}
@@ -2353,6 +2654,21 @@ export function ToolGrantsEditor({
         modal={integrationModal}
         sharedNotice
         onSaved={onIntegrationSaved}
+      />
+      <TableModal
+        modal={tableModal}
+        onSaved={(table) => {
+          // NOTE: granted first, then refreshed; the reason is on `onToolSaved` above.
+          if (
+            !tableModal.payload?.table &&
+            !hasGrant(
+              (g) => g.source === "DATA_TABLE" && g.dataTableId === table.id,
+            )
+          ) {
+            addGrant({ source: "DATA_TABLE", dataTableId: table.id });
+          }
+          void onCatalogChange();
+        }}
       />
       {/* A save here changes the tool the agent sees (its name, its wording, whether it is
           available at all), so the catalog has to be refetched, exactly like the other three. */}

@@ -1,5 +1,9 @@
 import { clipText } from "@/lib/text";
 import { DELAY_MAX_MINUTES, delayRange } from "@/modules/agents/number-ranges";
+import {
+  readTemplateChoice,
+  type TemplateChoice,
+} from "@/modules/service-window/service";
 // Per-agent follow-up configuration from agent.settings.followUp.
 // Same reader/default/clamp pattern as debounce/stt/tts/split/serviceWindow.
 //
@@ -27,6 +31,9 @@ export interface FollowUpStep {
   // left on for every other step: a payment-deadline step only means anything WHILE the booking is
   // unconfirmed. Deliberately not a notion of "paid": the platform cannot know what that means.
   ignoreAppointmentPause?: boolean;
+  // The approved template THIS step sends outside the 24h window, ahead of the kind's and the
+  // default (docs/service-window.md). Inside the window the step's instructions still apply.
+  template?: TemplateChoice;
 }
 
 export interface FollowUpConfig {
@@ -63,12 +70,21 @@ function laterOf(a: Date | null, b: Date | null): Date | null {
 // neither happened. The sweep's SQL, the handler's re-check and the console's estimate compute the
 // same expression, or they disagree about one conversation. Not `lastInboundAt` alone: a row the
 // mirror created from a non-message event has no inbound instant, even right after our reply.
+// `silenceResetAt` moves a silence that exists and never opens one: the conversation
+// coming into the bot's hands, or a person answering the customer, is our side moving, but where
+// neither side ever spoke there is no silence to chase.
 export function silenceStartedAt(
   lastInboundAt: Date | null,
   lastRepliedAt: Date | null,
+  silenceResetAt: Date | null,
 ): Date | null {
-  return laterOf(lastInboundAt, lastRepliedAt);
+  const spoken = laterOf(lastInboundAt, lastRepliedAt);
+  return spoken === null ? null : laterOf(spoken, silenceResetAt);
 }
+
+// The same expression in SQL, for the sweep and its write-time re-check. `c` is the conversations row.
+export const SILENCE_STARTED_AT_SQL = `CASE WHEN GREATEST(c.last_inbound_at, c.last_replied_at) IS NULL THEN NULL
+  ELSE GREATEST(c.last_inbound_at, c.last_replied_at, c.silence_reset_at) END`;
 
 // The episode a follow-up job belongs to, written by the sweep that arms it and carried by every
 // reschedule: the silence start in epoch ms, as text so the sweep's SQL builds the same string
@@ -81,14 +97,20 @@ export function followUpEpisodeKey(silenceStart: Date): string {
 // When the conversation last moved, our own sends included. `lastEventAt` only advances when
 // Chatwoot's webhook for our message comes back, so until then it reads as days of idleness and would
 // fire step 0 right behind the answer. A proactive send (reminder, `agent_nudge`) moves this floor
-// but never the silence start, which would restart the ladder at every step.
-// Identical in SQL: GREATEST(c.last_event_at, c.last_replied_at, c.last_proactive_at).
+// but never the silence start, which would restart the ladder at every step. A silence reset moves
+// both: Chatwoot's activity does not advance when a conversation is handed back, so
+// without it step 0 would be overdue at the very instant the bot takes the conversation.
+// Identical in SQL: GREATEST(c.last_event_at, c.last_replied_at, c.last_proactive_at, c.silence_reset_at).
 export function lastActivityAt(
   lastEventAt: Date | null,
   lastRepliedAt: Date | null,
   lastProactiveAt: Date | null,
+  silenceResetAt: Date | null,
 ): Date | null {
-  return laterOf(laterOf(lastEventAt, lastRepliedAt), lastProactiveAt);
+  return laterOf(
+    laterOf(laterOf(lastEventAt, lastRepliedAt), lastProactiveAt),
+    silenceResetAt,
+  );
 }
 
 // A fresh episode starts when there is a genuine customer message (control commands are not
@@ -98,8 +120,13 @@ export function isNewFollowUpEpisode(
   lastFollowUpAt: Date | null,
   lastInboundAt: Date | null,
   lastRepliedAt: Date | null = null,
+  silenceResetAt: Date | null = null,
 ): boolean {
-  const started = silenceStartedAt(lastInboundAt, lastRepliedAt);
+  const started = silenceStartedAt(
+    lastInboundAt,
+    lastRepliedAt,
+    silenceResetAt,
+  );
   if (started === null) return false;
   return lastFollowUpAt === null || started > lastFollowUpAt;
 }
@@ -185,6 +212,8 @@ export function parseFollowUpStep(raw: unknown): FollowUpStep | null {
   if (labels.length > 0) step.assignLabels = labels;
   if (bag.resolve === true) step.resolve = true;
   if (bag.ignoreAppointmentPause === true) step.ignoreAppointmentPause = true;
+  const template = readTemplateChoice(bag.template);
+  if (template) step.template = template;
   return step;
 }
 
@@ -196,6 +225,25 @@ export function closesWithoutModel(
   isLast: boolean,
 ): boolean {
   return isLast && step.resolve === true && !step.instructions;
+}
+
+// Whether a step after `index` can still reach a customer whose window closed on this one with no
+// template that went out: a later step that reaches the model and sends a template OTHER than the one
+// that just failed (`effective`: its own, else its kind's or the default). The same template would
+// fail the same way. One rule for both ladders, which otherwise end on the window's note.
+export function laterStepCanStillSend(
+  steps: readonly FollowUpStep[],
+  index: number,
+  effective: (step: FollowUpStep) => TemplateChoice | null,
+): boolean {
+  const current = steps[index];
+  const failed = JSON.stringify(current ? effective(current) : null);
+  const lastIdx = steps.length - 1;
+  return steps.some((s, i) => {
+    if (i <= index || closesWithoutModel(s, i === lastIdx)) return false;
+    const choice = effective(s);
+    return choice !== null && JSON.stringify(choice) !== failed;
+  });
 }
 
 export function readFollowUpConfig(settings: unknown): FollowUpConfig {

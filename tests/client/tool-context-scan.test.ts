@@ -54,6 +54,7 @@ describe("contextNamesReferencedBy", () => {
     // NOTE: the OpenAPI-style form, which a raw `{{name}}` scan would miss.
     ["{contact_id}", ["contact_id"]],
     ["{ contact_id }", ["contact_id"]],
+    ["{{proactive.order id}}", ["proactive.order id"]],
     // Not a context variable, so not a box: the operator does not supply these.
     ["{{secret}}", []],
     ["{{qty}}", []],
@@ -70,15 +71,27 @@ describe("contextNamesReferencedBy", () => {
     ).toEqual(expected);
   });
 
+  test("reads a value stored as a list, and no body a GET keeps", () => {
+    const names = (method: string) =>
+      contextNamesReferencedBy({
+        method,
+        urlTemplate: `https://${HOST}/v1/x`,
+        headers: { "x-id": ["{{proactive.id}}"] },
+        body: { mode: "raw", raw: "{{contact_id}}" },
+      });
+    expect(names("GET")).toEqual(["proactive.id"]);
+    expect(names("POST")).toEqual(["proactive.id", "contact_id"]);
+  });
+
   test("finds them in query, headers, a raw body and a fixed field value", () => {
     expect(
       contextNamesReferencedBy({
         urlTemplate: `https://${HOST}/v1/x`,
         query: { c: "{conversation_id}" },
         headers: { "x-inbox": "{{inbox_id}}" },
-        body: { mode: "raw", raw: '{"who": "{contact_name}"}' },
-        // NOTE: a legacy fixed field is a template too.
-        inputSchema: { who: { source: "fixed", value: "{contact_phone}" } },
+        body: { mode: "raw", raw: '{"who": "{contact_name}", "tel": "{tel}"}' },
+        // NOTE: a fixed field the request uses is a template too.
+        inputSchema: { tel: { source: "fixed", value: "{contact_phone}" } },
       }).sort(),
     ).toEqual(["contact_name", "contact_phone", "conversation_id", "inbox_id"]);
   });

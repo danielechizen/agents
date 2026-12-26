@@ -12,6 +12,7 @@ import {
   CONVERSATION_REF_VAR,
   DEFAULT_HTTP_TOOL_TIMEOUT_MS,
   type HttpToolDef,
+  scrubCredentialValues,
 } from "@/graph/tools/http";
 import {
   isExpectedResult,
@@ -24,21 +25,37 @@ import {
   readCappedBody,
 } from "@/lib/outbound";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
-import { resolveInjectableCredential } from "@/modules/vault/injectable";
+import { TokenRequestError } from "@/modules/vault/access-token";
+import {
+  renewInjectableCredential,
+  resolveCredentialFields,
+  resolveInjectableCredential,
+} from "@/modules/vault/injectable";
+import { secretTypeGrant } from "@/modules/vault/secret-types";
 import {
   dialableBaseUrl,
   formatVaultRef,
   readVaultRefId,
+  requireVaultRef,
 } from "@/modules/vault/service";
+import { storedTokenPrefix } from "@/modules/vault/token-config";
 import { unsupportedBodyShape } from "./body-shape";
 import {
   CONTEXT_VAR_NAMES,
   normalizeToolShapes,
-  renderedVariableNames,
+  sentVariableNames,
 } from "./normalize";
+import {
+  carriedProactiveFields,
+  proactiveFieldOf,
+  proactiveToken,
+} from "./proactive-placeholder";
 import { readResponseTemplateResult } from "./response-template";
 import {
   assertMaxResponseChars,
+  assertNoSecretFieldsUnattached,
+  assertProactiveNames,
+  assertSecretPlaceholdersFit,
   DEFAULT_HTTP_METHOD,
   readHttpMethod,
 } from "./service";
@@ -72,6 +89,7 @@ export interface ToolTestInput {
   // Values for the conversation/contact placeholders, which no model supplies and no test has.
   // Filtered to the names the runtime actually interpolates, so this cannot become a second way to
   // introduce a variable the editor does not know about.
+  // `proactive.<field>` names a data field of a proactive message the same way.
   context?: Record<string, string>;
 }
 
@@ -111,7 +129,17 @@ export interface ToolTestDeps {
   // The caller's deadline (an inbound lookup's delivery window): aborting it cancels the request,
   // not only the wait for it.
   signal?: AbortSignal;
+  // The data `{{proactive.<field>}}` reads, for a run with a message behind it (a button's action). A
+  // test has none, and takes the values from `context`.
+  proactiveData?: Record<string, unknown>;
   resolveCredentialImpl?: (ref: string) => Promise<string | null>;
+  renewCredentialImpl?: (
+    ref: string,
+    rejected: string,
+  ) => Promise<string | null>;
+  resolveCredentialFieldsImpl?: (
+    ref: string,
+  ) => Promise<Record<string, string> | null>;
 }
 
 export async function runToolTest(
@@ -143,26 +171,60 @@ export async function runToolTest(
   if (tpl.declared && !tpl.ok) throw new AppError(tpl.problem, 400);
   assertMaxResponseChars(d.maxResponseChars);
 
-  // NOTE: a test run has no conversation for `{{conversation_ref}}`. Refused up front because the
+  // A test run has no conversation for `{{conversation_ref}}`. Refused up front because the
   // runtime's own refusal would read as a problem with a definition that may be fine.
-  if (
-    renderedVariableNames(
-      normalizeToolShapes({
-        urlTemplate: d.urlTemplate,
-        headers: d.headers,
-        query: d.query,
-        body: d.body,
-        inputSchema: d.inputSchema,
-      }).shapes,
-    ).has(CONVERSATION_REF_VAR)
-  ) {
+  const { shapes } = normalizeToolShapes({
+    urlTemplate: d.urlTemplate,
+    headers: d.headers,
+    query: d.query,
+    body: d.body,
+    inputSchema: d.inputSchema,
+  });
+  const sent = sentVariableNames(
+    { ...shapes, method },
+    { input: input.args ?? {}, context: input.context ?? {} },
+  );
+  if (sent.has(CONVERSATION_REF_VAR)) {
     throw new AppError(
       "this tool sends {{conversation_ref}}, which only exists inside a conversation: a test run has none to hand. Try it from a test conversation instead.",
       400,
     );
   }
 
-  const credentialRef = d.credentialRef || null;
+  // The save's rule for these names, or a token it refuses would go out as text.
+  assertProactiveNames(shapes);
+  // The same for `{{proactive.<field>}}`: with no message behind the run, the operator types the values.
+  const proactiveData = deps.proactiveData ?? testProactiveData(input.context);
+  if (!deps.proactiveData) assertProactiveFilled(sent, proactiveData);
+
+  // A reference no reader parses is refused without echoing it: a stored column can hold arbitrary
+  // text, and the request would otherwise go out with empty fields. A parsed one is checked by the
+  // save's own rule, so the editor cannot send what the save refuses, and from then on the run uses
+  // the canonical reference that rule returns, the one the save would store (`vault:007` is
+  // `vault:7`); a stored tool's older spelling is made canonical by its caller (`runFetchBack`).
+  const givenRef = d.credentialRef || null;
+  if (givenRef && readVaultRefId(givenRef) === null) {
+    throw new AppError(
+      "credentialRef is not a vault reference (expected vault:<id>)",
+      400,
+    );
+  }
+  let credentialRef: string | null = null;
+  if (givenRef) {
+    // NOTE: a reference that no longer resolves (deleted while the editor was open) is the save's
+    // 400; a store failure is ours, like the metadata read below.
+    try {
+      credentialRef = await runScopedOn(base, ctx, (db) =>
+        requireVaultRef(db, givenRef, "credentialRef"),
+      );
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        `the credential could not be read: ${err instanceof Error ? err.message : String(err)}`,
+        500,
+      );
+    }
+  }
   // The credential's metadata, read where the turn reads it, so a typed credential
   // auto-injects as in production. Wrapped because it runs before the try around `invoke`, and a
   // store failure must still carry its reason.
@@ -178,6 +240,39 @@ export async function runToolTest(
     }
   }
 
+  // The save's rule for `{{secret}}` / `{{secret.<field>}}` against the credential's kind, asked
+  // before anything goes out: a placeholder the save refuses renders empty, and a test run would
+  // send that request to the real endpoint.
+  const testShapes = {
+    ...normalizeToolShapes({
+      urlTemplate: d.urlTemplate,
+      headers: d.headers,
+      query: d.query,
+      body: d.body,
+      inputSchema: d.inputSchema,
+    }).shapes,
+    method,
+  };
+  if (credentialRef) {
+    // The save's own check, on the stored entry: a multi-field value that cannot be read would send
+    // the request with empty fields to the real endpoint. A store failure is ours, like the
+    // metadata read above.
+    const ref = credentialRef;
+    try {
+      await runScopedOn(base, ctx, (db) =>
+        assertSecretPlaceholdersFit(db, testShapes, ref),
+      );
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(
+        `the credential could not be read: ${err instanceof Error ? err.message : String(err)}`,
+        500,
+      );
+    }
+  } else {
+    assertNoSecretFieldsUnattached(testShapes);
+  }
+
   const def: HttpToolDef = {
     name: d.name || "tool_test",
     method,
@@ -191,6 +286,7 @@ export async function runToolTest(
     credentialRef,
     credentialKind: meta?.kind ?? null,
     credentialParamName: meta?.paramName ?? null,
+    credentialTokenPrefix: meta?.tokenPrefix ?? null,
     credentialBaseUrl: meta?.baseUrl ?? null,
     ackMessage: null,
     outputSchema: d.outputSchema,
@@ -203,6 +299,11 @@ export async function runToolTest(
   }
 
   const notes: ToolTestNote[] = [];
+  // The values of a multi-field credential this run sent, or the tokens its credential obtained. The
+  // raw body below is scrubbed of them like the model's view is: an upstream that echoes the request
+  // back must not turn the editor's test into a way to read a write-only secret.
+  let fieldValues: string[] = [];
+  const obtainsToken = secretTypeGrant(meta?.kind) !== null;
   let seen: { status: number; body: Promise<OutboundBody> } | null = null;
   const doFetch = deps.fetchImpl ?? fetch;
   const tool = buildHttpTool(def, {
@@ -210,9 +311,34 @@ export async function runToolTest(
     // through the `AppError` passthrough below.
     resolveCredential: async (ref) => {
       try {
-        return await (deps.resolveCredentialImpl
+        const value = await (deps.resolveCredentialImpl
           ? deps.resolveCredentialImpl(ref)
           : resolveInjectableCredential(base, tenantId, ref));
+        if (value && obtainsToken) fieldValues.push(value);
+        return value;
+      } catch (err) {
+        // The token endpoint said no, which is the operator's to fix and says so by itself.
+        if (err instanceof TokenRequestError) throw err;
+        throw new AppError(
+          `the credential could not be read: ${err instanceof Error ? err.message : String(err)}`,
+          500,
+        );
+      }
+    },
+    renewCredential: async (ref, rejected) => {
+      const value = await (deps.renewCredentialImpl
+        ? deps.renewCredentialImpl(ref, rejected)
+        : renewInjectableCredential(base, tenantId, ref, rejected));
+      if (value) fieldValues.push(value);
+      return value;
+    },
+    resolveCredentialFields: async (ref) => {
+      try {
+        const fields = await (deps.resolveCredentialFieldsImpl
+          ? deps.resolveCredentialFieldsImpl(ref)
+          : resolveCredentialFields(base, tenantId, ref));
+        if (fields) fieldValues = Object.values(fields);
+        return fields;
       } catch (err) {
         throw new AppError(
           `the credential could not be read: ${err instanceof Error ? err.message : String(err)}`,
@@ -222,6 +348,8 @@ export async function runToolTest(
     },
     timeoutMs: deps.timeoutMs ?? DEFAULT_HTTP_TOOL_TIMEOUT_MS,
     context,
+    proactiveData: async (fields) =>
+      carriedProactiveFields(proactiveData, fields),
     onSideEffectError: (e) =>
       notes.push({
         phase: e.phase,
@@ -299,7 +427,11 @@ export async function runToolTest(
   return {
     status: captured.status,
     durationMs,
-    raw: rawBody.text,
+    raw: scrubCredentialValues(
+      rawBody.text,
+      fieldValues,
+      rawBody.chars > rawBody.text.length,
+    ),
     rawChars: rawBody.chars,
     rawClipped: rawBody.chars > MAX_RAW_CHARS,
     modelText,
@@ -316,6 +448,38 @@ export async function runToolTest(
   };
 }
 
+// What a test run types for the data of a proactive message, by field.
+export function testProactiveData(
+  context: Record<string, string> | undefined,
+): Record<string, unknown> {
+  const data: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of Object.entries(context ?? {})) {
+    const field = proactiveFieldOf(k);
+    if (field !== null && typeof v === "string") data[field] = v;
+  }
+  return data;
+}
+
+export function assertProactiveFilled(
+  names: Iterable<string>,
+  data: Record<string, unknown>,
+): void {
+  const missing = [...names].flatMap((n) => {
+    const field = proactiveFieldOf(n);
+    return field !== null && !carriedProactiveFields(data, [field])
+      ? [field]
+      : [];
+  });
+  if (missing.length === 0) return;
+  throw new AppError(
+    `this tool uses the data of a proactive message, and a test run has none: fill in ${missing.map(proactiveToken).join(", ")}`,
+    400,
+    "errors.toolTestProactiveMissing",
+    { fields: missing.join(", ") },
+    "context",
+  );
+}
+
 async function readCredentialMeta(
   base: PrismaClient,
   ctx: TenantContext,
@@ -324,19 +488,27 @@ async function readCredentialMeta(
   kind: string | null;
   paramName: string | null;
   baseUrl: string | null;
+  tokenPrefix: string | null;
 } | null> {
   const id = readVaultRefId(ref);
   if (id === null) return null;
   return runScopedOn(base, ctx, async (db) => {
     const entry = await db.vaultEntry.findUnique({
       where: { id },
-      select: { id: true, kind: true, paramName: true, baseUrl: true },
+      select: {
+        id: true,
+        kind: true,
+        paramName: true,
+        baseUrl: true,
+        oauth: true,
+      },
     });
     if (!entry || formatVaultRef(entry.id) !== ref) return null;
     return {
       kind: entry.kind,
       paramName: entry.paramName,
       baseUrl: dialableBaseUrl(entry.kind, entry.baseUrl),
+      tokenPrefix: storedTokenPrefix(entry.oauth),
     };
   });
 }

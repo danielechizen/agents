@@ -42,8 +42,14 @@ const TABLE: [string, boolean, boolean][] = [
   // Injectable because `resolveInjectableCredentialEntry` refreshes an access token from it; never an
   // API key, because the field would hand the OBJECT to a provider SDK.
   ["google_oauth", false, true],
+  // Multi-field, and what it injects is the token it obtains; same reasoning.
+  ["oauth_client_credentials", false, true],
   // Server-managed blob, same reasoning.
   ["mcp_oauth", false, true],
+  // Operator-defined fields: an object with no single value, read by an HTTP tool one field at a time
+  // (`{{secret.<field>}}`, which asks `resolveCredentialFields`, not the injectable resolver). Neither
+  // an API key nor injectable: every field that reads one string would get nothing out of it.
+  ["multi_field", false, false],
   // Multi-field AND never-outbound: observability reads the pair in-process.
   ["langfuse", false, false],
   // A plain string that must never leave: the stdio loader spawns the process with it. This is the

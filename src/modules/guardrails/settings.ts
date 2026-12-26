@@ -1,6 +1,14 @@
 import { MODEL_PROVIDERS, type ModelConfig } from "@/graph/model-config";
 import { PROVIDER_DEFAULT_MODEL } from "@/graph/model-defaults";
+import { modelEndpointVerdict } from "@/graph/model-endpoint";
 import { resolveModelOverride } from "@/graph/model-override";
+import {
+  isNativeToolName,
+  NATIVE_TOOL_NAMES,
+  RAG_TOOL_NAMES,
+  TOOLPACK_TOOL_NAMES,
+} from "@/graph/tools/catalog";
+import { normalizeToolName } from "@/graph/tools/toolName";
 import { parseDbId } from "@/lib/db-id";
 import { clampToRange } from "@/lib/number-range";
 import { clipText } from "@/lib/text";
@@ -8,6 +16,7 @@ import { GUARDRAIL_RANGES } from "@/modules/agents/number-ranges";
 import {
   CUSTOM_POLICY_MAX,
   GENERATION_PROMPT_MAX,
+  GROUNDING_SCOPE_MAX,
   TEMPLATE_MESSAGE_MAX,
 } from "@/modules/agents/text-caps";
 import {
@@ -15,6 +24,7 @@ import {
   DEFAULT_DECISION_MODEL,
   type DecisionProvider,
 } from "@/modules/decisions/config";
+import { askedChecks, judgesAnything } from "./prompts";
 
 // Per-agent guardrails (input/output moderation) config, read from `agent.settings.guardrails`. A
 // dedicated LLM "guardrails agent" (its OWN selectable chat model, separate from the main agent's)
@@ -148,6 +158,7 @@ export interface GuardrailsConfig {
   onFailure: GuardrailFailureMode;
   external: GuardrailExternalConfig;
   factualGrounding: GuardrailGroundingConfig;
+  turnReview: GuardrailTurnReviewConfig;
 }
 
 // What a factual-grounding trip does. `revise` gives the agent one more generation with the claims the
@@ -181,11 +192,330 @@ export interface GuardrailGroundingConfig {
   model: string;
   credentialRef: string | null;
   baseURL: string | null;
+  // What counts as general guidance about how this business works, appended to the reviewer's fixed
+  // core (`groundingScopeBlock`). Blank reviews under `GROUNDING_DEFAULT_SCOPE`.
+  scopeGuidance: string;
 }
+
+// The business scope an agent with none of its own is reviewed under (./grounding.ts): general
+// guidance, described by kind, for any domain.
+export const GROUNDING_DEFAULT_SCOPE =
+  "General guidance about how the service works, the same for every case: where something is found, how to access the service or recover access, how a common procedure is carried out, through which channel something is done (this conversation, a site, an app, in person), and that prices, rules and conditions are set by the business or by whoever provides the service and cannot be changed in this conversation.";
+
+// An online store's general-guidance rule, as a scope: the migration
+// `20261204200000_grounding_scope_guidance` writes it into every agent that stored a grounding block
+// without a scope, and the import into a bundle whose grounding block names no scope.
+export const GROUNDING_LEGACY_STORE_SCOPE =
+  "General guidance about how the service or platform works, the same for every product or offer, is not an in-scope claim: where something is found in the customer's account (the orders area, the order details, the confirmation e-mail), how to sign in, activate the account or recover access, how to buy, use, open, download, transfer or return a purchase, how a product page and the purchase flow work (choosing among the options shown there, no outside link is needed), that purchases are made on the site or app and not in this chat, that prices, rules and conditions are set by the business or provider of the offer and cannot be changed in this conversation. In-scope facts are about a specific product, plan or offer. Saying the customer can buy a given quantity, or buy for a given person, is not general guidance: it is availability and eligibility, in scope, and advice to buy for someone the SOURCES exclude is a contradiction. The checkout page is not a SOURCE: saying it shows or does not show something, when no result describes it, is unsupported. General guidance becomes in scope when the SOURCES of this review address that very point and say something different or narrower.";
 
 export const MAX_SOURCE_TOOLS = 50;
 export const MAX_REFERENCE_KNOWLEDGE_BASES = 20;
-const MAX_TOOL_NAME_LEN = 128;
+export const MAX_TOOL_NAME_LEN = 128;
+
+// What a turn-review trip does (./turn-review.ts, docs/turn-review.md). `observe` records the verdict
+// and lets the step happen. `revise` sends the step back to the agent with the reviewer's reason: a
+// write call does not run, and a reply is not sent. Past `maxAttempts` in one turn a step still flagged
+// does not happen either, and `fallback` ends the turn with the Output direction's messages.
+export type TurnReviewAction = "observe" | "revise";
+export const TURN_REVIEW_ACTIONS: readonly TurnReviewAction[] = [
+  "observe",
+  "revise",
+];
+export type TurnReviewFallback = "template" | "silent" | "handoff";
+export const TURN_REVIEW_FALLBACKS: readonly TurnReviewFallback[] = [
+  "handoff",
+  "template",
+  "silent",
+];
+
+// An operator's rule on the final reply (./turn-rules.ts): it fires when `pattern` matches the reply
+// about to be sent and, with `unlessTools`, only when none of those tools acted in the turn ("said X
+// without doing Y"). `note` is what the agent reads with the refused draft. No model is called.
+export interface TurnReviewRule {
+  // What the flow line names. The operator's own label, never customer text.
+  name: string;
+  // A regular expression source, matched case-insensitively (`TURN_RULE_FLAGS`).
+  pattern: string;
+  // Empty: the rule fires on every match. A stored rule may carry the single `unlessTool` instead,
+  // which the reader takes as a list of one (`turnRuleToolsOf`).
+  unlessTools: string[];
+  note: string;
+}
+
+export const MAX_TURN_REVIEW_RULES = 20;
+export const TURN_RULE_NAME_MAX = 60;
+// A pattern a person writes for a phrase and its variants fits well under this. The cap bounds what
+// the matcher compiles on every reply; the time budget (./turn-rules.ts) bounds what it runs.
+export const TURN_RULE_PATTERN_MAX = 500;
+export const TURN_RULE_NOTE_MAX = 1000;
+// Case-insensitive, since a reply starts a sentence with a capital the operator did not type. No `g`
+// or `y`: they make `test` stateful, and a rule answers the same for the same reply.
+export const TURN_RULE_FLAGS = "i";
+
+// Whether a rule's pattern can be stored: within the cap and compiling. Compiling is linear in the
+// pattern, so it is safe on the request path. Only matching is isolated.
+export function turnRulePatternProblem(
+  pattern: string,
+): "empty" | "too_long" | "invalid" | null {
+  if (!pattern) return "empty";
+  if (pattern.length > TURN_RULE_PATTERN_MAX) return "too_long";
+  try {
+    new RegExp(pattern, TURN_RULE_FLAGS);
+  } catch {
+    return "invalid";
+  }
+  return null;
+}
+
+// The review of each step the agent is about to take (a write tool call, the final reply) before the
+// step takes effect, by two checkers: the guardrails chat model (`judge`), which reads the step
+// against the agent's instructions, and the operator's `rules` on the final reply.
+export interface GuardrailTurnReviewConfig {
+  enabled: boolean;
+  action: TurnReviewAction;
+  maxAttempts: number;
+  fallback: TurnReviewFallback;
+  // The model reviewer. Read as on when absent, so a block stored before the switch keeps reviewing,
+  // and stored off when a write creates or switches on the block without naming it
+  // (`turnReviewJudgeForWrite`).
+  judge: boolean;
+  rules: TurnReviewRule[];
+}
+
+// Whether any configured check runs on a guardrails model: a screening direction, the turn
+// review's model reviewer or the factual-grounding check. With none of them (the turn review's
+// rules alone) the guardrails work with no key, and none is asked for.
+// A screening direction counts only when it has something to judge, as the gate reads it
+// (`judgesAnything`): one switched on with every check off and no custom policy asks nothing.
+export const guardrailsUseModel = (g: GuardrailsConfig): boolean =>
+  guardrailsScreen(g) ||
+  (g.enabled && (groundingRuns(g) || turnReviewJudges(g)));
+// Factual grounding with nothing to check a claim against builds no gate, and calls no model.
+const groundingRuns = (g: GuardrailsConfig): boolean =>
+  g.factualGrounding.enabled && groundingHasSources(g.factualGrounding);
+// Whether the key `guardrailCredentialRef` names is used at all. Under the Decisions classifier
+// it is the screening's alone: the reviewers run on the chat model and its own key.
+export const guardrailsKeyUsed = (g: GuardrailsConfig): boolean =>
+  g.classifier === "decisions" ? guardrailsScreen(g) : guardrailsUseModel(g);
+// Whether a screening direction has something to judge: what the classifier's own key is for.
+export const guardrailsScreen = (g: GuardrailsConfig): boolean =>
+  g.enabled &&
+  ((g.input.enabled && screens(g, "input")) ||
+    (g.output.enabled && screens(g, "output")));
+// Under Decisions, by the questions its gate would ask (`askedChecks`), not the checks alone.
+const screens = (g: GuardrailsConfig, direction: "input" | "output") =>
+  g.classifier === "decisions"
+    ? g.customPolicy.trim() !== "" ||
+      askedChecks({
+        direction,
+        checks: g[direction].checks,
+        competitors: g.competitors,
+      }).length > 0
+    : judgesAnything({
+        direction,
+        checks: g[direction].checks,
+        customPolicy: g.customPolicy,
+      });
+
+function plainBag(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null;
+}
+
+function turnReviewBag(settings: unknown): Record<string, unknown> | null {
+  return plainBag(plainBag(plainBag(settings)?.guardrails)?.turnReview);
+}
+
+/**
+ * The `judge` a written turn review block is stored with when the write leaves it out, or undefined to
+ * store it as written. The stored one is kept. A block the write creates, or switches on from off, is
+ * stored without the model reviewer, rules first. A block already on, or off and left off, stays as
+ * written, so one saved before the switch existed keeps reading as on.
+ */
+export function turnReviewJudgeForWrite(
+  next: unknown,
+  before: unknown,
+): boolean | undefined {
+  const written = turnReviewBag(next);
+  if (!written || "judge" in written) return undefined;
+  const stored = turnReviewBag(before);
+  if (stored && typeof stored.judge === "boolean") return stored.judge;
+  const on = (b: Record<string, unknown>) =>
+    bool(b.enabled, GUARDRAILS_DEFAULTS.turnReview.enabled);
+  if (!stored) return false;
+  return on(written) && !on(stored) ? false : undefined;
+}
+
+// In place, on a settings bag about to be stored: `turnReviewJudgeForWrite` written into its block.
+export function withTurnReviewJudgeInPlace(
+  next: unknown,
+  before: unknown,
+): void {
+  const judge = turnReviewJudgeForWrite(next, before);
+  const written = turnReviewBag(next);
+  if (written && judge !== undefined) written.judge = judge;
+}
+
+// Whether the model reviewer runs: what decides if its key is resolved, checked and asked for.
+export const turnReviewJudges = (g: {
+  enabled: boolean;
+  turnReview: Pick<GuardrailTurnReviewConfig, "enabled" | "judge">;
+}): boolean => g.enabled && g.turnReview.enabled && g.turnReview.judge;
+
+// Whether the factual-grounding reviewer runs on the guardrails chat model's KEY, by the same
+// resolution the runtime makes (`resolveGroundingReviewer`): nothing of its own set, or its own
+// model on the same provider with no key of its own. A keyless compatible endpoint has no key.
+// `endpoints`: the endpoint each credential carries in the vault, which the runtime resolves
+// with: the chat model's (`parent`) and the reviewer's own (`own`).
+export interface GroundingKeyEndpoints {
+  parent?: string | null;
+  own?: string | null;
+}
+export function groundingOnChatKey(
+  g: GuardrailsConfig,
+  endpoints: GroundingKeyEndpoints = {},
+): boolean {
+  const fg = g.factualGrounding;
+  if (!g.enabled || !fg.enabled) return false;
+  const r = resolveModelOverride(
+    {
+      provider: fg.provider,
+      model: fg.model,
+      credentialRef: fg.credentialRef,
+      baseURL: fg.baseURL,
+    },
+    {
+      provider: g.provider,
+      model: g.model,
+      baseURL: endpoints.parent ?? g.baseURL,
+    },
+    { ownCredentialBaseURL: endpoints.own },
+  );
+  return (
+    r.runnable &&
+    r.credential === "agent" &&
+    !(r.provider === "openai-compatible" && !g.credentialRef)
+  );
+}
+
+// The chat key a reviewer needs while the Decisions classifier screens on its own key, which is
+// then not the one the screening's check covers: the turn reviewer's, or the grounding's when it
+// has a source and runs on that key. `null` when neither does.
+export function chatKeyBesideDecisions(
+  g: GuardrailsConfig,
+  endpoints: GroundingKeyEndpoints = {},
+): "turnReview" | "grounding" | null {
+  if (g.classifier !== "decisions") return null;
+  if (turnReviewJudges(g)) return "turnReview";
+  return groundingRuns(g) && groundingOnChatKey(g, endpoints)
+    ? "grounding"
+    : null;
+}
+
+// That key as the configuration health reads it, saved agent and editor alike. A keyless chat
+// model has no key to check: its endpoint is checked instead (`guardrailsHealthInput`).
+export function chatKeyBesideDecisionsInput(
+  g: GuardrailsConfig,
+  endpoints: GroundingKeyEndpoints = {},
+): {
+  turnReviewCredentialRef?: string;
+  groundingChatCredentialRef?: string;
+} {
+  const who = chatKeyBesideDecisions(g, endpoints);
+  const ref = g.credentialRef ?? "";
+  if (who === "turnReview")
+    return chatAsksNoKey(g) ? {} : { turnReviewCredentialRef: ref };
+  return who === "grounding" ? { groundingChatCredentialRef: ref } : {};
+}
+
+// The guardrails chat model authenticates by its address alone: an OpenAI-compatible endpoint with
+// no credential configured. Whether it can RUN is a question about that address
+// (`resolveGuardrailsChatModel`). A configured credential that did not resolve is never this.
+const chatAsksNoKey = (g: GuardrailsConfig): boolean =>
+  g.provider === "openai-compatible" && !g.credentialRef;
+
+// The guardrails chat model as every reader runs it: the screening gate, the turn reviewer, the
+// configuration health and the playground. `key` is what its credential resolved to ("" when it
+// did not, or when none is configured) and `credentialBaseUrl` the endpoint that credential
+// carries, which outranks the typed one. Runnable on that key, or on none for a keyless
+// OpenAI-compatible endpoint; never where the endpoint it needs is missing or is not http(s).
+export function resolveGuardrailsChatModel(
+  g: GuardrailsConfig,
+  key: string,
+  credentialBaseUrl: string | null,
+): GroundingReviewerModel {
+  const who = { provider: g.provider, model: g.model };
+  if (!key && !chatAsksNoKey(g))
+    return { runnable: false, reason: "credential_not_found", ...who };
+  const baseURL = credentialBaseUrl ?? g.baseURL;
+  if (modelEndpointVerdict(g.provider, baseURL) !== null)
+    return { runnable: false, reason: "endpoint_unusable", ...who };
+  return { runnable: true, ...who, baseURL, apiKey: key };
+}
+
+// Whether a configured check dials the guardrails chat model's endpoint: the chat classifier's
+// screening, the turn reviewer, or a grounding reviewer with a source that inherits the endpoint
+// (the parent's provider, and no key or URL of its own, which is when `resolveModelOverride` hands
+// it the parent's). Asked apart from the key, since a
+// keyless parent has none to inherit.
+// Whether the factual-grounding reviewer dials the guardrails chat model's endpoint: it names the
+// same provider (or none) and no key or URL of its own. Endpoint inheritance, apart from the key's:
+// a keyless parent hands down no key, and still its URL.
+export function groundingOnChatEndpoint(g: GuardrailsConfig): boolean {
+  const fg = g.factualGrounding;
+  return (
+    (fg.provider === null || fg.provider === g.provider) &&
+    !fg.credentialRef &&
+    !fg.baseURL
+  );
+}
+
+function chatEndpointUsed(g: GuardrailsConfig): boolean {
+  if (!g.enabled) return false;
+  return (
+    (g.classifier === "chat" && guardrailsScreen(g)) ||
+    turnReviewJudges(g) ||
+    (groundingRuns(g) && groundingOnChatEndpoint(g))
+  );
+}
+
+// The guardrails fields of the configuration health input, for the saved agent and the editor
+// alike, so both read the chat model by one rule. A keyless chat model is checked for its
+// endpoint, never for a key.
+export function guardrailsHealthInput(
+  g: GuardrailsConfig,
+  endpoints: GroundingKeyEndpoints = {},
+): {
+  guardrailsEnabled: boolean;
+  guardrailsCredentialRef: string;
+  guardrailsKeyUnused: boolean;
+  turnReviewCredentialRef?: string;
+  groundingChatCredentialRef?: string;
+  guardrailsChatModel?: {
+    provider: string;
+    credentialRef: string;
+    baseURL: string;
+  };
+} {
+  const used = chatEndpointUsed(g);
+  return {
+    guardrailsEnabled: g.enabled,
+    guardrailsCredentialRef: guardrailCredentialRef(g) ?? "",
+    guardrailsKeyUnused:
+      !guardrailsKeyUsed(g) || (g.classifier === "chat" && chatAsksNoKey(g)),
+    ...chatKeyBesideDecisionsInput(g, endpoints),
+    ...(used
+      ? {
+          guardrailsChatModel: {
+            provider: g.provider,
+            credentialRef: g.credentialRef ?? "",
+            baseURL: endpoints.parent ?? g.baseURL ?? "",
+          },
+        }
+      : {}),
+  };
+}
 
 // An endpoint the operator runs that judges a reply before it is delivered (./external.ts). Active
 // when guardrails are on and `url` is set; a block fires the output direction's action.
@@ -265,6 +595,15 @@ export const GUARDRAILS_DEFAULTS: GuardrailsConfig = {
     model: "",
     credentialRef: null,
     baseURL: null,
+    scopeGuidance: "",
+  },
+  turnReview: {
+    enabled: false,
+    action: "observe",
+    maxAttempts: 1,
+    fallback: "handoff",
+    judge: true,
+    rules: [],
   },
 };
 
@@ -476,6 +815,174 @@ function readGrounding(v: unknown): GuardrailGroundingConfig {
     model: str(b.model) ?? "",
     credentialRef: str(b.credentialRef),
     baseURL: str(b.baseURL),
+    scopeGuidance: clipText(str(b.scopeGuidance) ?? "", GROUNDING_SCOPE_MAX),
+  };
+}
+
+// The product's tools that are no action a reply can claim: `skip_reply` ends the turn with no reply,
+// so a rule never has one to excuse, and the calculator and the clock change nothing and answer on
+// every call. docs/turn-review.md, "What excuses a rule".
+export const TURN_RULE_NON_ACTION_TOOLS: readonly string[] = [
+  "skip_reply",
+  "calculator",
+  "get_current_time",
+];
+// The product's tools a rule may name in `unlessTools`: every native and every pack tool, the ones
+// above aside. Each answers whether its call acted (`Outcome`, src/graph/tools/call-scope.ts), which
+// is what the rule reads, and a test refuses one in this list that is built without that contract. A
+// pack name excuses only the pack's own tool (`turnRuleExcusers`, ./turn-review.ts).
+export const TURN_RULE_EXCUSING_TOOLS: readonly string[] = [
+  ...NATIVE_TOOL_NAMES,
+  ...Object.values(TOOLPACK_TOOL_NAMES).flat(),
+].filter((n) => !TURN_RULE_NON_ACTION_TOOLS.includes(n));
+export const isTurnRuleExcusingTool = (name: unknown): name is string =>
+  typeof name === "string" && TURN_RULE_EXCUSING_TOOLS.includes(name);
+
+// How many of the operator's own tools one rule may name.
+export const TURN_RULE_OPERATOR_TOOLS_MAX = 20;
+export const TURN_RULE_TOOLS_MAX =
+  TURN_RULE_EXCUSING_TOOLS.length + TURN_RULE_OPERATOR_TOOLS_MAX;
+
+// How a rule stores one of the operator's own HTTP tools: by the tool's id, never by its name, so a
+// rename, a code tool taking a freed name or a name written in another case cannot move the rule.
+// Such a tool excuses a rule only by its operator's declaration of how its response says it acted,
+// which the write asks of the tool (`resolveTurnRuleTools`, src/modules/agents/service.ts) and the
+// gate reads off the call's result (docs/turn-review.md).
+const OPERATOR_TOOL_REF = /^http:[1-9][0-9]{0,18}$/;
+export const operatorToolRef = (id: bigint | string): string => `http:${id}`;
+export const isTurnRuleOperatorToolRef = (name: unknown): name is string =>
+  typeof name === "string" && OPERATOR_TOOL_REF.test(name);
+
+// A name a writer may give for one of its HTTP tools, which the write turns into the tool's ref:
+// written as the model sees it, and not reserved by a native or the knowledge base.
+export const isTurnRuleOperatorToolName = (name: unknown): name is string =>
+  typeof name === "string" &&
+  name !== "" &&
+  normalizeToolName(name) === name &&
+  !isNativeToolName(name) &&
+  !(RAG_TOOL_NAMES as readonly string[]).includes(name) &&
+  !isTurnRuleExcusingTool(name);
+
+// Every entry a stored rule may carry: a product tool's name, or an operator tool's ref.
+export const isTurnRuleNameableTool = (name: unknown): name is string =>
+  isTurnRuleExcusingTool(name) || isTurnRuleOperatorToolRef(name);
+
+// What a write may send, which is the stored form plus an operator tool's name.
+export const isTurnRuleWritableTool = (name: unknown): name is string =>
+  isTurnRuleNameableTool(name) || isTurnRuleOperatorToolName(name);
+
+// The names a stored rule asks for, as written: `unlessTools` when it is a list, else the single
+// `unlessTool` of a rule written before the list. Trimmed and deduplicated, nothing filtered.
+export function turnRuleToolsOf(b: Record<string, unknown>): string[] {
+  const raw = Array.isArray(b.unlessTools)
+    ? b.unlessTools
+    : b.unlessTool == null
+      ? []
+      : [b.unlessTool];
+  const out: string[] = [];
+  for (const v of raw) {
+    const name = typeof v === "string" ? v.trim() : null;
+    if (name && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+// A rule's tools as stored: the list, and beside it the single `unlessTool` whenever the rule names
+// exactly one tool, the form a release that predates the list reads. Such a release accepts only
+// `handoff_to_human` there, so a rollback keeps the exception of a rule whose one tool is
+// `handoff_to_human` and runs every other rule with tools with none (docs/deploy.md).
+export function storeTurnRuleTools(
+  rule: Record<string, unknown>,
+  tools: readonly string[],
+): void {
+  rule.unlessTools = [...tools];
+  if (tools.length === 1) rule.unlessTool = tools[0];
+  else delete rule.unlessTool;
+}
+
+// Every rule of a settings bag about to be written, stored by `storeTurnRuleTools` with the names it
+// asks for. Asked after the write's checks, which judge what the writer sent.
+export function storeTurnRuleToolsInPlace(settings: unknown): void {
+  const g = settings as { guardrails?: unknown } | null;
+  const tr = (g?.guardrails as { turnReview?: unknown } | null)?.turnReview as
+    | { rules?: unknown }
+    | null
+    | undefined;
+  if (!tr || typeof tr !== "object" || !Array.isArray(tr.rules)) return;
+  for (const rule of tr.rules) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+    const r = rule as Record<string, unknown>;
+    if (!Array.isArray(r.unlessTools) && r.unlessTool === undefined) continue;
+    storeTurnRuleTools(r, turnRuleToolsOf(r));
+  }
+}
+
+// Whether the reader takes this stored rule. The import asks, to drop whole the ones it does not.
+export function turnRuleUsable(v: unknown): boolean {
+  return readTurnRule(v) !== null;
+}
+
+// A stored rule the matcher can run, or null: a rule missing its name or note, or whose pattern would
+// be refused on a write, is dropped, since the bag is free-form and a bad row must not stop a turn.
+function readTurnRule(v: unknown, compiled = true): TurnReviewRule | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const b = v as Record<string, unknown>;
+  const name = str(b.name);
+  const note = str(b.note);
+  const pattern = typeof b.pattern === "string" ? b.pattern : "";
+  if (!name || name.length > TURN_RULE_NAME_MAX) return null;
+  if (!note || note.length > TURN_RULE_NOTE_MAX) return null;
+  const problem = turnRulePatternProblem(pattern);
+  if (problem && (compiled || problem !== "invalid")) return null;
+  // A stored entry no rule may carry is no exception: the rule stays and that entry is dropped, which
+  // is the closed way to fail. An operator tool's ref stays: the gate takes it only from a call whose
+  // result carries that tool's declaration that it acted.
+  return {
+    name,
+    pattern,
+    unlessTools: turnRuleToolsOf(b)
+      .filter(isTurnRuleNameableTool)
+      .filter((_, i) => i < TURN_RULE_TOOLS_MAX),
+    note,
+  };
+}
+
+// The stored rules as the editor shows them: a pattern is not asked to compile HERE. The engine
+// that runs the rules is the server's, and a browser that refuses a pattern the server accepts
+// would otherwise drop a working rule from the form, and from the next save with it.
+export function readStoredTurnRules(v: unknown): TurnReviewRule[] {
+  return readTurnRules(v, false);
+}
+
+function readTurnRules(v: unknown, compiled = true): TurnReviewRule[] {
+  if (!Array.isArray(v)) return [];
+  const out: TurnReviewRule[] = [];
+  for (const raw of v) {
+    const rule = readTurnRule(raw, compiled);
+    if (rule) out.push(rule);
+    if (out.length >= MAX_TURN_REVIEW_RULES) break;
+  }
+  return out;
+}
+
+function readTurnReview(v: unknown): GuardrailTurnReviewConfig {
+  const b = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+  const d = GUARDRAILS_DEFAULTS.turnReview;
+  return {
+    enabled: bool(b.enabled, d.enabled),
+    action: TURN_REVIEW_ACTIONS.includes(b.action as TurnReviewAction)
+      ? (b.action as TurnReviewAction)
+      : d.action,
+    maxAttempts: clampToRange(
+      b.maxAttempts,
+      GUARDRAIL_RANGES.turnReviewMaxAttempts,
+      d.maxAttempts,
+    ),
+    fallback: TURN_REVIEW_FALLBACKS.includes(b.fallback as TurnReviewFallback)
+      ? (b.fallback as TurnReviewFallback)
+      : d.fallback,
+    judge: bool(b.judge, d.judge),
+    rules: readTurnRules(b.rules),
   };
 }
 
@@ -596,5 +1103,6 @@ export function readGuardrailsConfig(settings: unknown): GuardrailsConfig {
     onFailure: bag.onFailure === "hold" ? "hold" : "pass",
     external: readExternal(bag.external),
     factualGrounding: readGrounding(bag.factualGrounding),
+    turnReview: readTurnReview(bag.turnReview),
   };
 }

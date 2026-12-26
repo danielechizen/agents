@@ -59,6 +59,11 @@ export interface SecretType {
   // The generic credential form renders each field as a separate input; masked=true → password input.
   // When absent, the value is expected to be a plain non-empty string.
   fields?: { key: string; masked?: boolean }[];
+  // When true, the VALUE is an object whose field NAMES the operator chooses (`multi_field`): one
+  // credential holding several secrets that a gateway-fronted API wants on the same request. Each
+  // field is read by an HTTP tool as `{{secret.<field>}}`; there is no single value, so the kind
+  // never auto-injects and never serves a field that reads a plain key. See validateVaultValue.
+  operatorFields?: boolean;
   // The VALUE must NEVER travel in an outbound HTTP request: it is consumed somewhere else entirely
   // (mcp_env by the stdio loader, langfuse by observability). `injection: "none"` alone does NOT
   // mean this — `generic` carries it too, and there it means the opposite: no rule, so a caller may
@@ -83,12 +88,30 @@ export interface SecretType {
   // like OAuth DCR + consent). Exempt from validateVaultValue's field/string shape check — only
   // "must be an object" is enforced. The operator never types the secret value directly.
   managedBlob?: boolean;
+  // The kind stores a client and obtains its own short-lived token with this grant (access-token.ts):
+  // the entry carries the readable request settings in `VaultEntry.oauth`, and what it injects is the
+  // token, in the header `paramName` names (Authorization when it names none).
+  grant?: TokenGrant;
 }
+
+// The OAuth 2.0 grants a self-renewing kind can declare. Adding one is a request builder in
+// access-token.ts and a catalog entry here.
+export type TokenGrant = "client_credentials";
 
 // Order is the UI display order. Keep `generic` first (the default); generic mechanisms, then the
 // service-specific types (which carry a logo + a connectivity test).
 export const SECRET_TYPES: SecretType[] = [
   { id: "generic", injection: "none", baseUrl: "optional" },
+  // Several named secrets in one entry, each read by an HTTP tool as `{{secret.<field>}}` (an API
+  // behind Cloudflare Access wants the edge's service token AND the API's own bearer on every call).
+  {
+    id: "multi_field",
+    injection: "none",
+    baseUrl: "optional",
+    operatorFields: true,
+    fillHint:
+      'In the fill form, add one row per secret: the field name is how a tool reads it (`{{secret.<field name>}}`, letters, digits and "_" only) and the value is the secret itself. Every field needs a value.',
+  },
   { id: "bearer_token", injection: "bearer", baseUrl: "optional" },
   // Generic header injection — the operator names the header in VaultEntry.paramName.
   {
@@ -98,6 +121,17 @@ export const SECRET_TYPES: SecretType[] = [
     baseUrl: "optional",
   },
   { id: "basic_auth", injection: "basic", baseUrl: "optional" },
+  // OAuth 2.0 client credentials (RFC 6749 §4.4): the client is exchanged at `oauth.tokenUrl` for a
+  // token that expires, and the runtime renews it.
+  {
+    id: "oauth_client_credentials",
+    injection: "bearer",
+    baseUrl: "optional",
+    fields: [{ key: "clientId" }, { key: "clientSecret", masked: true }],
+    grant: "client_credentials",
+    fillHint:
+      "The fill form opens with the token URL and the other readable settings already filled in. Paste the client ID and the client secret of the application, use the test button to confirm the token endpoint accepts them, and save.",
+  },
   // Generic query injection — the operator names the query parameter in VaultEntry.paramName.
   {
     id: "query",
@@ -317,7 +351,7 @@ export function secretTypeNeedsParamName(
 // derived from the same declaration, so a kind added to `SECRET_TYPES` lands on whichever side its
 // own entry puts it, and the refusal below can NAME the alternatives instead of only saying no.
 export const PARAM_NAME_KIND_IDS: string[] = SECRET_TYPES.filter(
-  (s) => s.needsParamName,
+  (s) => s.needsParamName || s.grant,
 ).map((s) => s.id);
 
 // Whether a non-empty `paramName` on this kind must be REFUSED at the write boundary. Not the
@@ -329,7 +363,7 @@ export function secretTypeRefusesParamName(
   id: string | null | undefined,
 ): boolean {
   const type = getSecretType(id);
-  return type != null && !type.needsParamName;
+  return type != null && !type.needsParamName && !type.grant;
 }
 
 // Whether the kind puts the credential on the outbound request BY ITSELF. False for `generic` — the
@@ -398,6 +432,19 @@ export function isManagedOAuthKind(kind: string | null | undefined): boolean {
   return kind != null && MANAGED_OAUTH_KINDS.has(kind);
 }
 
+// The grant a kind obtains its own token with, or null for every other kind.
+export function secretTypeGrant(
+  id: string | null | undefined,
+): TokenGrant | null {
+  return getSecretType(id)?.grant ?? null;
+}
+
+// Whether what this kind sends is an access token resolved at use (`resolveInjectableCredentialEntry`),
+// never the value read off the entry: after a person's consent, or obtained by the credential itself.
+export function handsOutAccessToken(kind: string | null | undefined): boolean {
+  return isManagedOAuthKind(kind) || secretTypeGrant(kind) !== null;
+}
+
 // What a field that names a credential DOES with it, and so what the entry must be able to give:
 //   apiKey        the plain string the request carries (model and its overrides, STT, TTS, vision).
 //   injectable    via `resolveInjectableCredentialEntry`, which mints a FRESH token for managed
@@ -420,9 +467,9 @@ export function secretTypeFits(
   if (!type) return true;
   if (type.neverOutbound) return false;
   if (use === "injectable") {
-    // Mirrors resolveInjectableCredentialEntry: managed OAuth resolves to a token, everything else
-    // has to already be the string.
-    return isManagedOAuthKind(type.id) || yieldsPlainString(type);
+    // Mirrors resolveInjectableCredentialEntry: a kind that hands out a token resolves to it,
+    // everything else has to already be the string.
+    return handsOutAccessToken(type.id) || yieldsPlainString(type);
   }
   // `apiKey` and `embeddingKey` are the same question about the KIND; they differ only in whether
   // the stored VALUE is also held to it (see `valueRuleApplies`). A Basic pair is a plain string
@@ -481,8 +528,23 @@ export function secretValueFitsKind(
 // is a multi-field object) and a server-managed blob. Kept as one predicate so a third declaration
 // of the same idea has one place to be added.
 function yieldsPlainString(type: SecretType): boolean {
-  return !type.fields && !type.managedBlob;
+  return !type.fields && !type.managedBlob && !type.operatorFields;
 }
+
+// Whether the kind's VALUE is an object with operator-chosen field names (`multi_field`), read by an
+// HTTP tool one field at a time as `{{secret.<field>}}`.
+export function secretTypeHasOperatorFields(
+  id: string | null | undefined,
+): boolean {
+  return getSecretType(id)?.operatorFields === true;
+}
+
+// The most fields one `multi_field` credential holds. A bound, not a design: a gateway plus an API
+// needs three, and the form renders one row per field.
+export const MAX_OPERATOR_FIELDS = 20;
+// The shortest value a `multi_field` field holds: responses are scrubbed of each value by its
+// literal spelling, which is only safe for a value no ordinary text spells by accident.
+export const MIN_OPERATOR_FIELD_CHARS = 8;
 
 export function getSecretTypeFields(
   id: string | null | undefined,
@@ -515,14 +577,28 @@ export function isNonInjectableSecret(
   return getSecretType(kind)?.neverOutbound === true;
 }
 
+// A kind with a `grant` sends its token in the header `paramName` names. `tokenPrefix` is what the
+// entry's settings write before it: null means the convention, `Bearer` in Authorization and nothing
+// in any other header.
 export function resolveSecretInjection(
   kind: string | null | undefined,
   secret: string,
   paramName?: string | null,
+  tokenPrefix?: string | null,
 ): ResolvedInjection | null {
   if (!secret) return null;
   const type = getSecretType(kind);
   if (!type) return null;
+  if (type.grant) {
+    const name = paramName || "Authorization";
+    const prefix =
+      tokenPrefix ?? (name.toLowerCase() === "authorization" ? "Bearer" : "");
+    return {
+      target: "header",
+      name,
+      value: prefix ? `${prefix} ${secret}` : secret,
+    };
+  }
   switch (type.injection) {
     case "bearer":
       return {

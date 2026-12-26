@@ -416,7 +416,13 @@ export function McpEditModal({
               compatibleTypes={
                 isStdio
                   ? ["mcp_env", "bearer_token"]
-                  : ["mcp_oauth", "bearer_token", "header", "basic_auth"]
+                  : [
+                      "mcp_oauth",
+                      "bearer_token",
+                      "header",
+                      "basic_auth",
+                      "oauth_client_credentials",
+                    ]
               }
               defaultCreateType={isStdio ? "mcp_env" : "mcp_oauth"}
               defaultCreateBaseUrl={mcpCredBaseUrl ?? form.url}
@@ -452,7 +458,7 @@ export function McpEditModal({
                 rows={form.headerRows}
                 onChange={(headerRows) => setForm({ ...form, headerRows })}
                 params={[]}
-                includeSecret={false}
+                secretNames={[]}
                 aiFields={[]}
                 keyPlaceholder={t("tools.headerKey", "Header")}
                 addLabel={t("tools.addHeader", "Add header")}

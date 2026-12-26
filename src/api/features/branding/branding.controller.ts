@@ -1,7 +1,14 @@
 import { Elysia, t } from "elysia";
 import type { UserRole } from "@/../generated/prisma/client";
 import { authPlugin } from "@/api/lib/auth";
-import { doc, errors, jsonResponse } from "@/api/lib/openapi";
+import {
+  binaryResponse,
+  doc,
+  errors,
+  jsonResponse,
+  NO_TENANT_SELECTOR,
+  successResponses,
+} from "@/api/lib/openapi";
 import { ForbiddenError } from "@/lib/errors";
 import type { TenantContext } from "@/lib/tenancy";
 import {
@@ -107,6 +114,18 @@ export const brandingController = new Elysia({
           "Get branding asset",
           "Serves a logo, favicon or mark binary for the given kind and theme variant, long-cached and busted via the ?v= query. Public so assets load before any auth context.",
         ),
+        ...successResponses({
+          200: binaryResponse(
+            "The asset's bytes, in the type it was uploaded as.",
+            [
+              "image/png",
+              "image/jpeg",
+              "image/webp",
+              "image/svg+xml",
+              "image/x-icon",
+            ],
+          ),
+        }),
         security: [],
       },
       response: errors(400, 404, 422),
@@ -162,14 +181,17 @@ export const brandingController = new Elysia({
         hideGithubLink: t.Optional(
           t.Boolean({
             description:
-              "When true, the GitHub entry is removed from the sidebar footer.",
+              "When true, the fazer.ai product links are hidden: the GitHub and documentation entries of the sidebar footer and the docs.fazer.ai guide links on the console screens.",
           }),
         ),
       }),
-      detail: doc(
-        "Update branding colors",
-        "Updates the global branding color mode, brand color, and per-theme token maps. SUPER_ADMIN only.",
-      ),
+      detail: {
+        ...doc(
+          "Update branding colors",
+          "Updates the global branding color mode, brand color, and per-theme token maps. SUPER_ADMIN only.",
+        ),
+        ...NO_TENANT_SELECTOR,
+      },
       response: errors(400, 401, 403, 422),
     },
   )
@@ -197,10 +219,13 @@ export const brandingController = new Elysia({
             "Logo, favicon or mark file (multipart). MIME and per-kind size are re-validated server-side.",
         }),
       }),
-      detail: doc(
-        "Upload branding asset",
-        "Uploads a logo, favicon or mark binary for the given kind and theme variant (multipart). SUPER_ADMIN only.",
-      ),
+      detail: {
+        ...doc(
+          "Upload branding asset",
+          "Uploads a logo, favicon or mark binary for the given kind and theme variant (multipart). SUPER_ADMIN only.",
+        ),
+        ...NO_TENANT_SELECTOR,
+      },
       response: errors(400, 401, 403, 422),
     },
   )
@@ -216,10 +241,13 @@ export const brandingController = new Elysia({
     {
       requireRole: "SUPER_ADMIN",
       params: variantParams,
-      detail: doc(
-        "Delete branding asset",
-        "Removes the stored logo, favicon or mark binary for the given kind and theme variant. SUPER_ADMIN only.",
-      ),
+      detail: {
+        ...doc(
+          "Delete branding asset",
+          "Removes the stored logo, favicon or mark binary for the given kind and theme variant. SUPER_ADMIN only.",
+        ),
+        ...NO_TENANT_SELECTOR,
+      },
       response: errors(400, 401, 403, 422),
     },
   );

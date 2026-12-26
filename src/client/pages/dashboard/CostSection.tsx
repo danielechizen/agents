@@ -34,6 +34,7 @@ import {
   apiQuery,
   type DashboardFilters,
   periodsOf,
+  previousPeriodsOf,
   type Source,
   type Window,
 } from "./filters";
@@ -82,6 +83,10 @@ export function useNodeLabel() {
     guardrail_grounding: t(
       "dashboard.node.guardrailGrounding",
       "Guardrail: factual grounding",
+    ),
+    guardrail_turn_review: t(
+      "dashboard.node.guardrailTurnReview",
+      "Guardrail: turn review",
     ),
     choice_check: t("dashboard.node.choiceCheck", "Customer choice check"),
     memory_compact: t("dashboard.node.memoryCompact", "Memory compaction"),
@@ -178,13 +183,13 @@ export function CostSection({
 
   const c = costs.data;
   const p = prevCosts.data;
-  // A day, or the week or month of a long window: the answer says which. The previous period has as
-  // many days, so the same grouping, and its group at the same position is the comparison.
+  // A day, or the week or month of a long window: the answer says which. The previous period's group
+  // at the same position is the comparison, only while both periods are grouped alike.
   const grain = c?.grain ?? "day";
   const bounds = { first: win.firstDay, last: win.lastDay };
   const periodColumn = usePeriodColumn(grain);
   const days = periodsOf(win, grain, c?.days[0]?.date ?? null);
-  const prevDays = prev ? periodsOf(prev, p?.grain ?? grain) : [];
+  const prevDays = previousPeriodsOf(prev, grain, p?.grain);
   const costByDay = new Map(c?.days.map((d) => [d.date, d]) ?? []);
   const prevByDay = new Map(p?.days.map((d) => [d.date, d]) ?? []);
 
@@ -349,7 +354,7 @@ export function CostSection({
   return (
     <section
       id="cost"
-      className="flex scroll-mt-4 flex-col gap-3 lg:scroll-mt-32"
+      className="flex scroll-mt-4 flex-col gap-3 lg:scroll-mt-(--dashboard-band)"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SectionHeading icon={Coins}>
@@ -673,7 +678,7 @@ export function CostSection({
             whatever the period above), the spend so far, and where the month ends at this pace. */}
       <Card
         id="month"
-        className="flex scroll-mt-4 flex-col gap-3 lg:scroll-mt-32"
+        className="flex scroll-mt-4 flex-col gap-3 lg:scroll-mt-(--dashboard-band)"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-text-primary flex items-center gap-2 text-sm font-medium">

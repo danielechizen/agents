@@ -45,13 +45,13 @@ const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 // slow/unreachable — fail fast so the caller can degrade gracefully (serve metadata + a retry).
 const INTERACTIVE_TIMEOUT_MS = 10_000;
 
-// Chatwoot fires `message_created` (with the attachment's data_url already in the payload) BEFORE
-// ActiveStorage finishes writing the file, so an immediate GET on a fresh voice note can lose the race
-// and get a 404. On a disk-backed instance the blob row commits ~400ms before the file lands, and the
-// eager-media download fires ~70ms after the webhook. These delays cover that window with headroom
-// while staying well inside a typical debounce window.
-// Only 404 is retried (missing file); every other status is a real error and fails immediately.
-const ATTACHMENT_RETRY_DELAYS_MS = [250, 750, 1500];
+// Chatwoot fires `message_created` (with the attachment's data_url) BEFORE ActiveStorage finishes
+// writing the file, so an immediate GET on a fresh voice note can get a 404. On disk the file lands
+// ~400ms after the blob row; on external object storage (S3, Backblaze B2) the upload takes seconds.
+// The 5.5s window fits inside the flush's wait for an open transcription (`FLUSH_TRANSCRIPTION_WAIT_MS`)
+// and its later steps only run after a 404. A file later than that is the reply's to read again
+// (`isTransientAttachmentFailure`). Only 404 is retried here; every other status fails at once.
+const ATTACHMENT_RETRY_DELAYS_MS = [250, 750, 1500, 3000];
 
 const realSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -87,6 +87,20 @@ export class ChatwootApiError extends Error {
     this.reason = detail;
     this.retryAfter = opts.retryAfter === true;
   }
+}
+
+// An attachment download that may succeed if asked again a little later: the file not written yet
+// (404 past the arrival window), or Chatwoot or its storage briefly unable to serve it. A bad URL, a
+// refused token and an oversized file answer the same way every time.
+export function isTransientAttachmentFailure(err: unknown): boolean {
+  if (!(err instanceof ChatwootApiError) || err.endpoint !== "GET attachment")
+    return false;
+  return (
+    err.status === 404 ||
+    err.status === 408 ||
+    err.status === 429 ||
+    err.status >= 500
+  );
 }
 
 // A conditional toggle Chatwoot refused because the conversation no longer held the expected status.
@@ -378,8 +392,15 @@ export interface AttachmentDownloadOptions {
   retryOnMissing?: boolean;
   // Injectable for tests (no real waiting).
   sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
   // The caller's deadline, on top of the request timeout.
   signal?: AbortSignal;
+  // Called on each 404 that will be asked again, before the backoff: the file is known to be on its
+  // way from the first answer, not only once the retries are spent.
+  onMissing?: () => void;
+  // The instant (epoch ms) past which a file still missing is not asked for again: no backoff sleep
+  // runs past it and a request in flight is cut at it. A first request is always made.
+  retryUntil?: number;
 }
 
 // `activity` is a gray row of the timeline's own, never delivered to the channel nor shown to the
@@ -430,6 +451,10 @@ function normalizeIdName(res: unknown): Array<{ id: number; name: string }> {
   return out;
 }
 
+// An Agent Bot's `bot_config`: a free-form object Chatwoot stores and serves back as written. The
+// fork reads `console_url` from it to link a conversation to the console.
+export type AgentBotConfig = Record<string, unknown>;
+
 export interface ChatwootContact {
   id: number;
   name: string | null;
@@ -452,6 +477,9 @@ export interface ChatwootConversationRef {
   customAttributes?: Record<string, unknown> | null;
   // Chatwoot's `last_activity_at` (epoch seconds on the wire), null when the payload carries none.
   lastActivityAt?: Date | null;
+  // The source id of the contact-inbox pairing the conversation belongs to (on WhatsApp, the customer's
+  // number), which Chatwoot names only on the conversation's last message. Null when it has none.
+  sourceId?: string | null;
 }
 
 // One conversation of an inbox listing, as the reconciliation sweep reads it: who holds it and when
@@ -519,6 +547,14 @@ function epochSecondsToDate(v: unknown): Date | null {
     : null;
 }
 
+function sourceIdOf(messages: unknown): string | null {
+  const last = (Array.isArray(messages) ? messages.at(-1) : null) as {
+    conversation?: { contact_inbox?: { source_id?: unknown } | null } | null;
+  } | null;
+  const id = last?.conversation?.contact_inbox?.source_id;
+  return typeof id === "string" && id !== "" ? id : null;
+}
+
 function parseConversationRef(raw: unknown): ChatwootConversationRef | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
@@ -535,6 +571,7 @@ function parseConversationRef(raw: unknown): ChatwootConversationRef | null {
       o.custom_attributes && typeof o.custom_attributes === "object"
         ? (o.custom_attributes as Record<string, unknown>)
         : null,
+    sourceId: sourceIdOf(o.messages),
   };
 }
 
@@ -602,6 +639,16 @@ export interface RecentMessage {
     meta?: { transcribed_text?: string | null } | null;
   }>;
 }
+
+// The values Chatwoot's conversation `priority` enum takes.
+export const CHATWOOT_CONVERSATION_PRIORITIES = [
+  "urgent",
+  "high",
+  "medium",
+  "low",
+] as const;
+export type ChatwootConversationPriority =
+  (typeof CHATWOOT_CONVERSATION_PRIORITIES)[number];
 
 export class ChatwootClient {
   private readonly fetchImpl: typeof fetch;
@@ -727,6 +774,9 @@ export class ChatwootClient {
       activity?: ActivityNoteKind;
       // Extra keys of ours for the same rows, e.g. a turn-errors message's key. Same rule.
       activityAttributes?: Record<string, string>;
+      // The message this one quotes (`content_attributes.in_reply_to`), which the fork turns into the
+      // channel's quote (WhatsApp Cloud's `context`).
+      inReplyTo?: number;
     } = {},
   ): Promise<unknown> {
     return this.request(
@@ -744,6 +794,7 @@ export class ChatwootClient {
         // contact (`MessageFinder` filters both, `ActionCableListener#contact_tokens` skips both).
         content_attributes: {
           [CHATWOOT_SEND_ID_KEY]: opts.sendId ?? engineSendId(),
+          ...(opts.inReplyTo != null ? { in_reply_to: opts.inReplyTo } : {}),
           ...(opts.activity &&
           (opts.private === true || opts.messageType === "activity")
             ? {
@@ -789,6 +840,8 @@ export class ChatwootClient {
       byOperator?: boolean;
       // The send's name, as `sendMessage` takes it.
       sendId?: string;
+      // The message the voice note quotes, as `sendMessage` takes it.
+      inReplyTo?: number;
     } = {},
   ): Promise<unknown> {
     this.assertToken(this.config.botToken, "POST audio message");
@@ -817,6 +870,7 @@ export class ChatwootClient {
           ? { [CHATWOOT_REPLY_TEXT_KEY]: opts.replyText }
           : {}),
         ...(opts.byOperator ? { [CHATWOOT_REPLY_BY_OPERATOR_KEY]: true } : {}),
+        ...(opts.inReplyTo != null ? { in_reply_to: opts.inReplyTo } : {}),
         [CHATWOOT_SEND_ID_KEY]: opts.sendId || engineSendId(),
       }),
     );
@@ -938,6 +992,8 @@ export class ChatwootClient {
       category: string;
       language: string;
       processedParams: Record<string, unknown>;
+      // The caller's own send id, for a sender that matches what Chatwoot reports on the message.
+      sendId?: string;
     },
   ): Promise<unknown> {
     return this.request(
@@ -947,7 +1003,9 @@ export class ChatwootClient {
       {
         content: p.content,
         message_type: "outgoing",
-        content_attributes: { [CHATWOOT_SEND_ID_KEY]: engineSendId() },
+        content_attributes: {
+          [CHATWOOT_SEND_ID_KEY]: p.sendId ?? engineSendId(),
+        },
         template_params: {
           name: p.name,
           category: p.category,
@@ -1095,6 +1153,53 @@ export class ChatwootClient {
     return res.bot_type !== undefined ? "bot" : "user";
   }
 
+  // The same assignment, applied only while the conversation still is what the caller read: checked and
+  // written under the conversation's lock. A conversation that changed raises
+  // ChatwootStatusConflictError and nothing is written. False when this Chatwoot has no such route: it
+  // answers 404 having written nothing, and so does a conversation that is gone, so the conversation is
+  // read to tell them apart and that read's own 404 is what the caller gets.
+  async transferToAgentBot(
+    conversationId: number,
+    agentBotId: number,
+    expected: {
+      status: string;
+      assigneeType: string | null;
+      assigneeId: number | null;
+    },
+  ): Promise<boolean> {
+    let res: unknown;
+    try {
+      res = await this.request(
+        this.config.adminToken,
+        "POST",
+        `/conversations/${conversationId}/agent_bot_transfer`,
+        {
+          agent_bot_id: agentBotId,
+          expected_status: expected.status,
+          expected_assignee_type: expected.assigneeType,
+          expected_assignee_id: expected.assigneeId,
+        },
+      );
+    } catch (err) {
+      if (!(err instanceof ChatwootApiError)) throw err;
+      if (err.status === 409)
+        throw new ChatwootStatusConflictError(conversationId);
+      if (err.status !== 404) throw err;
+      await this.getConversation(conversationId);
+      return false;
+    }
+    const now = res as {
+      current_assignee_type?: unknown;
+      current_assignee_id?: unknown;
+    } | null;
+    if (
+      now?.current_assignee_type !== "AgentBot" ||
+      now.current_assignee_id !== agentBotId
+    )
+      throw new ChatwootStatusConflictError(conversationId);
+    return true;
+  }
+
   // `expectedStatus` is the status the caller read before deciding: the fork applies the change only while
   // the conversation still holds it, under a row lock, and otherwise answers 409 and changes nothing,
   // raised here as ChatwootStatusConflictError. A Chatwoot without that support ignores the field.
@@ -1122,6 +1227,19 @@ export class ChatwootClient {
       }
       throw err;
     }
+  }
+
+  // `null` clears the priority: Chatwoot stores `priority.presence`, so an empty value is "none".
+  async togglePriority(
+    conversationId: number,
+    priority: ChatwootConversationPriority | null,
+  ): Promise<void> {
+    await this.request(
+      this.config.botToken,
+      "POST",
+      `/conversations/${conversationId}/toggle_priority`,
+      { priority },
+    );
   }
 
   // Both custom-attribute endpoints ASSIGN the hash they are given (a plain
@@ -1654,19 +1772,25 @@ export class ChatwootClient {
     else await assertSafeOutboundUrl(target.url);
     const delays = opts.retryOnMissing ? ATTACHMENT_RETRY_DELAYS_MS : [];
     const sleep = opts.sleep ?? realSleep;
+    const now = opts.now ?? Date.now;
     for (let attempt = 0; ; attempt++) {
+      const left =
+        opts.retryUntil === undefined
+          ? Number.POSITIVE_INFINITY
+          : opts.retryUntil - now();
+      // NOTE: A backoff that woke late is past the deadline: the previous 404 stands.
+      if (attempt > 0 && left <= 0)
+        throw new ChatwootApiError(404, "GET attachment");
+      const timeout = AbortSignal.timeout(
+        left > 0 ? Math.min(REQUEST_TIMEOUT_MS, left) : REQUEST_TIMEOUT_MS,
+      );
       const res = await this.fetchImpl(target.url, {
         method: "GET",
         headers: sameHost
           ? { [CHATWOOT_AUTH_HEADER]: this.config.adminToken }
           : {},
         redirect: "follow",
-        signal: opts.signal
-          ? AbortSignal.any([
-              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-              opts.signal,
-            ])
-          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout,
       });
       if (res.ok) {
         const bytes = await res.arrayBuffer();
@@ -1676,9 +1800,14 @@ export class ChatwootClient {
         return { bytes, contentType: res.headers.get("content-type") };
       }
       const delay = delays[attempt];
-      if (res.status !== 404 || delay === undefined) {
+      if (
+        res.status !== 404 ||
+        delay === undefined ||
+        (opts.retryUntil !== undefined && now() + delay >= opts.retryUntil)
+      ) {
         throw new ChatwootApiError(res.status, "GET attachment");
       }
+      opts.onMissing?.();
       await sleep(delay);
     }
   }
@@ -1693,6 +1822,14 @@ export class ChatwootClient {
     return res && typeof res.name === "string" && res.name.length > 0
       ? res.name
       : null;
+  }
+
+  // The account's language as Chatwoot spells it (`pt_BR`, `en`), from the same read.
+  async getAccountLocale(): Promise<string | null> {
+    const res = (await this.request(this.config.adminToken, "GET", "")) as {
+      locale?: unknown;
+    } | null;
+    return typeof res?.locale === "string" ? res.locale : null;
   }
 
   // Inbox list for the mirror sync. Response is `{ payload: [{ id, name, channel_type, … }] }`
@@ -1749,15 +1886,24 @@ export class ChatwootClient {
     }));
   }
 
-  // Agents + teams for the handoff targeting picker. Admin token (neither is in the bot allowlist).
-  // Confirmed against the chatwoot-pro fork: `/agents` and `/teams` index views render a
-  // bare `json.array!` whose items carry `id` + `name`. Returned normalized to {id,name}.
-  async listAgents(): Promise<Array<{ id: number; name: string }>> {
+  // The people a conversation in this inbox can be handed to: the inbox's members and nobody else.
+  // `GET /inbox_members/:id` renders `{ payload: [agent] }` with the members only, where
+  // `/assignable_agents` adds every administrator of the account whether or not they work the inbox.
+  // Admin token: `InboxPolicy#show?` lets an administrator read any inbox of the account.
+  async listInboxMembers(
+    inboxId: number,
+  ): Promise<Array<{ id: number; name: string }>> {
     return normalizeIdName(
-      await this.request(this.config.adminToken, "GET", "/agents"),
+      await this.request(
+        this.config.adminToken,
+        "GET",
+        `/inbox_members/${inboxId}`,
+      ),
     );
   }
 
+  // Teams for handoff targeting. Admin token (not in the bot allowlist); the index view renders a
+  // bare `json.array!` whose items carry `id` + `name`.
   async listTeams(): Promise<Array<{ id: number; name: string }>> {
     return normalizeIdName(
       await this.request(this.config.adminToken, "GET", "/teams"),
@@ -1770,19 +1916,28 @@ export class ChatwootClient {
     name: string;
     outgoingUrl: string;
     description?: string;
+    botConfig?: AgentBotConfig;
   }): Promise<unknown> {
     return this.request(this.config.adminToken, "POST", "/agent_bots", {
       name: params.name,
       description: params.description ?? "fazer.ai agents",
       outgoing_url: params.outgoingUrl,
+      ...(params.botConfig !== undefined && { bot_config: params.botConfig }),
     });
   }
 
   // Lists the account's Agent Bots — used to detect a bot deleted out-of-band on Chatwoot so
   // ensureAgentBot can re-provision instead of reusing a dead id/token, and to read the outgoing_url
-  // each one calls (absent on system bots, which Chatwoot serializes without it).
+  // each one calls (absent on system bots, which Chatwoot serializes without it) and the bot_config
+  // it holds (absent when the answer carries no object there, so "could not tell" never reads as
+  // "empty").
   async listAgentBots(): Promise<
-    Array<{ id: number; name: string; outgoingUrl?: string }>
+    Array<{
+      id: number;
+      name: string;
+      outgoingUrl?: string;
+      botConfig?: AgentBotConfig;
+    }>
   > {
     const raw = await this.request(
       this.config.adminToken,
@@ -1790,6 +1945,7 @@ export class ChatwootClient {
       "/agent_bots",
     );
     const urls = new Map<number, string>();
+    const configs = new Map<number, AgentBotConfig>();
     const arr = Array.isArray(raw)
       ? raw
       : raw &&
@@ -1799,25 +1955,37 @@ export class ChatwootClient {
         : [];
     for (const item of arr) {
       if (!item || typeof item !== "object") continue;
-      const url = (item as { outgoing_url?: unknown }).outgoing_url;
       const id = Number((item as { id?: unknown }).id);
-      if (typeof url === "string" && Number.isInteger(id)) urls.set(id, url);
+      if (!Number.isInteger(id)) continue;
+      const url = (item as { outgoing_url?: unknown }).outgoing_url;
+      if (typeof url === "string") urls.set(id, url);
+      const botConfig = (item as { bot_config?: unknown }).bot_config;
+      if (
+        botConfig &&
+        typeof botConfig === "object" &&
+        !Array.isArray(botConfig)
+      )
+        configs.set(id, botConfig as AgentBotConfig);
     }
-    return normalizeIdName(raw).map((b) =>
-      urls.has(b.id) ? { ...b, outgoingUrl: urls.get(b.id) } : b,
-    );
+    return normalizeIdName(raw).map((b) => ({
+      ...b,
+      ...(urls.has(b.id) && { outgoingUrl: urls.get(b.id) }),
+      ...(configs.has(b.id) && { botConfig: configs.get(b.id) }),
+    }));
   }
 
   // Rename an existing Agent Bot (keeps the Chatwoot-visible sender name in sync with the persona's
-  // name). Best-effort caller; PATCH to the account-scoped agent_bots resource.
+  // name). Best-effort caller; PATCH to the account-scoped agent_bots resource. Chatwoot replaces
+  // `bot_config` whole, so a caller changing one key sends the object it read with that key set.
   updateAgentBot(
     agentBotId: number,
-    params: { name?: string; outgoingUrl?: string },
+    params: { name?: string; outgoingUrl?: string; botConfig?: AgentBotConfig },
   ): Promise<unknown> {
-    const body: Record<string, string> = {};
+    const body: Record<string, unknown> = {};
     if (params.name !== undefined) body.name = params.name;
     if (params.outgoingUrl !== undefined)
       body.outgoing_url = params.outgoingUrl;
+    if (params.botConfig !== undefined) body.bot_config = params.botConfig;
     return this.request(
       this.config.adminToken,
       "PATCH",
@@ -2094,6 +2262,66 @@ export class ChatwootClient {
     return null;
   }
 
+  // The contact holding exactly this phone (E.164, with the `+`), or null, through the contacts
+  // filter's whole-value comparison, for the reason `findContactIdByIdentifier` gives. A phone is
+  // unique per account in Chatwoot, so one row is the answer.
+  async findContactIdByPhone(phone: string): Promise<number | null> {
+    const res = (await this.request(
+      this.config.adminToken,
+      "POST",
+      "/contacts/filter",
+      {
+        payload: [
+          {
+            attribute_key: "phone_number",
+            filter_operator: "equal_to",
+            values: [phone],
+            query_operator: null,
+          },
+        ],
+      },
+    )) as { payload?: unknown } | null;
+    const rows = Array.isArray(res?.payload) ? res.payload : [];
+    for (const row of rows) {
+      const c = parseContact(row);
+      if (c) return c.id;
+    }
+    return null;
+  }
+
+  // Creates a contact with its pairing on `inboxId` (admin token), the pairing Chatwoot keys a
+  // WhatsApp contact by (its number without the `+`). The fork answers
+  // `{ payload: { contact, contact_inbox } }`, where the pairing has a source id and no id.
+  async createContactInInbox(p: {
+    inboxId: number;
+    phone: string;
+    name?: string | null;
+  }): Promise<number> {
+    const res = (await this.request(
+      this.config.adminToken,
+      "POST",
+      "/contacts",
+      {
+        inbox_id: p.inboxId,
+        phone_number: p.phone,
+        ...(p.name ? { name: p.name } : {}),
+      },
+    )) as { payload?: unknown } | null;
+    const payload = res?.payload as { contact?: unknown } | undefined;
+    const c = parseContact(payload?.contact ?? payload);
+    if (!c) throw new ChatwootApiError(502, "POST /contacts: missing id");
+    return c.id;
+  }
+
+  // Whether the inbox keeps one conversation per contact (`lock_to_single_conversation`), which is
+  // what decides where Chatwoot puts the contact's next message. False when the inbox does not say.
+  async inboxLocksToSingleConversation(inboxId: number): Promise<boolean> {
+    const inbox = (await this.getInbox(inboxId)) as {
+      lock_to_single_conversation?: unknown;
+    } | null;
+    return inbox?.lock_to_single_conversation === true;
+  }
+
   // Creates a contact (admin token) and returns its id. Chatwoot answers 422 when the email, the
   // phone or the identifier is already held by another contact of the account; the caller looks
   // that one up instead.
@@ -2185,6 +2413,27 @@ export class ChatwootClient {
       ids.add(id);
     }
     return ids;
+  }
+
+  // The source ids of the contact's pairings on an inbox: more than one after two contacts were merged.
+  async listContactSourceIds(
+    contactId: number,
+    inboxId: number,
+  ): Promise<string[]> {
+    const res = (await this.request(
+      this.config.adminToken,
+      "GET",
+      `/contacts/${contactId}`,
+    )) as { payload?: { contact_inboxes?: unknown } } | null;
+    const rows = res?.payload?.contact_inboxes;
+    if (!Array.isArray(rows))
+      throw new ChatwootApiError(502, "GET /contacts: missing contact_inboxes");
+    return rows.flatMap(
+      (row: { source_id?: unknown; inbox?: { id?: unknown } } | null) =>
+        typeof row?.source_id === "string" && Number(row.inbox?.id) === inboxId
+          ? [row.source_id]
+          : [],
+    );
   }
 
   // The contact's conversations as `{ id: display_id, inboxId, status }`.

@@ -7,13 +7,13 @@ import { z } from "zod";
 import { failableTool, toolFailure } from "@/graph/tools/failure";
 import { ASKS_WAIT_MESSAGE } from "@/graph/tools/http";
 import { adoptServerTool } from "@/graph/tools/mcp";
+import { markSensitiveTool } from "@/graph/tools/sensitive";
 import { AppError } from "@/lib/errors";
 import type { ScopedDb } from "@/lib/tenancy";
 import {
   assertDecisionActionArgs,
   DecisionToolUnknownError,
 } from "@/modules/agents/service";
-import { renameDecisionActionTools } from "@/modules/agents/transfer";
 import {
   type DecisionQuestion,
   decisionsIssues,
@@ -29,6 +29,7 @@ import {
   type FillContext,
 } from "@/modules/decisions/tool-args";
 import { attributeFillsOf } from "@/modules/observe/job";
+import { carryToolRenames } from "@/modules/tool-definitions/rename";
 
 // A decisions rule calling one of the tenant's own tools (agents#1223): the arguments are fixed or
 // filled from what the observation knows, checked against the tool's schema when the rule is saved,
@@ -424,6 +425,52 @@ describe("the tick fills a custom tool's arguments and records them", () => {
       expect(r.triggerState.latch).toEqual([ruleStateKey(rule)]);
     });
   }
+
+  test("a sensitive tool's filled values stay out of the line even when the agent logs tool values", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const r = await applyDecisions(
+      {
+        rules: [
+          {
+            when,
+            action: {
+              tool: "abrir_ticket",
+              args: { motivo: "cancelamento" },
+              fill: { telefone: "contact.phone" },
+            },
+          },
+        ],
+      },
+      answers,
+      [
+        markSensitiveTool(
+          customTool(
+            "abrir_ticket",
+            z.object({ motivo: z.string(), telefone: z.string() }),
+            seen,
+          ),
+        ),
+      ],
+      [],
+      new AbortController().signal,
+      async () => true,
+      10,
+      undefined,
+      false,
+      new Set(),
+      {},
+      async () => true,
+      { context: ctx, questions, logValues: true },
+    );
+    expect(seen).toEqual([
+      { motivo: "cancelamento", telefone: "+5511999990001" },
+    ]);
+    // The fixed value is the rule author's and may be an identifier: its shape, never the value.
+    expect(r.actions[0]?.args).toEqual({
+      motivo: "string(12)",
+      telefone: { from: "contact.phone" },
+    });
+  });
 
   test("a number goes into a text argument as its digits", async () => {
     const seen: Record<string, unknown>[] = [];
@@ -933,13 +980,13 @@ describe("an imported rule on a renamed tool", () => {
     };
     // A bundled custom tool named after a native is stored under another name; the native's own
     // rules keep naming the native.
-    const out = renameDecisionActionTools(
+    const out = carryToolRenames(
       bag,
       new Map([
         ["Lookup", "lookup_2"],
         ["set_labels", "set_labels_2"],
       ]),
-    );
+    ) as typeof bag;
     const rules = (
       (out.monitoring as Record<string, unknown>).decisions as {
         rules: { action: { tool: string } }[];

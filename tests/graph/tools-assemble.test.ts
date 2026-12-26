@@ -127,6 +127,7 @@ describe("buildHttpTools — credentialParamName propagation", () => {
     const tools = buildHttpTools(
       [
         {
+          id: 1n,
           name: "test_tool",
           description: null,
           method: "GET",
@@ -137,12 +138,14 @@ describe("buildHttpTools — credentialParamName propagation", () => {
           expectedStatuses: [],
           maxResponseChars: null,
           silenceTruncationAlert: false,
+          sensitive: false,
           appointment: null,
           conversationRefIntegrationId: null,
           outputSchema: {},
           credentialRef: "vault:1",
           credentialKind: "header",
           credentialParamName: "X-Token",
+          credentialTokenPrefix: null,
           credentialBaseUrl: null,
           ackEnabled: false,
           ackMessage: null,

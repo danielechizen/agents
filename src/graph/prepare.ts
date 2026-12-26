@@ -6,16 +6,19 @@ import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import { decryptJson } from "@/api/lib/crypto";
 import logger from "@/api/lib/logger";
+import { isValidHttpUrl } from "@/client/lib/validation";
 import config from "@/config";
 import {
   type ModelOverride,
   resolveModelOverride,
 } from "@/graph/model-override";
+import type { QuoteChannel } from "@/graph/quote";
 import {
   caseHoldOn,
   type ResolveCaseHold,
   resolveCaseHoldFor,
 } from "@/graph/resolve-labels";
+import { scopedNoEffect } from "@/graph/tools/call-scope";
 import {
   choiceCheckOverridden,
   readChoiceCheckConfig,
@@ -37,6 +40,7 @@ import { isMonitoring } from "@/modules/agents/mode";
 import { readResolveLabels } from "@/modules/agents/resolve-labels";
 import {
   readAllowedLabels,
+  readAllowedPriorities,
   readLabelRemoval,
   readOutsideAllowedLabels,
   readProtectedLabels,
@@ -66,6 +70,7 @@ import {
   buildContactFieldsSection,
   isAttributeContextEmpty,
   readAttributeContextConfig,
+  selectedAttributeValues,
 } from "@/modules/chatwoot/attributes";
 import type { ChatwootClient } from "@/modules/chatwoot/client";
 import {
@@ -103,6 +108,7 @@ import {
   readCrossInboxCaseConfig,
   renderCaseSubject,
 } from "@/modules/cross-inbox-case/settings";
+import { dataTableQueryToolName } from "@/modules/data-tables/slug";
 import { resolveVariantOverride } from "@/modules/experiments/service";
 import {
   emitFlowEvent,
@@ -111,6 +117,10 @@ import {
   withFlowStage,
 } from "@/modules/flowlog/service";
 import { readObservabilityConfig } from "@/modules/flowlog/settings";
+import {
+  followUpModelOverridden,
+  readFollowUpModelConfig,
+} from "@/modules/followups/model-settings";
 import type { DatedContextMessage } from "@/modules/guardrails/context";
 import {
   type GroundingReference,
@@ -119,17 +129,25 @@ import {
 import {
   type GroundingReviewerModel,
   type GuardrailsConfig,
+  groundingHasSources,
   guardrailCredentialRef,
+  guardrailsKeyUsed,
   readGuardrailsConfig,
   resolveGroundingReviewer,
+  resolveGuardrailsChatModel,
+  turnReviewJudges,
 } from "@/modules/guardrails/settings";
+import type { TurnReviewFeedback } from "@/modules/guardrails/turn-review";
 import {
   type HandoffConfig,
+  type HandoffDestination,
+  handoffDestinationsFor,
   readHandoffConfig,
 } from "@/modules/handoff/settings";
 import {
   type HandoffTargets,
   loadHandoffTargets,
+  loadInboxMembers,
 } from "@/modules/handoff/targets";
 import type { ImageFetchDeps } from "@/modules/images/fetch";
 import {
@@ -150,6 +168,9 @@ import {
   type OtherInboxesConfig,
   readOtherInboxesConfig,
 } from "@/modules/other-inboxes/settings";
+import { agentHasProactiveDefinitions } from "@/modules/proactive-messages/presence";
+import { PROACTIVE_PROMPT_SECTION } from "@/modules/proactive-messages/record";
+import { proactiveDataReader } from "@/modules/proactive-messages/tool-data";
 import { readKnowledgeConfig } from "@/modules/rag/review-settings";
 import {
   readServiceWindowConfig,
@@ -166,6 +187,8 @@ import { llmNormalizeForSpeech } from "@/modules/tts/normalize";
 import { resolveNormalizeModel } from "@/modules/tts/normalize-model";
 import { readTtsConfig, type TtsConfig } from "@/modules/tts/settings";
 import {
+  renewInjectableCredential,
+  resolveCredentialFields,
   resolveInjectableCredential,
   resolveInjectableCredentialEntry,
 } from "@/modules/vault/injectable";
@@ -183,8 +206,10 @@ import {
   type FallbackModel,
   type RevisionPlan,
   type SilenceRetryInfo,
+  type UnwrittenReplacement,
 } from "./graph";
 import { DEFAULT_MODEL_CONFIG } from "./model-config";
+import { dialsVendorHost } from "./model-endpoint";
 import { fallbackDeadlineMs, PRIMARY_MAX_RETRIES } from "./model-fallback";
 import type {
   FallbackFailedInfo,
@@ -221,22 +246,37 @@ import {
   loadToolSelections,
   type RagConfig,
 } from "./tools/assemble";
-import { NATIVE_TOOL_NAMES, type NativeToolName } from "./tools/catalog";
+import {
+  type ConversationPriorityValue,
+  type HandoffDestinationReporter,
+  NATIVE_TOOL_NAMES,
+  type NativeToolName,
+  type PriorityCallReporter,
+} from "./tools/catalog";
 import { buildCodeTools } from "./tools/code";
+import {
+  buildDataTableTools,
+  type DataTableSelection,
+} from "./tools/data-tables";
+import type { BasisRefusalReporter } from "./tools/declared-basis";
 import { buildDocumentTools, type DocumentSelection } from "./tools/documents";
+import { sanitizeToolName } from "./tools/http";
 import {
   buildMcpContextSection,
   loadMcpToolsForAgent,
   type McpLoadDeps,
   type McpSelection,
 } from "./tools/mcp";
+import {
+  claimNames,
+  configNativeNames,
+  selectionsFor,
+} from "./tools/name-owners";
 import { buildRagTools } from "./tools/rag";
 import { logSchemaRefusals } from "./tools/refusal-log";
 import { buildReplyAsTextTool, type ReplyChoice } from "./tools/reply-as-text";
-import {
-  dropDuplicateToolNames,
-  droppedToolNamesEvent,
-} from "./tools/unique-names";
+import { sensitiveDefNames } from "./tools/sensitive";
+import { droppedToolNamesEvent } from "./tools/unique-names";
 import {
   UsageCapture,
   type UsageNode,
@@ -265,6 +305,8 @@ function readMaxDistance(settings: unknown): number | null {
 
 export interface AgentConfig {
   agentId: bigint;
+  // Whether the agent observes instead of answering (`isMonitoring`).
+  monitoring: boolean;
   // The persona's Chatwoot Agent Bot: numeric id (gate "our bot") + decrypted access token (used to
   // post AS this persona). null when the persona has no bot on this instance yet (e.g. playground).
   agentBotId: number | null;
@@ -309,6 +351,8 @@ export interface AgentConfig {
   // The factual-grounding reviewer, resolved as an override of the guardrails chat model
   // (`resolveGroundingReviewer`), key included; null while the check is off.
   groundingReviewer: GroundingReviewerModel | null;
+  // The turn reviewer's model and key, or why it cannot run; null when the check is off.
+  turnReviewer: GroundingReviewerModel | null;
   // The reference bases' READY documents, read for this turn; null while the check is off or none is
   // picked.
   groundingReference: GroundingReference | null;
@@ -320,6 +364,7 @@ export interface AgentConfig {
   mcpSelections: McpSelection[];
   integrationSelections: IntegrationSelection[];
   documentSelections: DocumentSelection[];
+  dataTableSelections: DataTableSelection[];
   ragConfig?: RagConfig;
   langfuseCfg: LangfuseConfig | null;
   // TTS (audio reply) config + the contact's stored preference, for the reply-modality decision.
@@ -407,6 +452,8 @@ export interface AgentConfig {
   outsideAllowedLabels: "refuse" | "accept";
   // Which labels set_labels may remove: `allowed` limits it to the list above. See readLabelRemoval.
   labelRemoval: "any" | "allowed";
+  // The priorities set_conversation_priority may set. Empty ⇒ any. See readAllowedPriorities.
+  allowedPriorities: ConversationPriorityValue[];
   // The attributes set_custom_attribute may write. Empty ⇒ any key. See readWritableAttributes.
   writableAttributes: WritableAttribute[];
   // Operator-declared preconditions, keyed by TOOL NAME. Native or custom: the seam
@@ -427,6 +474,9 @@ export interface AgentConfig {
   maxHistoryTokens: number | null;
   // Retry an unexplained silence once (agent.settings.limits.retrySilence).
   retrySilence: boolean;
+  // A reply may carry JSON (agent.settings.limits.allowJsonReply). Off, one that does is never
+  // delivered.
+  allowJsonReply: boolean;
   // Delivered turns per conversation per rolling hour; 0 = no limit
   // (agent.settings.limits.maxTurnsPerHour).
   maxTurnsPerHour: number;
@@ -456,6 +506,11 @@ export interface AgentConfig {
   choiceCheckOverride: ModelOverride;
   choiceCheckApiKey: string;
   choiceCheckCredentialBaseUrl: string | null;
+  // The follow-up turns' own model (agent.settings.followUpModel), with the credential it names. Read
+  // only by the two follow-up ladders' nudges (`followUpTurnModel`); every other turn ignores it.
+  followUpModelOverride: ModelOverride;
+  followUpModelApiKey: string;
+  followUpModelCredentialBaseUrl: string | null;
   // Whether this agent's tool lines log the VALUES the model sent instead of their shape
   // (agent.settings.observability.logToolValues; off by default — see src/modules/flowlog/shape.ts).
   logToolValues: boolean;
@@ -563,6 +618,8 @@ export async function loadAgentConfig(
     // The grants to load instead of the saved ones: the editor's unsaved set, for the call-floor
     // estimate of what saving it would send.
     toolSelections?: AgentToolSelections;
+    // The mode those grants are for, in place of the saved one: the editor's unsaved mode.
+    mode?: string;
   } = {},
 ): Promise<AgentConfig | null> {
   const agent = await db.agent.findUnique({
@@ -636,7 +693,9 @@ export async function loadAgentConfig(
   let guardrailsCredentialBaseUrl: string | null = null;
   // The chat model's key, or the decisions provider's, whichever the screening uses.
   const guardrailsRef = guardrailCredentialRef(guardrails);
-  if (guardrails.enabled && guardrailsRef) {
+  // Read only when a configured check runs on a model: a turn with the rules alone resolves and
+  // decrypts no key, so a stale or unreadable one cannot warn about it or stop it.
+  if (guardrailsRef && guardrailsKeyUsed(guardrails)) {
     const gEntry = await tryResolveApiKeyEntry(db, guardrailsRef);
     if (gEntry.state === "ok") {
       guardrailsApiKey = gEntry.secret;
@@ -654,21 +713,30 @@ export async function loadAgentConfig(
   }
   let groundingReviewer: GroundingReviewerModel | null = null;
   let groundingReference: GroundingReference | null = null;
-  if (guardrails.enabled && guardrails.factualGrounding.enabled) {
+  // A key of the reviewers below: the screening's when it is the same entry, otherwise read now.
+  const resolveReviewerKey = async (
+    ref: string | null,
+  ): Promise<{ key: string; baseUrl: string | null }> => {
+    if (!ref) return { key: "", baseUrl: null };
+    if (ref === guardrailsRef && guardrailsApiKey)
+      return { key: guardrailsApiKey, baseUrl: guardrailsCredentialBaseUrl };
+    const e = await tryResolveApiKeyEntry(db, ref);
+    return e.state === "ok"
+      ? { key: e.secret, baseUrl: e.baseUrl }
+      : { key: "", baseUrl: null };
+  };
+  // With no source it builds no gate (`buildGroundingGate`), so no key is read for it either.
+  if (
+    guardrails.enabled &&
+    guardrails.factualGrounding.enabled &&
+    groundingHasSources(guardrails.factualGrounding)
+  ) {
     const refIds = guardrails.factualGrounding.referenceKnowledgeBaseIds;
     if (refIds.length > 0)
       groundingReference = await loadGroundingReference(db, refIds);
     // The two keys it may run on: its own credential's and the guardrails chat model's, the one it
     // inherits from (which is the screening's key unless the screening runs on the decisions engine).
-    const resolve = async (ref: string | null) => {
-      if (!ref) return { key: "", baseUrl: null };
-      if (ref === guardrailsRef && guardrailsApiKey)
-        return { key: guardrailsApiKey, baseUrl: guardrailsCredentialBaseUrl };
-      const e = await tryResolveApiKeyEntry(db, ref);
-      return e.state === "ok"
-        ? { key: e.secret, baseUrl: e.baseUrl }
-        : { key: "", baseUrl: null };
-    };
+    const resolve = resolveReviewerKey;
     const own = await resolve(guardrails.factualGrounding.credentialRef);
     const parent = await resolve(guardrails.credentialRef);
     groundingReviewer = resolveGroundingReviewer(guardrails, {
@@ -677,6 +745,16 @@ export async function loadAgentConfig(
       parentKey: parent.key,
       parentBaseUrl: parent.baseUrl,
     });
+  }
+  // The turn reviewer runs on the guardrails chat model and its key, whichever classifier screens.
+  let turnReviewer: GroundingReviewerModel | null = null;
+  if (turnReviewJudges(guardrails)) {
+    const parent = await resolveReviewerKey(guardrails.credentialRef);
+    turnReviewer = resolveGuardrailsChatModel(
+      guardrails,
+      parent.key,
+      parent.baseUrl,
+    );
   }
   let guardrailsExternalSecret: string | null = null;
   let guardrailsExternalSecretMissing = false;
@@ -810,6 +888,27 @@ export async function loadAgentConfig(
       );
     }
   }
+  // The follow-up turns' own credential: an unresolvable ref leaves the key empty, and every
+  // follow-up step is then held (`followUpTurnModel` answers null) rather than run on the agent's key.
+  const followUpModelCfg = readFollowUpModelConfig(effSettings);
+  let followUpModelApiKey = "";
+  let followUpModelCredentialBaseUrl: string | null = null;
+  if (followUpModelCfg.credentialRef) {
+    const fuEntry = await tryResolveApiKeyEntry(
+      db,
+      followUpModelCfg.credentialRef,
+    );
+    if (fuEntry.state === "ok") {
+      followUpModelApiKey = fuEntry.secret;
+      followUpModelCredentialBaseUrl = fuEntry.baseUrl;
+    } else {
+      logger.warn(
+        "agent %s: follow-up model credentialRef %s did not resolve to an API key, so no follow-up step is sent",
+        String(args.agentId),
+        followUpModelCfg.credentialRef,
+      );
+    }
+  }
   const attributeContext = readAttributeContextConfig(effSettings);
   const contactFieldsConfig = readContactFieldsConfig(effSettings);
   // One read for both observability knobs, and one instant for the debug mode's expiry (two
@@ -920,7 +1019,10 @@ export async function loadAgentConfig(
       crossInboxCaseConfig.subjectTemplate = null;
   }
   const langfuseCfg = await resolveLangfuseConfig(db, args.tenantId);
-  const sel = opts.toolSelections ?? (await loadToolSelections(db, agent.id));
+  const sel = selectionsFor(
+    { mode: opts.mode ?? agent.mode, settings: effSettings },
+    opts.toolSelections ?? (await loadToolSelections(db, agent.id)),
+  );
   // A/B: an active experiment for this agent may override the system prompt for this thread.
   const promptOverride = opts.skipExperiment
     ? null
@@ -1004,6 +1106,17 @@ export async function loadAgentConfig(
     // playground's time simulation reaches it through `now` above: an operator testing "what does
     // it say at 22:00" sees the agent report itself closed, exactly as the gate would.
     availability: { schedule },
+    // NOTE: Only the selected keys, from the same mirrored row the attribute block reads.
+    attributes: conv
+      ? selectedAttributeValues(
+          attributeBagsFrom({
+            conversationAttributes: conv.customAttributes,
+            contactAttributes: conv.contact?.customAttributes,
+            kanbanAttributes: conv.kanbanAttributes,
+          }),
+          attributeContext,
+        )
+      : undefined,
   };
   const systemPrompt = interpolatePromptVars(
     promptTemplate,
@@ -1076,10 +1189,23 @@ export async function loadAgentConfig(
       );
     }
   }
+  // The fixed explanation of proactive messages, for an agent that has at least one: the records they
+  // leave in the history are read with it. Optional context, so a read error fails open.
+  let proactiveSection: string | null = null;
+  try {
+    if (await agentHasProactiveDefinitions(db, agent.id))
+      proactiveSection = PROACTIVE_PROMPT_SECTION;
+  } catch (e) {
+    logger.warn(
+      "proactive message definitions load failed: %s",
+      e instanceof Error ? e.message : String(e),
+    );
+  }
   const promptSections = [
     attributeSection,
     contactFieldsSection,
     appointmentSection,
+    proactiveSection,
   ].filter((s): s is string => s !== null);
   // The same prompt with every customer-authored value taken out, for the row the Logs page shows.
   // Built here, from the same parts, so the two can never describe different turns. The alternative
@@ -1105,9 +1231,16 @@ export async function loadAgentConfig(
   if (appointmentSection) {
     auditedSections.push({ label: "agendamentos", text: appointmentSection });
   }
+  if (proactiveSection) {
+    auditedSections.push({
+      label: "mensagens_automaticas",
+      text: proactiveSection,
+    });
+  }
   const limits = readLimitsConfig(effSettings);
   return {
     agentId: agent.id,
+    monitoring: isMonitoring(opts.mode ?? agent.mode),
     agentBotId: bot?.chatwootAgentBotId ?? null,
     agentBotToken: bot ? decryptJson<string>(bot.accessToken) : null,
     conversationDbId: conv?.id ?? null,
@@ -1139,6 +1272,7 @@ export async function loadAgentConfig(
     guardrailsExternalSecret,
     guardrailsExternalSecretMissing,
     groundingReviewer,
+    turnReviewer,
     groundingReference,
     transferWithSummary: agent.transferWithSummary,
     nativeToolsAllow: sel.nativeToolsAllow,
@@ -1147,6 +1281,7 @@ export async function loadAgentConfig(
     mcpSelections: sel.mcpSelections,
     integrationSelections: sel.integrationSelections,
     documentSelections: sel.documentSelections,
+    dataTableSelections: sel.dataTableSelections,
     ragConfig: sel.ragConfig,
     langfuseCfg,
     ttsConfig: ttsCfg,
@@ -1175,6 +1310,7 @@ export async function loadAgentConfig(
     allowedLabels: readAllowedLabels(effSettings),
     outsideAllowedLabels: readOutsideAllowedLabels(effSettings),
     labelRemoval: readLabelRemoval(effSettings),
+    allowedPriorities: readAllowedPriorities(effSettings),
     writableAttributes: readWritableAttributes(effSettings),
     toolPreconditions: readToolPreconditions(effSettings),
     httpToolContext: {
@@ -1197,6 +1333,7 @@ export async function loadAgentConfig(
     maxToolCalls: limits.maxToolCalls,
     maxHistoryTokens: limits.maxHistoryTokens,
     retrySilence: limits.retrySilence,
+    allowJsonReply: limits.allowJsonReply,
     maxTurnsPerHour: limits.maxTurnsPerHour,
     maxProactivePerDay: limits.maxProactivePerDay,
     memoryCompaction: memoryCfg.enabled,
@@ -1215,6 +1352,9 @@ export async function loadAgentConfig(
     choiceCheckOverride: choiceCheckCfg,
     choiceCheckApiKey,
     choiceCheckCredentialBaseUrl,
+    followUpModelOverride: followUpModelCfg,
+    followUpModelApiKey,
+    followUpModelCredentialBaseUrl,
     logToolValues: obs.logToolValues,
     fullDetail: obs.fullDetail,
     fullDetailRetentionDays: obs.fullDetailRetentionDays,
@@ -1287,7 +1427,8 @@ export interface ToolsetCtx {
   // The caller's send fence, for the one customer-facing write a tool makes on its own: the
   // slow-tool ack, whose send is a wait after the graph's own ask at the tool boundary. Asked after
   // that send, before the typing indicator and before the tool runs; absent, both proceed.
-  stillWanted?: () => Promise<boolean>;
+  // `afterOwnTransfer`: a structural mirror of `StillWanted` in tools/native.ts.
+  stillWanted?: (asked?: { afterOwnTransfer?: boolean }) => Promise<boolean>;
   // Called by a handler that refused WITHOUT writing, with that tool's own name (effect-free.ts).
   // Threaded to every source that has such an exit, so the caller counting committed effects hears
   // about all of them — and can apply to each report the same test it applied at dispatch.
@@ -1297,6 +1438,8 @@ export interface ToolsetCtx {
   onLabelsWritten?: LabelWriteReporter;
   // A follow-up turn (ToolCtx.proactive).
   proactive?: boolean;
+  // An observer turn a person's private note started (ToolCtx.noteTurn).
+  noteTurn?: boolean;
   // The conversation's status as this turn observed it, before any close of ours. Feeds the
   // IMMEDIATE resolve_conversation path (nudge turns, which carry no turnState): a close that had
   // already happened when the turn started is not the agent's. See record-resolution.ts rule 2.
@@ -1348,6 +1491,8 @@ export interface ToolsetCtx {
     // Mirror of TurnState.spokeOutsideTheReply: the slow-tool ack below records here that a message
     // already reached the customer from outside the reply path.
     spokeOutsideTheReply?: boolean;
+    // Mirror of TurnState.answeredOutsideTheReply: a tool delivered something the customer asked for.
+    answeredOutsideTheReply?: boolean;
   };
   // Structural mirror of HandoffTurnState in tools/native.ts, for the same reason as turnState.
   // Two fields, not one: the line the model wants delivered, and whether the transfer completed.
@@ -1363,6 +1508,26 @@ export interface ToolsetCtx {
 
 // The flow line a tool's side effect reports. A failure is an `error` line (warn unless the tool asks
 // for info); `status: "ok"` is the record of one that went through, never an error.
+// The names this agent's sensitive HTTP and code tools and tables reach the model under, for a
+// caller built before the toolset is (the guardrails' value logging).
+export function sensitiveToolNamesOf(cfg: {
+  httpToolDefs: readonly LoadedHttpToolDef[];
+  codeToolDefs: readonly LoadedCodeToolDef[];
+  dataTableSelections: readonly DataTableSelection[];
+}): Set<string> {
+  return sensitiveDefNames(
+    [
+      ...cfg.httpToolDefs,
+      ...cfg.codeToolDefs,
+      ...cfg.dataTableSelections.map((d) => ({
+        name: dataTableQueryToolName(d.slug),
+        sensitive: d.sensitive,
+      })),
+    ],
+    sanitizeToolName,
+  );
+}
+
 export function sideEffectFlowEvent(
   e: Parameters<SideEffectErrorReporter>[0],
 ): FlowEvent {
@@ -1397,6 +1562,8 @@ export interface ToolBuildDeps {
     ctx: {
       client: ChatwootClient;
       conversationId: number;
+      quoteChannel?: QuoteChannel;
+      instanceId?: bigint;
       turnState?: {
         resolveRequested: boolean;
         // Mirror of TurnState.pendingAttachments: send_image and the document tools queue here and
@@ -1414,12 +1581,16 @@ export interface ToolBuildDeps {
         documentsInFlight: number;
         attachmentsSeq: number;
         spokeOutsideTheReply?: boolean;
+        quote?: { messageId: number; snippet: string };
       };
       handoffState?: { customerMessage: string | null; completed: boolean };
       proactive?: boolean;
+      noteTurn?: boolean;
       transferWithSummary?: boolean;
       handoff?: HandoffConfig;
       handoffTargets?: HandoffTargets;
+      handoffDestinations?: HandoffDestination[];
+      onHandoffDestination?: HandoffDestinationReporter;
       tenantId?: bigint;
       base?: PrismaClient;
       contactDbId?: bigint | null;
@@ -1442,11 +1613,16 @@ export interface ToolBuildDeps {
       allowedLabels?: string[];
       outsideAllowedLabels?: "refuse" | "accept";
       labelRemoval?: "any" | "allowed";
+      allowedPriorities?: ConversationPriorityValue[];
+      onPriorityCall?: PriorityCallReporter;
       writableAttributes?: WritableAttribute[];
       onAttributeRefused?: AttributeRefusalReporter;
+      onBasisRefused?: BasisRefusalReporter;
       vocabUnavailable?: boolean;
       expiresOn?: AbortSignal;
-      stillWanted?: () => Promise<boolean>;
+      stillWanted?: (asked?: {
+        afterOwnTransfer?: boolean;
+      }) => Promise<boolean>;
       kanban?: KanbanContext;
       sendImage?: SendImageConfig;
       contactFields?: ContactFieldsConfig;
@@ -1462,6 +1638,7 @@ export interface ToolBuildDeps {
       fetchImpl?: typeof fetch;
       assertSafe?: ImageFetchDeps["assertSafe"];
       toolInstructions?: Partial<Record<NativeToolName, string>>;
+      kanbanRequireBasis?: boolean;
       onSideEffectError?: SideEffectErrorReporter;
       onNoEffect?: (toolName: string) => void;
       onLabelsWritten?: LabelWriteReporter;
@@ -1513,6 +1690,10 @@ export async function buildToolset(
     if (ctx.turnState) ctx.turnState.spokeOutsideTheReply = true;
     ctx.onCustomerSend?.();
   };
+  const answeredCustomer = (): void => {
+    if (ctx.turnState) ctx.turnState.answeredOutsideTheReply = true;
+    spokeToCustomer();
+  };
   // A side effect that fails INSIDE a tool that still returns success is invisible in the
   // tool's own flowlog line (the tool legitimately succeeded for the model). This binding lets toolpacks and
   // native tools surface those failures as their OWN `tool`-stage warn line (same shape as the MCP
@@ -1560,6 +1741,17 @@ export async function buildToolset(
             threadId: apptThreadId,
             base: ctx.base,
           })
+      : undefined;
+  // `{{proactive.<field>}}` and `context.proactive`: the data of the message sent in this conversation.
+  // On a muted turn too, since it only reads.
+  const proactiveData =
+    ctx.conversationId > 0
+      ? proactiveDataReader({
+          base: ctx.base,
+          tenantId: ctx.tenantId,
+          chatwootInstanceId: ctx.instanceId,
+          chatwootConversationId: ctx.conversationId,
+        })
       : undefined;
   // Slow-tool ack: posts the per-tool "I'll look into that…" message (with a typing indicator)
   // before the tool runs; a failure is swallowed so it never blocks the tool. Only on a real
@@ -1613,6 +1805,8 @@ export async function buildToolset(
     // the `vault:<id>` ref and returns a fresh access token, refreshing via Google when stale.
     refreshCredential: (tenantId, ref) =>
       resolveInjectableCredential(ctx.base, tenantId, ref),
+    renewCredential: (tenantId, ref, rejected) =>
+      renewInjectableCredential(ctx.base, tenantId, ref, rejected),
     // NOTE: A connection that fails discovery degrades the toolset silently (fail-open). When a flow ctx is
     // present, also surface it as a flowlog `tool` warn → visible in the Logs page and (inbox traffic
     // only) paged to alert channels. Best-effort: the emit is fire-and-forget and never throws.
@@ -1638,7 +1832,7 @@ export async function buildToolset(
     // NOTE: Wrapped onto the pack's fetch at the build seam, next to the deadline and for the same reason:
     // four packs with four request helpers is four places to forget.
     stillWanted: ctx.stillWanted,
-    onNoEffect: ctx.onNoEffect,
+    onNoEffect: scopedNoEffect(ctx.onNoEffect),
     ...(ctx.outboundFetch ? { fetchImpl: ctx.outboundFetch } : {}),
     base: ctx.base,
     threadId: ctx.threadId,
@@ -1680,14 +1874,14 @@ export async function buildToolset(
           chatwoot: {
             client: ctx.client,
             conversationId: ctx.conversationId,
-            onSent: spokeToCustomer,
+            onSent: answeredCustomer,
           },
         }
       : {}),
   });
-  // Ground agent_choice handoff: resolve the instance's live agents/teams (network, outside the tx;
-  // cached per instance) so the tool description lists real names and the model's pick resolves to an
-  // id. Only on a real conversation — the playground builds with conversationId 0 + a stub client.
+  // Ground agent_choice handoff: resolve the conversation's inbox members and the instance's teams
+  // (network, outside the tx; cached per inbox) so the tool description lists real names and the
+  // model's pick resolves to an id. Only on a real conversation — the playground builds with conversationId 0 + a stub client.
   // Best-effort: a failure leaves it ungrounded (the tool still works, with a private note on a miss).
   // A pinned target is account-scoped: if the conversation's account differs from where the target
   // was picked (targetInstanceId), the stored id is invalid here — fall back to agent_choice so the
@@ -1702,11 +1896,53 @@ export async function buildToolset(
     ? { ...hc, mode: "agent_choice" as const }
     : hc;
   let handoffTargets: HandoffTargets | undefined;
-  if (effectiveHandoff.mode === "agent_choice" && ctx.conversationId > 0) {
+  // The operator's closed list, when one applies in this account: it is the whole offer. Asked of the
+  // saved config, so a pin turned into agent_choice above is offered the live list. An agent on it is
+  // offered only when a member of THIS conversation's inbox, since the list is per account and an
+  // agent serving two inboxes lists the members of both: one who cannot see the conversation is
+  // dropped, the default included, and a member list that cannot be read drops them all. What is
+  // left stays the offer even when empty, which is never the live roster.
+  let handoffDestinations = handoffDestinationsFor(hc, ctx.instanceId);
+  if (
+    handoffDestinations?.some((d) => d.kind === "agent") &&
+    ctx.conversationId > 0
+  ) {
+    let members: Set<number> = new Set();
+    try {
+      if (cfg.chatwootInboxId !== null)
+        members = new Set(
+          (
+            await loadInboxMembers(
+              ctx.client,
+              ctx.instanceId,
+              cfg.chatwootInboxId,
+            )
+          ).map((a) => a.id),
+        );
+    } catch (e) {
+      logger.warn(
+        "handoff inbox members fetch failed (tenant=%s): %s",
+        String(ctx.tenantId),
+        e instanceof Error ? e.message : String(e),
+      );
+    }
+    handoffDestinations = handoffDestinations.filter(
+      (d) => d.kind === "team" || members.has(d.id),
+    );
+  }
+  // The conversation's inbox, for the members the model may choose from, is the mirror's: a
+  // conversation never changes inbox (docs/chatwoot.md). A row that does not know it yet offers the
+  // teams and no agent.
+  if (
+    effectiveHandoff.mode === "agent_choice" &&
+    !handoffDestinations &&
+    ctx.conversationId > 0
+  ) {
     try {
       handoffTargets = await loadHandoffTargets(
         ctx.client,
-        `${ctx.tenantId}:${ctx.instanceId}`,
+        ctx.instanceId,
+        cfg.chatwootInboxId,
       );
     } catch (e) {
       logger.warn(
@@ -1825,12 +2061,48 @@ export async function buildToolset(
     {
       client: ctx.client,
       conversationId: ctx.conversationId,
+      quoteChannel: {
+        channelType: cfg.channelType,
+        whatsappProvider: cfg.whatsappProvider,
+      },
+      instanceId: ctx.instanceId,
       turnState: ctx.turnState,
       handoffState: ctx.handoffState,
       ...(ctx.proactive ? { proactive: true } : {}),
+      ...(ctx.noteTurn ? { noteTurn: true } : {}),
       transferWithSummary: cfg.transferWithSummary,
       handoff: effectiveHandoff,
       handoffTargets,
+      ...(handoffDestinations ? { handoffDestinations } : {}),
+      // NOTE: The name the model asked for and the destination's name are values of the call, so they
+      // travel only where the agent logs tool values: the outcome and the target's kind and id always do.
+      ...(flow
+        ? {
+            onHandoffDestination: (
+              c: Parameters<HandoffDestinationReporter>[0],
+            ) =>
+              emitFlowEvent(flow, {
+                stage: "tool",
+                level: "info",
+                status: "ok",
+                detail: {
+                  tool: "handoff_to_human",
+                  phase: "destination",
+                  ...(cfg.logToolValues ? { asked: c.asked } : {}),
+                  outcome: c.outcome,
+                  destination: c.destination
+                    ? {
+                        kind: c.destination.kind,
+                        id: c.destination.id,
+                        ...(cfg.logToolValues
+                          ? { name: c.destination.name }
+                          : {}),
+                      }
+                    : null,
+                },
+              }),
+          }
+        : {}),
       tenantId: ctx.tenantId,
       base: ctx.base,
       contactDbId: cfg.contactDbId,
@@ -1856,6 +2128,24 @@ export async function buildToolset(
       allowedLabels: cfg.allowedLabels,
       outsideAllowedLabels: cfg.outsideAllowedLabels,
       labelRemoval: cfg.labelRemoval,
+      allowedPriorities: cfg.allowedPriorities,
+      // NOTE: The value always travels: it is one of five fixed words, never customer text.
+      ...(flow
+        ? {
+            onPriorityCall: (c: Parameters<PriorityCallReporter>[0]) =>
+              emitFlowEvent(flow, {
+                stage: "tool",
+                level: "info",
+                status: c.outcome === "set" ? "ok" : "skipped",
+                detail: {
+                  tool: "set_conversation_priority",
+                  phase: "priority",
+                  priority: c.priority,
+                  outcome: c.outcome,
+                },
+              }),
+          }
+        : {}),
       writableAttributes: cfg.writableAttributes,
       // NOTE: A refused attribute write is its own `tool` line at info: the model is told and asks
       // again, and the operator sees which rule held the value back. The rule, never the value.
@@ -1872,6 +2162,23 @@ export async function buildToolset(
                   scope: r.scope,
                   rule: r.rule,
                   ...(r.key ? { key: r.key } : {}),
+                },
+              }),
+          }
+        : {}),
+      // NOTE: A call refused on the basis it declared is its own `tool` line at info. The value
+      // always travels: it is one of the tool's own fixed words, never customer text.
+      ...(flow
+        ? {
+            onBasisRefused: (r: Parameters<BasisRefusalReporter>[0]) =>
+              emitFlowEvent(flow, {
+                stage: "tool",
+                level: "info",
+                status: "skipped",
+                detail: {
+                  tool: r.tool,
+                  phase: "basis_refused",
+                  basis: r.basis,
                 },
               }),
           }
@@ -1970,6 +2277,7 @@ export async function buildToolset(
       fetchImpl: ctx.imageDeps?.fetchImpl,
       assertSafe: ctx.imageDeps?.assertSafe,
       toolInstructions,
+      kanbanRequireBasis: cfg.kanbanConfig.requireBasis,
       onSideEffectError,
     },
     cfg.nativeToolsAllow,
@@ -1985,7 +2293,7 @@ export async function buildToolset(
   // operator switched this one on in the audio settings.
   const tts = cfg.ttsConfig;
   const replyAsText =
-    ctx.replyChoice && tts.textChoice && tts.mode !== "never"
+    ctx.replyChoice && configNativeNames(tts).length > 0
       ? [
           buildReplyAsTextTool({
             choice: ctx.replyChoice,
@@ -1993,34 +2301,40 @@ export async function buildToolset(
           }),
         ]
       : [];
-  const { tools, dropped } = dropDuplicateToolNames(
-    [
-      ...nativeTools,
-      ...replyAsText,
+  // The same rule `resolveNameForAgent` reads a name's owner by (name-owners.ts), over the built tools.
+  const { kept: tools, dropped } = claimNames<StructuredToolInterface>(
+    {
+      native: [...nativeTools, ...replyAsText],
       // NOTE: A DOCUMENT IS AN ATTACHMENT TO THE CUSTOMER, so a muted turn is not offered one:
       // without a turnState to queue into it refuses every call anyway, and with one it would
       // deliver through the very send this client exists to refuse. Same reading
       // `buildNativeTools` and the toolpacks make.
-      ...(ctx.client.muted || deps.documents === "omitted"
-        ? []
-        : buildDocumentTools(cfg.documentSelections, {
-            tenantId: ctx.tenantId,
-            turnState: ctx.turnState,
-            // NOTE: The document is bound to the conversation by its THREAD key, never by the conversation id
-            // alone: that id only identifies a conversation within one Chatwoot account, and a tenant can
-            // have several. Absent off a real conversation, and the document is then issued unbound.
-            threadId: apptThreadId ?? undefined,
-            chatwootInstanceId: ctx.conversationId > 0 ? ctx.instanceId : null,
-            conversationDbId: cfg.conversationDbId,
-            base: ctx.base,
-            storageDir: ctx.documentsStorageDir,
-            // NOTE: The same zone the agent tells the time in, so a document's date and a message saying "hoje"
-            // cannot disagree by a day.
-            timezone: cfg.timezone,
-            simulate: deps.documents === "simulated",
-          })),
-      ...buildHttpTools(cfg.httpToolDefs, {
+      document:
+        ctx.client.muted || deps.documents === "omitted"
+          ? []
+          : buildDocumentTools(cfg.documentSelections, {
+              tenantId: ctx.tenantId,
+              turnState: ctx.turnState,
+              // NOTE: The document is bound to the conversation by its THREAD key, never by the conversation id
+              // alone: that id only identifies a conversation within one Chatwoot account, and a tenant can
+              // have several. Absent off a real conversation, and the document is then issued unbound.
+              threadId: apptThreadId ?? undefined,
+              chatwootInstanceId:
+                ctx.conversationId > 0 ? ctx.instanceId : null,
+              conversationDbId: cfg.conversationDbId,
+              base: ctx.base,
+              storageDir: ctx.documentsStorageDir,
+              // NOTE: The same zone the agent tells the time in, so a document's date and a message saying "hoje"
+              // cannot disagree by a day.
+              timezone: cfg.timezone,
+              simulate: deps.documents === "simulated",
+            }),
+      http: buildHttpTools(cfg.httpToolDefs, {
         resolveCredential,
+        renewCredential: (ref: string, rejected: string) =>
+          renewInjectableCredential(ctx.base, ctx.tenantId, ref, rejected),
+        resolveCredentialFields: (ref: string) =>
+          resolveCredentialFields(ctx.base, ctx.tenantId, ref),
         emitAck,
         ...(ctx.httpToolTimeoutMs !== undefined
           ? { timeoutMs: ctx.httpToolTimeoutMs }
@@ -2029,7 +2343,7 @@ export async function buildToolset(
         // NOTE: The same fence the native tools and the precondition wrapper ask, at the same point: past
         // every wait, immediately before the request leaves for somebody else's system.
         stillWanted: ctx.stillWanted,
-        onNoEffect: ctx.onNoEffect,
+        onNoEffect: scopedNoEffect(ctx.onNoEffect),
         ...(ctx.outboundFetch ? { fetchImpl: ctx.outboundFetch } : {}),
         // NOTE: HTTP tools are https-only unless allowHttp. In dev (where SSRF_ALLOW_PRIVATE_TARGETS is on by
         // default) operators legitimately point tools at local http services (see .env.example); prod
@@ -2046,9 +2360,10 @@ export async function buildToolset(
         appointmentBooked: appointmentBookedFn,
         cancelAppointment: cancelAppointmentFn,
         conversationRef: conversationRefFn,
+        proactiveData,
         onSideEffectError,
       }),
-      ...buildCodeTools(cfg.codeToolDefs, {
+      code: buildCodeTools(cfg.codeToolDefs, {
         timezone: cfg.timezone,
         context: turnContext,
         // NOTE: The two attribute bags, read when the tool is CALLED, through the same loader a
@@ -2060,11 +2375,17 @@ export async function buildToolset(
           conversationDbId: cfg.conversationDbId ?? null,
           contactDbId: cfg.contactDbId ?? null,
         }),
+        proactiveData,
         onSideEffectError,
       }),
-      ...mcpTools,
-      ...toolpackTools,
-      ...buildRagTools(
+      table: buildDataTableTools(cfg.dataTableSelections, {
+        tenantId: ctx.tenantId,
+        agentId: cfg.agentId,
+        base: ctx.base,
+      }),
+      mcp: mcpTools,
+      toolpack: toolpackTools,
+      rag: buildRagTools(
         {
           tenantId: ctx.tenantId,
           base: ctx.base,
@@ -2075,8 +2396,11 @@ export async function buildToolset(
           maxDistance: cfg.ragConfig?.maxDistance,
         },
         cfg.ragConfig?.tools,
-      ),
-    ],
+        // A note turn answers in a private note and writes nothing else: the knowledge search stays,
+        // the suggestion writer (an entry queued for review) does not.
+      ).filter((t) => !(ctx.noteTurn && t.name === "suggest_kb_entry")),
+    },
+    (t) => t.name,
     NATIVE_TOOL_NAMES.filter((n) => !builtNativeNames.has(n)),
   );
   // The precondition seam, and the reason the whole feature is six lines: every source's tools have
@@ -2110,7 +2434,7 @@ export async function buildToolset(
     // read between the graph's ask and the call, so a tool whose first act is a write would
     // otherwise lose the cover that ask gives it.
     ctx.stillWanted,
-    ctx.onNoEffect,
+    scopedNoEffect(ctx.onNoEffect),
     customerChoiceCheck(cfg, ctx, deps),
   );
   if (dropped.length > 0) {
@@ -2164,6 +2488,9 @@ export interface CallbacksArgs {
   turnId?: string;
   // The toolset bound to the model this turn → trace metadata (names always, schemas in debug mode).
   tools?: StructuredToolInterface[];
+  // Every span is sent without content (TraceContext.redactAll): a call handed text flattened from
+  // messages that carry a sensitive call or result, where the mark no longer travels (compaction).
+  redactAll?: boolean;
 }
 
 // Omitted and explicitly-null are different answers, so this does not use `??`: compaction passes an
@@ -2209,9 +2536,74 @@ export function buildCallbacks(
     source: args.source,
     availableTools: toolTrace.availableTools,
     availableToolSchemas: toolTrace.availableToolSchemas,
+    sensitiveTools: toolTrace.sensitiveTools,
     updateRoot: args.updateRoot,
+    ...(args.redactAll ? { redactAll: true } : {}),
   });
   return langfuse ? [usage, langfuse] : [usage];
+}
+
+// What a follow-up turn (either ladder) generates on: `undefined` while `settings.followUpModel` is
+// unset (the agent's own model, as before), the resolved model when it is set and can run, and null
+// when it is set and cannot (an unknown provider, no key where one is needed, its own key unresolved,
+// an unusable endpoint). Null holds the step: running it on the agent's model would send the agent's
+// key, or the conversation, where the operator moved the follow-ups away from.
+// Only the GENERATION moves. The secondary calls inside the turn (the choice judge, the guardrails
+// judge) keep their own models, and the agent's `modelFallback` still backs the turn, since the
+// operator chose it as the safety net for the agent's answers.
+export function followUpTurnModel(
+  cfg: AgentConfig,
+): ResolvedModelConfig | null | undefined {
+  const o = cfg.followUpModelOverride ?? {};
+  if (!followUpModelOverridden(o)) return undefined;
+  const r = resolveModelOverride(
+    o,
+    {
+      provider: cfg.mc.provider,
+      model: cfg.mc.model,
+      baseURL: cfg.credentialBaseUrl ?? cfg.mc.baseURL,
+    },
+    // The same endpoint check config health makes, so a base URL it reports holds the step here.
+    {
+      ownCredentialBaseURL: cfg.followUpModelCredentialBaseUrl,
+      isUsableBaseURL: isValidHttpUrl,
+    },
+  );
+  if (!r.runnable) {
+    logger.warn(
+      { agentId: String(cfg.agentId), reason: r.reason },
+      "follow-up: the follow-up turns' own model cannot run, so the step is held",
+    );
+    return null;
+  }
+  if (r.credential === "own" && !cfg.followUpModelApiKey) {
+    logger.warn(
+      { agentId: String(cfg.agentId) },
+      "follow-up: the follow-up turns' own credential did not resolve, so the step is held",
+    );
+    return null;
+  }
+  // Built from the resolution alone, never spread from the agent's config, like the sibling overrides.
+  // The temperature carries as the fallback's does: this answers the customer in the agent's place,
+  // in the register the operator tuned. The reasoning effort carries only to the same model, since
+  // the efforts a model accepts are its own and an explicit one skips the effort-floor recovery.
+  return {
+    provider: r.provider as ModelConfig["provider"],
+    model: r.model,
+    apiKey:
+      r.credential === "own"
+        ? cfg.followUpModelApiKey
+        : r.credential === "agent"
+          ? cfg.apiKey
+          : "",
+    baseURL: r.baseURL ?? undefined,
+    temperature: cfg.mc.temperature,
+    ...(r.provider === cfg.mc.provider &&
+    r.model === cfg.mc.model &&
+    cfg.mc.reasoningEffort
+      ? { reasoningEffort: cfg.mc.reasoningEffort }
+      : {}),
+  };
 }
 
 // The `customer_choice` judge runs on the agent's OWN model and key, so the condition needs no
@@ -2453,6 +2845,9 @@ export function buildSpeechNormalizer(
 }
 
 export interface GraphBuildDeps {
+  // The model the turn generates on in place of the agent's (a follow-up turn's own model, see
+  // `followUpTurnModel`). Absent: the agent's model.
+  primaryModel?: ResolvedModelConfig;
   makeModel?: (cfg: ResolvedModelConfig) => BaseChatModel;
   checkpointer?: BaseCheckpointSaver;
   // Fired when the hard tool-call limit forces a no-tools answer (runtime emits a flow warn).
@@ -2492,6 +2887,10 @@ export interface GraphBuildDeps {
     dropped: number;
     tokens: number;
   }) => void;
+  // See BuildAgentGraphParams.onHistoryRead.
+  onHistoryRead?: (history: readonly BaseMessage[]) => void;
+  // See BuildAgentGraphParams.onThreadRead.
+  onThreadRead?: (thread: readonly BaseMessage[]) => void;
   // See BuildAgentGraphParams.clientToolNames.
   clientToolNames?: ReadonlySet<string>;
   // Fired when a round took tool calls no result ever answered out of the thread. See
@@ -2509,6 +2908,8 @@ export interface GraphBuildDeps {
   noReplyChannel?: boolean;
   // See BuildAgentGraphParams.noEffectCount.
   noEffectCount?: () => number;
+  // See BuildAgentGraphParams.answerSent.
+  answerSent?: () => boolean;
   // The spoken-reply notice, asked every round. See BuildAgentGraphParams.spokenNotice.
   spokenNotice?: () => string | null;
   // See BuildAgentGraphParams.standingNotices.
@@ -2518,11 +2919,51 @@ export interface GraphBuildDeps {
   // the turn already delivered.
   retrySilence?: () => boolean;
   onSilenceRetry?: (info: SilenceRetryInfo) => void;
+  // See BuildAgentGraphParams.onJsonHeldBack.
+  onJsonHeldBack?: (text: string) => void;
   // See BuildAgentGraphParams.reviewReply. The reactive turn and the playground pass it.
-  reviewReply?: (turn: BaseMessage[], reply: string) => Promise<string | null>;
+  reviewReply?: (
+    turn: BaseMessage[],
+    reply: string,
+  ) => Promise<TurnReviewFeedback | null>;
   revisionPlan?: () => RevisionPlan | null;
   onReplyRevised?: (text: string) => void;
+  // See BuildAgentGraphParams.onUnwrittenReplacements.
+  onUnwrittenReplacements?: (drafts: UnwrittenReplacement[]) => void;
   recoversReply?: () => boolean;
+  // See BuildAgentGraphParams.reviewCall / reviewTurnReply. The reactive turn and the playground pass them.
+  reviewCall?: (
+    turn: BaseMessage[],
+    call: { name: string; args: unknown; id?: string },
+    opts?: {
+      alongside?: { name: string; args: unknown }[];
+      // The call's place among the calls of its step, from 0.
+      index?: number;
+      // The calls of the step that may run, each with its place as written when known.
+      step?: readonly {
+        name: string;
+        args: unknown;
+        id?: string;
+        index?: number;
+      }[];
+      instructions?: string;
+      tools?: Readonly<Record<string, string>>;
+      readTools?: Readonly<Record<string, string>>;
+    },
+  ) => Promise<string | null>;
+  reviewTurnReply?: (
+    turn: BaseMessage[],
+    reply: string,
+    opts?: {
+      canRedo: boolean;
+      callable?: readonly string[];
+      instructions?: string;
+      tools?: Readonly<Record<string, string>>;
+      readTools?: Readonly<Record<string, string>>;
+    },
+  ) => Promise<TurnReviewFeedback | null>;
+  turnReviewHalted?: () => boolean;
+  reviewsCall?: (name: string, turn: BaseMessage[]) => boolean;
 }
 
 // The second provider, built or deliberately absent. Every undefined leaves the install behaving as
@@ -2597,6 +3038,10 @@ export function buildFallbackModel(
       provider: mc.provider,
       modelId: mc.model,
       deadlineMs: fallbackDeadlineMs(cfg.modelFallback),
+      primaryOnVendorHost: dialsVendorHost(
+        cfg.mc.provider,
+        cfg.credentialBaseUrl ?? cfg.mc.baseURL,
+      ),
     };
   } catch (err) {
     logger.warn(
@@ -2625,10 +3070,15 @@ export async function buildModelAndGraph(
   // six retries, and the whole call, retries included, runs under `config.agent.modelCallTimeoutMs`:
   // a per-attempt ceiling alone does not bound it, because the SDK retries a timeout and the Google
   // adapter drops it.
-  const model = makeModel({
+  // NOTE: a follow-up turn may generate on a model of its own (`followUpTurnModel`); the fallback
+  // above is still the agent's, built from the agent's config.
+  const primary: ResolvedModelConfig = deps.primaryModel ?? {
     ...cfg.mc,
     apiKey: cfg.apiKey,
     baseURL: effectiveBaseUrl,
+  };
+  const model = makeModel({
+    ...primary,
     ...(fallback
       ? {
           maxRetries: PRIMARY_MAX_RETRIES,
@@ -2646,7 +3096,7 @@ export async function buildModelAndGraph(
   const systemPrompt = [
     cfg.systemPrompt,
     mcpContext,
-    cfg.mc.provider === "anthropic" ? LAST_MESSAGE_RULE : null,
+    primary.provider === "anthropic" ? LAST_MESSAGE_RULE : null,
   ]
     .filter((s): s is string => Boolean(s))
     .join("\n\n");
@@ -2656,7 +3106,7 @@ export async function buildModelAndGraph(
     checkpointer,
     tools,
     maxToolCalls: cfg.maxToolCalls,
-    primary: { provider: cfg.mc.provider, model: cfg.mc.model },
+    primary: { provider: primary.provider, model: primary.model },
     fallback,
     onToolLimit: deps.onToolLimit,
     onModelRetry: deps.onModelRetry,
@@ -2668,20 +3118,30 @@ export async function buildModelAndGraph(
     maxHistoryTokens: cfg.maxHistoryTokens,
     historyDates: cfg.historyDates ? { timezone: cfg.timezone } : null,
     onHistoryTrim: deps.onHistoryTrim,
+    onHistoryRead: deps.onHistoryRead,
+    onThreadRead: deps.onThreadRead,
     onDanglingToolCalls: deps.onDanglingToolCalls,
     onUnansweredInputs: deps.onUnansweredInputs,
     onContradictedHandoff: deps.onContradictedHandoff,
     noReplyChannel: deps.noReplyChannel,
     noEffectCount: deps.noEffectCount,
+    answerSent: deps.answerSent,
     spokenNotice: deps.spokenNotice,
     standingNotices: deps.standingNotices,
     stillWanted: deps.stillWanted,
     retrySilence: deps.retrySilence,
     onSilenceRetry: deps.onSilenceRetry,
+    allowJsonReply: cfg.allowJsonReply,
+    onJsonHeldBack: deps.onJsonHeldBack,
     reviewReply: deps.reviewReply,
     revisionPlan: deps.revisionPlan,
     onReplyRevised: deps.onReplyRevised,
+    onUnwrittenReplacements: deps.onUnwrittenReplacements,
     recoversReply: deps.recoversReply,
+    reviewCall: deps.reviewCall,
+    reviewsCall: deps.reviewsCall,
+    reviewTurnReply: deps.reviewTurnReply,
+    turnReviewHalted: deps.turnReviewHalted,
     clientToolNames: deps.clientToolNames,
     primaryDeadlineMs: fallback
       ? fallbackDeadlineMs(cfg.modelFallback)

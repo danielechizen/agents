@@ -6,10 +6,15 @@ import { shareAbortableInFlight } from "@/lib/locks";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { clipText } from "@/lib/text";
 import {
+  audioSettled,
   mediaAnnotationFor,
   stashMediaAnnotation,
 } from "@/modules/chatwoot/annotations";
-import type { ChatwootClient } from "@/modules/chatwoot/client";
+import {
+  ChatwootApiError,
+  type ChatwootClient,
+  isTransientAttachmentFailure,
+} from "@/modules/chatwoot/client";
 import { loadChatwootClient } from "@/modules/chatwoot/instance";
 import { cleanTranscription } from "@/modules/chatwoot/render";
 import { readDebugModes } from "@/modules/flowlog/debug-mode";
@@ -90,6 +95,8 @@ export interface TranscribeInboundParams {
   flow?: FlowContext;
   // The caller's deadline: it aborts the download and the provider call in flight.
   signal?: AbortSignal;
+  // Bounds the download's retries only (`AttachmentDownloadOptions.retryUntil`), never the provider.
+  downloadRetryUntil?: number;
 }
 
 // Downloads, transcribes, and writes the transcription back to Chatwoot. Returns the transcription
@@ -111,8 +118,7 @@ export async function transcribeInboundAudio(
     params.instanceId,
     params.messageId,
   );
-  if (stashed?.transcribedText) return stashed.transcribedText;
-  if (stashed?.transcriptionEmpty) return null;
+  if (audioSettled(stashed)) return stashed?.transcribedText ?? null;
   return shareAbortableInFlight(
     `stt:${params.tenantId}:${params.instanceId}:${params.messageId}:${params.attachmentId}`,
     (signal) => transcribeOnce({ ...params, signal }),
@@ -140,10 +146,21 @@ async function transcribeOnce(
 ): Promise<string | null> {
   const { cfg } = params;
   const base = params.base ?? basePrisma;
+  const target = {
+    tenantId: params.tenantId,
+    instanceId: params.instanceId,
+    messageId: params.messageId,
+  };
 
   // Surface a misconfig skip on the turn trail / Logs (warn + skipped), so an STT that silently does
   // nothing (voice note left untranscribed) is visible to the operator instead of vanishing.
   const skip = (reason: string): null => {
+    // A note no configuration can read is no longer on its way: no flush should wait for it.
+    if (
+      mediaAnnotationFor(params.tenantId, params.instanceId, params.messageId)
+        ?.transcriptionUnavailable
+    )
+      stashMediaAnnotation(target, { transcriptionUnavailable: false });
     if (params.flow) {
       emitFlowEvent(params.flow, {
         stage: "stt",
@@ -206,6 +223,11 @@ async function transcribeOnce(
     ({ bytes, contentType } = await client.downloadAttachment(params.dataUrl, {
       retryOnMissing: true,
       signal: params.signal,
+      retryUntil: params.downloadRetryUntil,
+      // A flush that stops waiting while this backoff runs still sees the note as on its way, and so
+      // does a message that arrives in the conversation meanwhile.
+      onMissing: () =>
+        stashMediaAnnotation(target, { transcriptionUnavailable: true }),
     }));
   } catch (err) {
     if (params.flow) {
@@ -218,8 +240,21 @@ async function transcribeOnce(
         errorMessage: err instanceof Error ? err.message : String(err),
       });
     }
+    // The mark follows the LATEST answer from Chatwoot: a failure that may pass lets the reply try
+    // again for free, a refusal ends the wait. A download cut by a timeout or the caller's deadline is
+    // no answer, and leaves the mark as it was.
+    if (err instanceof ChatwootApiError)
+      stashMediaAnnotation(target, {
+        transcriptionUnavailable: isTransientAttachmentFailure(err),
+      });
     throw err;
   }
+  // The file is here: whatever the provider answers next, there is nothing left to wait for.
+  if (
+    mediaAnnotationFor(params.tenantId, params.instanceId, params.messageId)
+      ?.transcriptionUnavailable
+  )
+    stashMediaAnnotation(target, { transcriptionUnavailable: false });
   const result = await withFlowStage(
     params.flow,
     "stt",
@@ -239,7 +274,19 @@ async function transcribeOnce(
         fetchImpl: params.deps?.fetchImpl ?? fetch,
         signal: params.signal,
       }),
-  );
+  ).catch((err: unknown) => {
+    // NOTE: The provider's own time limit cut the call: the note was sent and nobody answered in
+    // time, which the reply reports as late and never as inaudible. A caller that ran out of its own
+    // budget settles nothing: the next read, with a fresh budget, sends the note.
+    if (
+      err instanceof Error &&
+      err.name === "TimeoutError" &&
+      !params.signal?.aborted
+    )
+      stashMediaAnnotation(target, { transcriptionTimedOut: true });
+    throw err;
+  });
+
   const text = cleanTranscription(result.text);
   if (!text) {
     stashMediaAnnotation(

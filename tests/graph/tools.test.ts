@@ -1,4 +1,4 @@
-import { describe, expect, setSystemTime, test } from "bun:test";
+import { beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import { type CallReport, withFenceReporter } from "@/graph/tools/fence-report";
@@ -8,7 +8,11 @@ import {
   buildNativeTools,
   type HandoffTurnState,
   handoffAnsweredTheTurn,
+  handoffLanded,
   NATIVE_TOOL_NAMES,
+  ownTransfer,
+  reserveHandoff,
+  transferUnderClaim,
 } from "@/graph/tools/native";
 import { applyToolPreconditions } from "@/graph/tools/precondition";
 import {
@@ -17,6 +21,7 @@ import {
 } from "@/modules/chatwoot/client";
 import { withConversationLabels } from "@/modules/chatwoot/labels";
 import { CROSS_INBOX_CASE_DEFAULTS } from "@/modules/cross-inbox-case/settings";
+import { __resetHandoffTargetsCache } from "@/modules/handoff/targets";
 import { until } from "@/tests/utils/poll";
 import { fakeChatwootAttributeStore } from "../utils/chatwoot-attribute-store";
 
@@ -153,7 +158,10 @@ describe("native tools", () => {
           targetTeamId: null,
           targetInstanceId: null,
           instructions: null,
+          destinations: [],
+          destinationsInstanceId: null,
         },
+        handoffTargets: { agents: [{ id: 3, name: "Ana" }], teams: [] },
       }),
       "handoff_to_human",
     );
@@ -193,10 +201,10 @@ describe("native tools", () => {
   });
 
   test("the delta names the scope's own labels, not the conversation's", () => {
-    // The delta applies to the SCOPE the call chooses, so a description that always named the
+    // The delta applies to the SCOPE the call chooses, so a listing that always named the
     // conversation's labels would show a `contact` call the wrong list, and invite copying them onto
-    // the contact. The listing is per scope and labelled with it, and the prose never says
-    // "conversation".
+    // the contact. The current labels are listed once, per scope and labelled with it, in
+    // `<current_labels>`; the argument's prose never says "conversation".
     const { client } = recordingClient();
     const tool = byName(
       buildNativeTools({
@@ -214,10 +222,13 @@ describe("native tools", () => {
         };
       }
     ).shape;
-    expect(shape.add.description).toContain("conversation: vip");
-    expect(shape.add.description).toContain("contact: (none)");
+    expect(tool.description).toContain("<conversation>vip</conversation>");
+    expect(tool.description).toContain('<contact empty="true"/>');
     // The scope that was never read is not reported as empty: absent is not none.
-    expect(shape.add.description).not.toContain("task");
+    expect(tool.description).not.toContain("<task");
+    // Listed once: the argument does not repeat the labels.
+    expect(shape.add.description).not.toContain("Currently set");
+    expect(shape.add.description).not.toContain("conversation");
     // Scope-neutral: what stays is "already on the scope", never "on the conversation".
     expect(shape.add.description).toContain("already on the scope stays");
     expect(shape.remove.description).toContain(
@@ -331,6 +342,236 @@ describe("native tools", () => {
     expect(handoffState.completed).toBe(true);
   });
 
+  // Every path that hands the conversation over takes the turn's one reservation first, and only
+  // its claim records. The bug it catches: a later or a concurrent transfer of the same turn (a
+  // second call, a case's fallback, a policy's hand-over) writing over a line still to be
+  // delivered, or sending a second status change.
+  test("the turn's transfer is reserved once, and only the claim records it", () => {
+    const state: HandoffTurnState = { customerMessage: null, completed: false };
+    const first = reserveHandoff(state);
+    if (typeof first === "string") throw new Error("no claim");
+    expect([reserveHandoff(state), state.transferring]).toEqual([
+      "in_flight",
+      true,
+    ]);
+    first.complete({
+      line: "Um atendente vai continuar.",
+      byOperator: false,
+      silent: false,
+    });
+    const recorded = { ...state };
+    expect(reserveHandoff(state)).toBe("completed");
+    // A claim that ended writes nothing more.
+    first.complete({ line: null, byOperator: true, silent: true });
+    first.release();
+    expect(state).toEqual(recorded);
+    expect(state).toMatchObject({
+      customerMessage: "Um atendente vai continuar.",
+      completed: true,
+      declinedToSpeak: false,
+      lineByOperator: false,
+      transferring: false,
+    });
+    // One given back leaves the turn free for a later call. Nobody waits for it: whoever asked
+    // meanwhile was told it was in flight and gave up.
+    const failed: HandoffTurnState = {
+      customerMessage: null,
+      completed: false,
+    };
+    const lost = reserveHandoff(failed);
+    if (typeof lost === "string") throw new Error("no claim");
+    expect(reserveHandoff(failed)).toBe("in_flight");
+    lost.release();
+    const held = reserveHandoff(failed);
+    if (typeof held === "string") throw new Error("no claim");
+    held.complete();
+    expect(failed).toMatchObject({ customerMessage: null, completed: true });
+    // The fields are closed to every other writer: these lines stop compiling when one opens.
+    const closed = () => {
+      // @ts-expect-error written by the claim alone
+      state.customerMessage = "x";
+      // @ts-expect-error written by the claim alone
+      state.completed = false;
+      // @ts-expect-error written by the claim alone
+      state.declinedToSpeak = true;
+      // @ts-expect-error written by the claim alone
+      state.lineByOperator = true;
+      // @ts-expect-error written by the claim alone
+      state.transferring = true;
+    };
+    expect(typeof closed).toBe("function");
+  });
+
+  // The bug it catches: a policy's hand-over that found the model's transfer still in flight was
+  // read as a transfer that happened. The case was reported as handed by the policy and the owner
+  // marked as changed by the turn, and then the model's transfer failed.
+  test("a hand-over beside a transfer still in flight is not a transfer, and marks no owner change", async () => {
+    let fail: (() => void) | null = null;
+    const client = {
+      sendMessage: async () => ({}),
+      sendPrivateNote: async () => ({}),
+      toggleStatus: () =>
+        new Promise((_resolve, reject) => {
+          fail = () => reject(new Error("chatwoot 502"));
+        }),
+    } as unknown as ChatwootClient;
+    const handoffState: HandoffTurnState = {
+      customerMessage: null,
+      completed: false,
+    };
+    const handoff = byName(
+      buildNativeTools({ client, conversationId: 42, handoffState }),
+      "handoff_to_human",
+    );
+    const first = handoff.invoke({ customerMessage: "Um humano já vem." });
+    await until(
+      "the model's transfer reaching the status change",
+      () => !!fail,
+    );
+    let sent = 0;
+    // As the runtime's bindings call it: the owner changes only on a transfer that landed.
+    const policy = await ownTransfer(
+      handoffState,
+      () =>
+        transferUnderClaim(
+          handoffState,
+          { line: "Do operador.", byOperator: true, silent: false },
+          async () => {
+            sent++;
+            return true;
+          },
+        ),
+      handoffLanded,
+    );
+    expect([policy, handoffLanded(policy), sent]).toEqual([
+      "in_flight",
+      false,
+      0,
+    ]);
+    (fail as unknown as () => void)();
+    await expect(first).rejects.toThrow();
+    expect(handoffState.completed).toBe(false);
+    expect(handoffState.ownerChanged ?? false).toBe(false);
+    expect(handoffState.customerMessage).toBeNull();
+    // A turn that did transfer answers `already`, which is one.
+    expect(
+      handoffLanded(
+        await transferUnderClaim(
+          { customerMessage: "x", completed: true },
+          undefined,
+          async () => true,
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  // The bug it catches: a second call with an empty line replaced the line the first transfer had
+  // queued, and the customer of a turn that promised a person was told nothing.
+  test("a second handoff in the turn changes nothing and says it was already done", async () => {
+    const { client, calls } = recordingClient();
+    const handoffState: HandoffTurnState = {
+      customerMessage: null,
+      completed: false,
+    };
+    const handoff = byName(
+      buildNativeTools({ client, conversationId: 42, handoffState }),
+      "handoff_to_human",
+    );
+    await handoff.invoke({
+      customerMessage: "Um humano já vai te atender.",
+      reason: "pediu humano",
+    });
+    const recorded = { ...handoffState };
+    const before = calls.length;
+    // Said as a call with no effect on the call's own config too, which is what a runner that
+    // invokes the tool directly reads (a monitoring rule), or it would record the call as run.
+    const reports: CallReport[] = [];
+    for (const args of [
+      { customerMessage: "", reason: "outro motivo" },
+      { customerMessage: "Outra frase." },
+    ]) {
+      const out = await handoff.invoke(
+        args,
+        withFenceReporter({}, (r) => reports.push(r)),
+      );
+      expect(String(out)).toContain("already handed off");
+    }
+    expect(reports).toEqual([{ noEffect: true }, { noEffect: true }]);
+    expect(calls.length).toBe(before);
+    expect(handoffState).toEqual(recorded);
+    expect(handoffState.customerMessage).toBe("Um humano já vai te atender.");
+  });
+
+  // Two calls of one model step run together, so the second arrives before the first has finished.
+  test("two handoffs of the same step transfer once, with the first one's line", async () => {
+    const calls: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const client = {
+      sendMessage: async () => ({}),
+      sendPrivateNote: async () => ({}),
+      toggleStatus: async () => {
+        calls.push("toggleStatus");
+        await held;
+        return {};
+      },
+    } as unknown as ChatwootClient;
+    const handoffState: HandoffTurnState = {
+      customerMessage: null,
+      completed: false,
+    };
+    const handoff = byName(
+      buildNativeTools({ client, conversationId: 42, handoffState }),
+      "handoff_to_human",
+    );
+    const first = handoff.invoke({ customerMessage: "Um humano já vem." });
+    const reports: CallReport[] = [];
+    const second = handoff.invoke(
+      { customerMessage: "" },
+      withFenceReporter({}, (r) => reports.push(r)),
+    );
+    // The first one may still fail, so the second claims no transfer: it points at that result.
+    const answer = String(await second);
+    expect(answer).toContain("still transferring");
+    expect(answer).not.toContain("already handed off");
+    expect(reports).toEqual([{ noEffect: true }]);
+    release();
+    await first;
+    expect(calls).toEqual(["toggleStatus"]);
+    expect(handoffState.customerMessage).toBe("Um humano já vem.");
+    expect(handoffState.completed).toBe(true);
+  });
+
+  // A transfer that failed leaves the turn free to try again, with the line of the new attempt.
+  test("a handoff after one that failed transfers and records its own line", async () => {
+    let fail = true;
+    const client = {
+      sendMessage: async () => ({}),
+      sendPrivateNote: async () => ({}),
+      toggleStatus: async () => {
+        if (fail) throw new Error("chatwoot 502");
+        return {};
+      },
+    } as unknown as ChatwootClient;
+    const handoffState: HandoffTurnState = {
+      customerMessage: null,
+      completed: false,
+    };
+    const handoff = byName(
+      buildNativeTools({ client, conversationId: 42, handoffState }),
+      "handoff_to_human",
+    );
+    await expect(
+      handoff.invoke({ customerMessage: "Primeira." }),
+    ).rejects.toThrow();
+    fail = false;
+    await handoff.invoke({ customerMessage: "Segunda." });
+    expect(handoffState.customerMessage).toBe("Segunda.");
+    expect(handoffState.completed).toBe(true);
+  });
+
   // toggleStatus is where the conversation actually leaves `pending`, and it is not best-effort: a
   // throw there means nobody was told about a customer the model was about to promise a human to, so
   // the caller must let the model speak again — and the undelivered promise must NOT go out, which is
@@ -424,7 +665,7 @@ describe("native tools", () => {
     expect(move.description).toContain(
       "<current_step>Novo Lead</current_step>",
     );
-    expect(move.description).toContain("<step>Ganho</step>");
+    expect(move.description).toContain('<step name="Ganho"/>');
     const out = String(await move.invoke({ targetStep: "Ganho" }));
     expect(calls).toEqual([["moveKanbanTask", [11, 22]]]);
     expect(out).toContain("Ganho");
@@ -504,9 +745,128 @@ describe("native tools", () => {
     expect(desc).toContain(
       "Operator guidance: Nunca renomeie o card sem confirmação.",
     );
-    expect(desc.indexOf("Update this conversation")).toBeLessThan(
-      desc.indexOf("Operator guidance:"),
-    );
+    const capability = desc.indexOf("Update this conversation's kanban card");
+    expect(capability).toBeGreaterThanOrEqual(0);
+    expect(capability).toBeLessThan(desc.indexOf("Operator guidance:"));
+  });
+
+  describe("update_kanban_task over a description the block shows cut", () => {
+    const withDescription = (description: string) => ({
+      ...kanbanCtx,
+      card: { ...kanbanCtx.card, description },
+    });
+    const long = `${"Entrega em duas etapas, montagem no local. ".repeat(4)}REF-TAIL-7731`;
+
+    test("the first write of description in the turn is refused with the whole description", async () => {
+      const { client, calls } = recordingClient();
+      const tool = byName(
+        buildNativeTools({
+          client,
+          conversationId: 7,
+          kanban: withDescription(long),
+        }),
+        "update_kanban_task",
+      );
+      expect(tool.description).toContain('<description truncated="true">');
+      const refused = String(
+        await tool.invoke({
+          description: `${long.slice(0, 79)} Nota: cliente pediu entrega pela manhã`,
+          priority: "high",
+        }),
+      );
+      expect(calls).toEqual([]);
+      expect(refused).toContain(long);
+      expect(refused).toMatch(/Nothing was written/);
+      const whole = `${long}\nNota: cliente pediu entrega pela manhã`;
+      await tool.invoke({ description: whole, priority: "high" });
+      expect(calls).toEqual([
+        ["updateKanbanTask", [11, { description: whole, priority: "high" }]],
+      ]);
+    });
+
+    test("a write without description is not held back", async () => {
+      const { client, calls } = recordingClient();
+      const tool = byName(
+        buildNativeTools({
+          client,
+          conversationId: 7,
+          kanban: withDescription(long),
+        }),
+        "update_kanban_task",
+      );
+      await tool.invoke({ dueDate: "2026-12-28" });
+      expect(calls).toEqual([
+        ["updateKanbanTask", [11, { dueDate: "2026-12-28" }]],
+      ]);
+    });
+
+    test("a description shown whole writes on the first call, at the 80-character edge", async () => {
+      const { client, calls } = recordingClient();
+      const shown = "y".repeat(80);
+      const tool = byName(
+        buildNativeTools({
+          client,
+          conversationId: 7,
+          kanban: withDescription(shown),
+        }),
+        "update_kanban_task",
+      );
+      expect(tool.description).not.toContain("truncated");
+      await tool.invoke({ description: `${shown} Nota.` });
+      expect(calls).toEqual([
+        ["updateKanbanTask", [11, { description: `${shown} Nota.` }]],
+      ]);
+    });
+
+    test("81 characters count as cut, and each turn refuses its own first write", async () => {
+      const cut = "z".repeat(81);
+      for (const turn of [1, 2]) {
+        const { client, calls } = recordingClient();
+        const tool = byName(
+          buildNativeTools({
+            client,
+            conversationId: 7,
+            kanban: withDescription(cut),
+          }),
+          "update_kanban_task",
+        );
+        const out = String(await tool.invoke({ description: `nota ${turn}` }));
+        expect(calls).toEqual([]);
+        expect(out).toContain(cut);
+      }
+    });
+
+    // Calls written in one batch run in the same graph step, all written from the cut text: the
+    // second is not the rewrite the refusal asks for, since its result had not been read yet.
+    test("every call of the refused step is refused, and a later step writes", async () => {
+      const { client, calls } = recordingClient();
+      const tool = byName(
+        buildNativeTools({
+          client,
+          conversationId: 7,
+          kanban: withDescription(long),
+        }),
+        "update_kanban_task",
+      );
+      const atStep = (step: number) => ({
+        metadata: { langgraph_step: step },
+      });
+      const first = String(
+        await tool.invoke({ description: "nota A" }, atStep(2)),
+      );
+      const second = String(
+        await tool.invoke({ description: "nota B" }, atStep(2)),
+      );
+      expect(calls).toEqual([]);
+      expect(first).toContain(long);
+      expect(second).toContain(long);
+      await tool.invoke({ dueDate: "2026-12-28" }, atStep(2));
+      await tool.invoke({ description: `${long} nota` }, atStep(4));
+      expect(calls).toEqual([
+        ["updateKanbanTask", [11, { dueDate: "2026-12-28" }]],
+        ["updateKanbanTask", [11, { description: `${long} nota` }]],
+      ]);
+    });
   });
 
   test("set_custom_attribute task scope adds to the linked card's attributes", async () => {
@@ -659,6 +1019,89 @@ describe("native tools", () => {
     expect(calls.map((c) => c[0])).toEqual(["sendPrivateNote"]);
     expect(out).toContain("called off");
     expect(out).toContain("already filed");
+  });
+
+  // The status change is a wait too: a turn withdrawn while it is in flight is transferred (that
+  // landed) and not routed.
+  test("a /reset landing while the status change is in flight stops the assignment", async () => {
+    const { client, calls } = recordingClient();
+    let wanted = true;
+    const gated = {
+      ...client,
+      toggleStatus: async (
+        ...args: Parameters<ChatwootClient["toggleStatus"]>
+      ) => {
+        wanted = false;
+        return client.toggleStatus(...args);
+      },
+    } as unknown as ChatwootClient;
+    const handoffState: HandoffTurnState = {
+      customerMessage: null,
+      completed: false,
+    };
+    const tools = buildNativeTools({
+      client: gated,
+      conversationId: 7,
+      handoffState,
+      handoff: { mode: "pinned", targetAgentId: 9 } as never,
+      stillWanted: async () => wanted,
+    });
+    const out = String(
+      await byName(tools, "handoff_to_human").invoke({ customerMessage: "" }),
+    );
+    expect(calls.map((c) => c[0])).toEqual(["toggleStatus"]);
+    expect(out).toContain("Not assigned");
+    expect(handoffState.completed).toBe(true);
+  });
+
+  // The bug it catches: an observation of a RESOLVED conversation refuses a run whose
+  // conversation is no longer resolved, and the transfer's own status change made it so. Asked
+  // before the assignment, that fence read the transfer as somebody reopening the conversation,
+  // and the configured agent or team was never assigned.
+  test("the transfer's own status change is not a withdrawal, and a reset during it still is", async () => {
+    const run = async (resetMeanwhile: boolean) => {
+      const { client, calls } = recordingClient();
+      let open = false;
+      let reset = false;
+      const assigned: unknown[][] = [];
+      const acting = {
+        ...client,
+        toggleStatus: async (
+          ...args: Parameters<ChatwootClient["toggleStatus"]>
+        ) => {
+          open = true;
+          reset = resetMeanwhile;
+          return client.toggleStatus(...args);
+        },
+        assignTeam: async (...args: unknown[]) => {
+          assigned.push(args);
+          return {};
+        },
+      } as unknown as ChatwootClient;
+      const asks: boolean[] = [];
+      const tools = buildNativeTools({
+        client: acting,
+        conversationId: 7,
+        handoff: { mode: "pinned", targetTeamId: 22 } as never,
+        // The observer's fence on a resolved conversation: reopened by anyone but the asker's own
+        // transfer, or reset, is a run no longer wanted.
+        stillWanted: async (asked) => {
+          asks.push(asked?.afterOwnTransfer === true);
+          return !reset && (!open || asked?.afterOwnTransfer === true);
+        },
+      });
+      const out = String(
+        await byName(tools, "handoff_to_human").invoke({ customerMessage: "" }),
+      );
+      return { out, assigned, asks, calls };
+    };
+    const own = await run(false);
+    expect(own.assigned).toEqual([[7, 22]]);
+    expect(own.asks).toEqual([true]);
+    expect(own.out).toContain("Assigned to the configured team");
+    const withdrawn = await run(true);
+    expect(withdrawn.assigned).toEqual([]);
+    expect(withdrawn.out).toContain("Not assigned");
   });
 
   test("without a note there is no wait, so the handoff is unchanged", async () => {
@@ -2655,9 +3098,14 @@ describe("native tools", () => {
 });
 
 describe("handoff targeting", () => {
+  beforeEach(() => __resetHandoffTargetsCache());
+  // `agents` are the inbox's members; `roster` is the whole account (`GET /agents`), which carries
+  // people outside the inbox and must never be offered. The tool reads neither: a pick resolves only
+  // against the list the turn prep offered (`handoffTargets`), and a read here is recorded.
   function targetingClient(
     agents: Array<{ id: number; name: string }> = [],
     teams: Array<{ id: number; name: string }> = [],
+    roster: Array<{ id: number; name: string }> = agents,
   ) {
     const calls: Array<[string, unknown[]]> = [];
     const rec =
@@ -2671,7 +3119,11 @@ describe("handoff targeting", () => {
       toggleStatus: rec("toggleStatus"),
       assignToAgent: rec("assignToAgent"),
       assignTeam: rec("assignTeam"),
-      listAgents: async () => agents,
+      listAgents: async () => roster,
+      listInboxMembers: async (inboxId: number) => {
+        calls.push(["listInboxMembers", [inboxId]]);
+        return agents;
+      },
       listTeams: async () => teams,
     } as unknown as ChatwootClient;
     return { client, calls };
@@ -2688,6 +3140,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({ customerMessage: "" });
@@ -2695,7 +3149,7 @@ describe("handoff targeting", () => {
   });
 
   test("pinned mode assigns the configured agent", async () => {
-    const { client, calls } = targetingClient();
+    const { client, calls } = targetingClient([{ id: 7, name: "Ana" }]);
     const tools = buildNativeTools({
       client,
       conversationId: 5,
@@ -2705,6 +3159,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({ customerMessage: "" });
@@ -2722,6 +3178,8 @@ describe("handoff targeting", () => {
         targetTeamId: 3,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({ customerMessage: "" });
@@ -2736,12 +3194,18 @@ describe("handoff targeting", () => {
     const tools = buildNativeTools({
       client,
       conversationId: 5,
+      handoffTargets: {
+        agents: [{ id: 9, name: "Maria" }],
+        teams: [{ id: 2, name: "Vendas" }],
+      },
       handoff: {
         mode: "agent_choice",
         targetAgentId: null,
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({
@@ -2763,6 +3227,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({
@@ -2785,12 +3251,18 @@ describe("handoff targeting", () => {
     const tools = buildNativeTools({
       client,
       conversationId: 5,
+      handoffTargets: {
+        agents: [{ id: 9, name: "Maria" }],
+        teams: [{ id: 2, name: "Vendas" }],
+      },
       handoff: {
         mode: "agent_choice",
         targetAgentId: null,
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({
@@ -2811,6 +3283,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
     });
     await byName(tools, "handoff_to_human").invoke({
@@ -2833,6 +3307,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
       handoffTargets: {
         agents: [{ id: 9, name: "Maria" }],
@@ -2860,8 +3336,15 @@ describe("handoff targeting", () => {
       assignToAgent: rec("assignToAgent"),
       assignTeam: rec("assignTeam"),
       // Must NOT be hit when targets are pre-resolved — throwing makes a regression fail loudly.
-      listAgents: async () => {
-        throw new Error("listAgents should not be called when pre-resolved");
+      getConversation: async () => {
+        throw new Error(
+          "getConversation should not be called when pre-resolved",
+        );
+      },
+      listInboxMembers: async () => {
+        throw new Error(
+          "listInboxMembers should not be called when pre-resolved",
+        );
       },
       listTeams: async () => {
         throw new Error("listTeams should not be called when pre-resolved");
@@ -2876,6 +3359,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
       handoffTargets: { agents: [{ id: 9, name: "Maria" }], teams: [] },
     });
@@ -2897,6 +3382,8 @@ describe("handoff targeting", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
       handoffTargets: { agents: [{ id: 9, name: "Maria" }], teams: [] },
     });
@@ -2908,6 +3395,168 @@ describe("handoff targeting", () => {
       calls.some((c) => c[0] === "assignToAgent" || c[0] === "assignTeam"),
     ).toBe(false);
     expect(calls.some((c) => c[0] === "sendPrivateNote")).toBe(true);
+  });
+
+  const maria = { id: 9, name: "Maria" };
+  const handoffMode = (
+    mode: "pinned" | "agent_choice",
+    targetAgentId: number | null = null,
+  ) => ({
+    mode,
+    targetAgentId,
+    targetTeamId: null,
+    targetInstanceId: null,
+    instructions: null,
+    destinations: [],
+    destinationsInstanceId: null,
+  });
+
+  test("agent_choice in an inbox with no members assigns no agent, and a team still works", async () => {
+    const cases: Array<[string, [string, unknown[]] | null]> = [
+      ["Maria", null],
+      ["Vendas", ["assignTeam", [5, 2]]],
+    ];
+    for (const [assignTo, effect] of cases) {
+      __resetHandoffTargetsCache();
+      const { client, calls } = targetingClient(
+        [],
+        [{ id: 2, name: "Vendas" }],
+        [maria],
+      );
+      const tools = buildNativeTools({
+        client,
+        conversationId: 5,
+        handoffTargets: { agents: [], teams: [{ id: 2, name: "Vendas" }] },
+        handoff: handoffMode("agent_choice"),
+      });
+      await byName(tools, "handoff_to_human").invoke({
+        assignTo,
+        customerMessage: "",
+      });
+      expect(calls.map((c) => c[0])).not.toContain("assignToAgent");
+      if (effect) expect(calls).toContainEqual(effect);
+    }
+  });
+
+  // The pinned agent is the operator's choice and is assigned as configured: the editor is where
+  // the inbox's members are offered, and the runtime reads no member list.
+  test("a pinned agent is assigned as configured, with no membership read", async () => {
+    const { client, calls } = targetingClient([maria]);
+    const tools = buildNativeTools({
+      client,
+      conversationId: 5,
+      handoff: handoffMode("pinned", 7),
+    });
+    await byName(tools, "handoff_to_human").invoke({ customerMessage: "" });
+    expect(calls).toContainEqual(["assignToAgent", [5, 7]]);
+    expect(calls.map((c) => c[0])).not.toContain("listInboxMembers");
+  });
+
+  // The model's pick is input validated against the list it was offered this turn, and nothing else:
+  // a name that is not on it is not assigned, even if Chatwoot would accept the person.
+  test("agent_choice assigns only a name from the list offered this turn", async () => {
+    const ana = { id: 7, name: "Ana" };
+    const { client, calls } = targetingClient([ana, maria], [], [ana, maria]);
+    const tools = buildNativeTools({
+      client,
+      conversationId: 5,
+      handoff: handoffMode("agent_choice"),
+      handoffTargets: { agents: [maria], teams: [] },
+    });
+    const out = String(
+      await byName(tools, "handoff_to_human").invoke({
+        assignTo: "Ana",
+        customerMessage: "",
+      }),
+    );
+    expect(calls.map((c) => c[0])).not.toContain("assignToAgent");
+    expect(calls.map((c) => c[0])).not.toContain("listInboxMembers");
+    expect(out).toContain(
+      '"Ana" was not among the agents and teams offered this turn',
+    );
+  });
+
+  // The turn prep could not read a list, so the model was offered none: the description says to omit
+  // `assignTo`, no name resolves, no list is fetched after the model chose (it would be one the model
+  // never saw), and the note says the name was not offered, not that Chatwoot has nobody by that name.
+  test("agent_choice with no list offered resolves no name and reads nothing", async () => {
+    const { client, calls } = targetingClient(
+      [maria],
+      [{ id: 2, name: "Vendas" }],
+    );
+    const tools = buildNativeTools({
+      client,
+      conversationId: 5,
+      handoff: handoffMode("agent_choice"),
+    });
+    const out = String(
+      await byName(tools, "handoff_to_human").invoke({
+        assignTo: "Maria",
+        customerMessage: "",
+      }),
+    );
+    expect(calls.map((c) => c[0])).not.toContain("assignToAgent");
+    expect(calls.map((c) => c[0])).not.toContain("listInboxMembers");
+    expect(out).toContain(
+      '"Maria" was not among the agents and teams offered this turn',
+    );
+    const notes = calls
+      .filter((c) => c[0] === "sendPrivateNote")
+      .map((c) => String(c[1][1]));
+    expect(
+      notes.some((n) =>
+        n.includes(
+          "não estava entre os agentes e times oferecidos neste turno",
+        ),
+      ),
+    ).toBe(true);
+    expect(notes.some((n) => n.includes("no Chatwoot"))).toBe(false);
+    const desc = byName(tools, "handoff_to_human").description ?? "";
+    expect(desc).toContain("goes to default routing");
+    // Nothing to pick, so the field is not offered; the name the model passed anyway still reached
+    // the handler above, which said so in the note.
+    expect(
+      Object.keys(
+        (byName(tools, "handoff_to_human").schema as { shape: object }).shape,
+      ),
+    ).not.toContain("assignTo");
+    expect(desc).not.toContain("names from your instructions");
+  });
+
+  // The description shows 25 names per group. A name past the cap, which the model never saw, does
+  // not resolve: the offer is the capped list.
+  test("agent_choice resolves only names inside the capped offer", async () => {
+    const agents = Array.from({ length: 26 }, (_, i) => ({
+      id: 100 + i,
+      name: `Pessoa ${i + 1}`,
+    }));
+    for (const [assignTo, id] of [
+      ["Pessoa 25", 124],
+      ["Pessoa 26", null],
+    ] as const) {
+      const { client, calls } = targetingClient();
+      const tools = buildNativeTools({
+        client,
+        conversationId: 5,
+        handoff: handoffMode("agent_choice"),
+        handoffTargets: { agents, teams: [] },
+      });
+      await byName(tools, "handoff_to_human").invoke({
+        assignTo,
+        customerMessage: "",
+      });
+      const assigns = calls.filter((c) => c[0] === "assignToAgent");
+      expect(assigns).toEqual(id === null ? [] : [["assignToAgent", [5, id]]]);
+      // Past the cap the person may well exist in Chatwoot: the note says only that the name was
+      // not offered, never that nobody by that name was found.
+      const notes = calls
+        .filter((c) => c[0] === "sendPrivateNote")
+        .map((c) => String(c[1][1]));
+      expect(
+        notes.some((n) => n.includes("não estava entre os agentes e times")),
+      ).toBe(id === null);
+      expect(notes.some((n) => n.includes("no Chatwoot"))).toBe(false);
+    }
   });
 
   const guidanceKanban = {
@@ -2953,7 +3602,10 @@ describe("handoff targeting", () => {
       "Operator guidance: Só mova para Ganho com pagamento confirmado.",
     );
     // The note never shadows the core capability: the base text precedes it.
-    expect(handoff.indexOf("Escalate")).toBeLessThan(
+    expect(
+      handoff.indexOf("Hand this conversation over"),
+    ).toBeGreaterThanOrEqual(0);
+    expect(handoff.indexOf("Hand this conversation over")).toBeLessThan(
       handoff.indexOf("Operator guidance:"),
     );
     expect(kanban.indexOf("Move this conversation")).toBeLessThan(
@@ -3013,6 +3665,8 @@ describe("swallowed side effects reach onSideEffectError (issue #46)", () => {
         targetTeamId: null,
         targetInstanceId: null,
         instructions: null,
+        destinations: [],
+        destinationsInstanceId: null,
       },
       onSideEffectError: (e) => effects.push(e),
     });
@@ -3307,6 +3961,7 @@ describe("the fence rule, over every native tool", () => {
     "sendMessage",
     "sendPrivateNote",
     "toggleStatus",
+    "togglePriority",
     "assignConversation",
     "setConversationCustomAttributes",
     "setContactCustomAttributes",
@@ -3623,6 +4278,16 @@ describe("the fence rule, over every native tool", () => {
     },
     { tool: "update_kanban_task", label: "", args: { title: "outro" } },
     {
+      tool: "set_conversation_priority",
+      label: "",
+      args: { priority: "urgent" },
+      // One write and no wait before it, so the ask at dispatch is its cover.
+      verify: ({ trace, calls }) => {
+        expect(trace).toEqual(["client:write:togglePriority"]);
+        expect(calls).toEqual([["togglePriority", [7, "urgent"]]]);
+      },
+    },
+    {
       tool: "set_voice_preference",
       label: "",
       args: { preference: "audio" },
@@ -3647,6 +4312,22 @@ describe("the fence rule, over every native tool", () => {
       ctx: { contactFields: { context: ["name"], writable: ["name"] } },
     },
     { tool: "react_to_message", label: "", args: { emoji: "👍" } },
+    {
+      tool: "quote_message",
+      label: "",
+      args: { text: "consulta amanhã" },
+      ctx: {
+        quoteChannel: {
+          channelType: "Channel::Whatsapp",
+          whatsappProvider: "whatsapp_cloud",
+        },
+      },
+      // A read and nothing written: the quote is recorded on the turn and goes out with the reply.
+      verify: ({ trace, ctx }) => {
+        expect(trace).toEqual(["client:read:getMessages"]);
+        expect(ctx.turnState).not.toHaveProperty("quote");
+      },
+    },
     {
       tool: "send_image",
       label: "",

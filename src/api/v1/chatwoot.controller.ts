@@ -1,11 +1,21 @@
 import { Elysia, t } from "elysia";
-import { doc, errorResponse, jsonResponse } from "@/api/lib/openapi";
+import {
+  doc,
+  errorResponse,
+  headerParameters,
+  jsonResponse,
+} from "@/api/lib/openapi";
 import basePrisma from "@/api/lib/prisma";
 import {
   admissionHolds,
   admitChatwootDelivery,
   queueOverflowHandoff,
 } from "@/modules/chatwoot/delivery-queue";
+import {
+  CHATWOOT_DELIVERY_HEADER,
+  CHATWOOT_SIGNATURE_HEADER,
+  CHATWOOT_TIMESTAMP_HEADER,
+} from "@/modules/chatwoot/signing";
 import {
   handToRecovery,
   processRecordedChatwootDelivery,
@@ -98,9 +108,49 @@ export const chatwootController = new Elysia({
     detail: {
       ...doc(
         "Chatwoot bot webhook",
-        "Public Agent Bot webhook receiver; authenticated by the opaque per-instance route token plus the HMAC signature header (verified in-handler after tenant resolution), not by a session cookie or bearer. Records the delivery durably, then acks (<5s) and processes asynchronously; a delivery that could not be recorded is a 503, for the sender to retry. An unknown token and a bad signature collapse into the same 401, so a probe cannot tell which routes are live.",
+        "Public Agent Bot webhook receiver, authenticated by the route token and the HMAC signature header, never by a session or a bearer. It records the delivery, acks within 5 seconds and processes it asynchronously.",
       ),
       security: [],
+      ...headerParameters([
+        {
+          name: CHATWOOT_SIGNATURE_HEADER,
+          required: true,
+          description:
+            "`sha256=` and the hex HMAC-SHA256, keyed by the Agent Bot's secret, of the timestamp header, a dot and the raw body.",
+        },
+        {
+          name: CHATWOOT_TIMESTAMP_HEADER,
+          required: true,
+          description:
+            "Unix time in seconds when the event was signed. One more than 300 seconds away from the server's clock is refused.",
+        },
+        {
+          name: CHATWOOT_DELIVERY_HEADER,
+          required: false,
+          description:
+            "The delivery id, the idempotency key of the event. Without it, a digest of the body is the key.",
+        },
+      ]),
+      requestBody: {
+        required: true,
+        description:
+          "The Agent Bot event exactly as Chatwoot sends it. The signature covers these bytes, so a client signs the body it sends and never a re-serialization.",
+        content: {
+          "application/json": {
+            schema: {
+              type: "object",
+              required: ["event"],
+              properties: {
+                event: {
+                  type: "string",
+                  description:
+                    "The event name, such as `message_created`, `message_updated` or `conversation_status_changed`. The rest of the body is the subject of that event.",
+                },
+              },
+            },
+          },
+        },
+      },
       responses: {
         200: jsonResponse(
           "Returned once the caller is authenticated and the delivery is recorded; `outcome` says what happened to the event.",
@@ -115,14 +165,20 @@ export const chatwootController = new Elysia({
               ],
               {
                 description:
-                  "queued = accepted for async handling; duplicate = replay of an already-recorded event; ignored = an event shape the receiver does not handle, or a message update that repeats the last processed payload of the same message (a delivery receipt), acked with nothing recorded, or a channel connection change that is not newer than the one stored or names an inbox not mirrored here; processed = a channel connection change applied before the ack.",
+                  "queued = accepted; duplicate = an event already recorded; ignored = nothing to act on, and nothing recorded: an unhandled event, a message update that repeats the last one processed (a delivery receipt), or a channel connection change that is stale or of an inbox not mirrored here; processed = a channel connection change applied before the ack.",
               },
             ),
           }),
         ),
         400: errorResponse(400),
-        401: errorResponse(401),
-        503: errorResponse(503),
+        401: errorResponse(
+          401,
+          "The token is unknown or the signature is bad, which answer alike so a probe cannot tell which routes are live.",
+        ),
+        503: errorResponse(
+          503,
+          "The delivery could not be recorded, so the sender should retry.",
+        ),
       },
     },
     params: t.Object({

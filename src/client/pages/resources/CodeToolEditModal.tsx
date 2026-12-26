@@ -20,6 +20,7 @@ import {
   useToast,
 } from "@/client/components";
 import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
+import { useProactiveInUse } from "@/client/hooks/useProactiveInUse";
 import { api } from "@/client/lib/api";
 import { SANDBOX_CODE_MAX_CHARS } from "@/graph/tools/code-sandbox-limits";
 import { normalizeToolName } from "@/graph/tools/toolName";
@@ -83,6 +84,7 @@ function emptyForm(t: TFunction) {
     aiFields: [] as AiFieldRow[],
     code: starterCode(t),
     silenceTruncationAlert: false,
+    sensitive: false,
   };
 }
 
@@ -98,6 +100,7 @@ export function formFromCodeTool(tool: CodeTool): CodeToolForm {
     ),
     code: tool.code,
     silenceTruncationAlert: tool.silenceTruncationAlert,
+    sensitive: tool.sensitive,
   };
 }
 
@@ -113,6 +116,7 @@ export function payloadOfCodeTool(form: CodeToolForm) {
     inputSchema: schemaFromAiFields(form.aiFields),
     code: form.code,
     silenceTruncationAlert: form.silenceTruncationAlert,
+    sensitive: form.sensitive,
     // No `enabled` here, and its absence is the point. Which agents may call the tool is decided by
     // the GRANT, on the agent, which is the whole control the console offers for the HTTP tool this
     // kind is the sibling of (`payloadOf` in ToolEditModal sends no `enabled` either). Sending the
@@ -135,14 +139,20 @@ const CODE_TOOL_FIELDS = [
   "code",
 ] as const;
 
-// The one static warning the body produces, in words: a parse error with its line and column, or a
-// body that never returns. Read twice — under the code field while typing, and in the toast the
+function warningTextsOf(warnings: CodeSyntaxWarning[], t: TFunction): string[] {
+  return warnings.map((w) => warningTextOf(w, t));
+}
+
+// One static warning of the body, in words. Read twice — under the code field while typing, and in the toast the
 // save answers with — and written once, because the two have to say the same thing.
-function warningTextOf(
-  warning: CodeSyntaxWarning | undefined,
-  t: TFunction,
-): string | null {
-  if (!warning) return null;
+function warningTextOf(warning: CodeSyntaxWarning, t: TFunction): string {
+  if (warning.kind === "proactiveRead") {
+    return t(
+      "codeTools.proactiveReadWarning",
+      "Line {{line}}: name the field, as in context.proactive.order_id. The code only receives the fields it names.",
+      { line: warning.line },
+    );
+  }
   return warning.kind === "syntax"
     ? t(
         "codeTools.syntaxWarning",
@@ -172,6 +182,7 @@ export function CodeToolEditModal({
   const { showToast } = useToast();
   const [form, setForm] = useState(() => emptyForm(t));
   const silenceClipId = useId();
+  const sensitiveId = useId();
   // The CURRENT form, readable from inside a request that started before it: the operator can type
   // during the save, and a refusal about a value they have already replaced belongs in the banner
   // rather than under a box that no longer holds it.
@@ -190,6 +201,7 @@ export function CodeToolEditModal({
   // dropped (see the open handler).
   const sessionRef = useRef<object | null>(null);
   const testModal = useModalController<CodeToolTestTarget>();
+  const proactiveInUse = useProactiveInUse(modal);
 
   const editId = modal.payload?.id;
 
@@ -322,7 +334,7 @@ export function CodeToolEditModal({
       // warning the operator never saw (they saved before the 300 ms debounce drew it) would be
       // lost behind a plain "saved". It is the one thing they need to know about this save: the
       // body was stored as written and will fail when the agent calls it. So it goes in the toast.
-      const saveWarning = warningTextOf(data.warnings[0], t);
+      const saveWarning = warningTextsOf(data.warnings, t).join(" ");
       if (saveWarning) {
         showToast(
           t("codeTools.savedWithWarning", "Code tool saved. {{warning}}", {
@@ -373,10 +385,10 @@ export function CodeToolEditModal({
     baselineRef.current !== null &&
     JSON.stringify(form) !== baselineRef.current;
 
-  // The one static warning the body produces, if any: a parse error with its line and column, or a
-  // body that never returns. Rendered as a SIBLING under the code field, never inside its FormField,
+  // The static warnings the body produces: a parse error with its line and column, or a body that never
+  // returns and a read of the message's data that names no field. Rendered as a SIBLING under the code field, never inside its FormField,
   // whose description shares a slot with its error (docs/ui.md).
-  const warningText = warningTextOf(syntaxWarnings[0], t);
+  const warningTexts = warningTextsOf(syntaxWarnings, t);
 
   return (
     <>
@@ -534,14 +546,19 @@ export function CodeToolEditModal({
                 // NOTE: the names as they stand in the panel above, so `input.` completes to an
                 // argument the operator renamed a second ago, not the one that was last saved.
                 argumentNames={trimmedNames}
+                offersProactive={
+                  proactiveInUse || /\bproactive\b/.test(form.code)
+                }
                 maxLength={SANDBOX_CODE_MAX_CHARS}
                 placeholder={starterCode(t)}
                 aria-label={t("codeTools.code", "Code")}
               />
             </FormField>
-            {warningText && (
-              <p className="text-warning -mt-2 text-xs">{warningText}</p>
-            )}
+            {warningTexts.map((text) => (
+              <p key={text} className="text-warning -mt-2 text-xs">
+                {text}
+              </p>
+            ))}
 
             <div className="-mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
               <Button
@@ -588,6 +605,37 @@ export function CodeToolEditModal({
                 checked={form.silenceTruncationAlert}
                 onCheckedChange={(v) =>
                   setForm((f) => ({ ...f, silenceTruncationAlert: v }))
+                }
+              />
+            </div>
+            <div className="border-border flex items-center justify-between gap-3 rounded-md border p-3">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor={sensitiveId}
+                  data-clickable="true"
+                  className="text-text-primary text-sm"
+                >
+                  {t(
+                    "codeTools.sensitive",
+                    "Sensitive data: don't record arguments or result",
+                  )}
+                </label>
+                <HelpPopover
+                  content={t(
+                    "codeTools.sensitiveHelp",
+                    "Turn this on when the tool sends or receives personal data that must not be stored, like a customer's full name and date of birth.\n\nThe logs keep the call (name, status, duration and size) without its arguments or result, even with tool values logging on. In Langfuse, the call and the replies that read its result are sent redacted, even with content sending on.\n\nThe agent still receives the result as usual.",
+                  )}
+                  label={t(
+                    "codeTools.sensitive",
+                    "Sensitive data: don't record arguments or result",
+                  )}
+                />
+              </div>
+              <Switch
+                id={sensitiveId}
+                checked={form.sensitive}
+                onCheckedChange={(v) =>
+                  setForm((f) => ({ ...f, sensitive: v }))
                 }
               />
             </div>

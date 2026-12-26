@@ -4,6 +4,12 @@ import {
   computeConfigIssues,
   issueHasAction,
 } from "@/modules/agents/config-health";
+import {
+  chatKeyBesideDecisionsInput,
+  guardrailsKeyUsed,
+  guardrailsUseModel,
+  readGuardrailsConfig,
+} from "@/modules/guardrails/settings";
 
 // Phase E: detect features turned on without the credential they need (the import that strips
 // secrets is the common trigger), each carrying a deep-link target (tab + section anchor).
@@ -1190,6 +1196,95 @@ describe("computeConfigIssues — the guardrails credential", () => {
     ).toEqual([]);
   });
 
+  // The bug it catches: guardrails that run only the turn review's rules use no model, and the
+  // panel still reported a missing key as a blocking issue of a configuration that works.
+  test("asks for no key while no configured check runs on a model", () => {
+    expect(
+      computeConfigIssues({
+        ...guarded,
+        guardrailsCredentialRef: "",
+        guardrailsKeyUnused: true,
+      }),
+    ).toEqual([]);
+    const idle = readGuardrailsConfig({
+      guardrails: {
+        enabled: true,
+        input: { enabled: false },
+        output: { enabled: false },
+        turnReview: { enabled: true, judge: false },
+      },
+    });
+    const nothing = Object.fromEntries(
+      Object.keys(idle.output.checks).map((k) => [k, false]),
+    ) as unknown as typeof idle.output.checks;
+    expect([
+      guardrailsUseModel(idle),
+      guardrailsUseModel({
+        ...idle,
+        output: { ...idle.output, enabled: true },
+      }),
+      guardrailsUseModel({
+        ...idle,
+        turnReview: { ...idle.turnReview, judge: true },
+      }),
+      // A direction switched on with nothing to judge runs no model, as the gate reads it.
+      guardrailsUseModel({
+        ...idle,
+        output: { ...idle.output, enabled: true, checks: nothing },
+        input: { ...idle.input, enabled: true, checks: nothing },
+      }),
+      guardrailsUseModel({
+        ...idle,
+        output: { ...idle.output, enabled: true, checks: nothing },
+        customPolicy: "Nunca fale de preço.",
+      }),
+    ]).toEqual([false, true, true, false, true]);
+    // Factual grounding with no source builds no gate, so it asks for no key either.
+    const grounding = (sourceTools: string[]) => ({
+      ...idle,
+      factualGrounding: {
+        ...idle.factualGrounding,
+        enabled: true,
+        sourceTools,
+      },
+    });
+    expect([
+      guardrailsUseModel(grounding([])),
+      guardrailsUseModel(grounding(["buscar"])),
+    ]).toEqual([false, true]);
+    // The classifier's key under Decisions is the screening's alone: the model reviewer runs on
+    // the chat key, which has its own check.
+    const reviewing = {
+      ...idle,
+      classifier: "decisions" as const,
+      turnReview: { ...idle.turnReview, judge: true },
+    };
+    expect([
+      guardrailsKeyUsed(reviewing),
+      guardrailsKeyUsed({ ...reviewing, classifier: "chat" }),
+      guardrailsKeyUsed({
+        ...reviewing,
+        output: { ...idle.output, enabled: true },
+      }),
+    ]).toEqual([false, true, true]);
+    // Under Decisions a competitor check with no competitor named asks no question, as its gate
+    // reads it, so it screens nothing. With a name, or under the chat classifier, it does.
+    const onlyCompetitors = {
+      ...idle,
+      classifier: "decisions" as const,
+      output: {
+        ...idle.output,
+        enabled: true,
+        checks: { ...nothing, competitorMentions: true },
+      },
+    };
+    expect([
+      guardrailsKeyUsed(onlyCompetitors),
+      guardrailsKeyUsed({ ...onlyCompetitors, competitors: ["Outra"] }),
+      guardrailsKeyUsed({ ...onlyCompetitors, classifier: "chat" }),
+    ]).toEqual([false, true, true]);
+  });
+
   test("flags guardrails enabled with no credential", () => {
     expect(
       computeConfigIssues({ ...guarded, guardrailsCredentialRef: "" }),
@@ -1205,6 +1300,109 @@ describe("computeConfigIssues — the guardrails credential", () => {
         knownRefs: new Set(["vault:1", "vault:5"]),
       }),
     ).toEqual([{ key: "guardrails", ...at, pending: true, vaultId: "5" }]);
+  });
+
+  // The bug it catches: Decisions screening with its own key, turn review on, and no chat key: the
+  // reviewer runs on the chat model, so no step is reviewed while the panel reads clean.
+  test("with Decisions screening, the turn reviewer's chat key is checked on its own", () => {
+    const decisions = {
+      ...guarded,
+      guardrailsCredentialRef: "vault:1",
+      knownRefs: new Set(["vault:1"]),
+    };
+    expect([
+      computeConfigIssues({ ...decisions, turnReviewCredentialRef: "" }).map(
+        (i) => i.key,
+      ),
+      computeConfigIssues({
+        ...decisions,
+        turnReviewCredentialRef: "vault:1",
+      }).map((i) => i.key),
+    ]).toEqual([["turnReview"], []]);
+  });
+
+  // The bug it catches: Decisions screening with nothing to screen and the turn reviewer off,
+  // while factual grounding with a source ran on the chat model's key: a missing key there
+  // left every reply unchecked and the panel clean.
+  test("with Decisions screening, the chat key a grounding check runs on is checked on its own", () => {
+    const decisions = {
+      ...guarded,
+      guardrailsKeyUnused: true,
+      knownRefs: new Set(["vault:1"]),
+    };
+    expect([
+      computeConfigIssues({ ...decisions, groundingChatCredentialRef: "" }).map(
+        (i) => i.key,
+      ),
+      computeConfigIssues({
+        ...decisions,
+        groundingChatCredentialRef: "vault:1",
+      }).map((i) => i.key),
+      computeConfigIssues(decisions).map((i) => i.key),
+    ]).toEqual([["groundingKey"], [], []]);
+    // Which of the two the saved agent and the editor hand over, from the configuration.
+    const g = readGuardrailsConfig({
+      guardrails: {
+        enabled: true,
+        classifier: "decisions",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        credentialRef: "vault:1",
+        input: { enabled: false },
+        output: { enabled: false },
+        turnReview: { enabled: false },
+        factualGrounding: { enabled: true, sourceTools: ["search_knowledge"] },
+      },
+    });
+    const fg = g.factualGrounding;
+    const own = { provider: "anthropic" as const, credentialRef: "vault:2" };
+    expect([
+      chatKeyBesideDecisionsInput(g),
+      // A model of its own on the same provider still runs on the chat key.
+      chatKeyBesideDecisionsInput({
+        ...g,
+        factualGrounding: { ...fg, provider: "openai", model: "gpt-4o" },
+      }),
+      chatKeyBesideDecisionsInput({
+        ...g,
+        factualGrounding: { ...fg, ...own, model: "claude-haiku-5-5" },
+      }),
+      // No source builds no gate, and the turn reviewer's own check comes first.
+      chatKeyBesideDecisionsInput({
+        ...g,
+        factualGrounding: { ...fg, sourceTools: [] },
+      }),
+      chatKeyBesideDecisionsInput({
+        ...g,
+        turnReview: { ...g.turnReview, enabled: true, judge: true },
+      }),
+      chatKeyBesideDecisionsInput({ ...g, classifier: "chat" }),
+    ]).toEqual([
+      { groundingChatCredentialRef: "vault:1" },
+      { groundingChatCredentialRef: "vault:1" },
+      {},
+      {},
+      { turnReviewCredentialRef: "vault:1" },
+      {},
+    ]);
+    // A compatible chat model whose endpoint lives on its vault credential: the runtime resolves
+    // with that endpoint, so a reviewer on the same provider runs on the chat key there too.
+    const compatible = {
+      ...g,
+      provider: "openai-compatible" as const,
+      baseURL: null,
+      factualGrounding: {
+        ...fg,
+        provider: "openai-compatible" as const,
+        model: "local",
+      },
+    };
+    expect([
+      chatKeyBesideDecisionsInput(compatible),
+      chatKeyBesideDecisionsInput(compatible, {
+        parent: "https://modelo.example.com/v1",
+      }),
+    ]).toEqual([{}, { groundingChatCredentialRef: "vault:1" }]);
   });
 
   test("flags a guardrails credential whose entry is gone", () => {
@@ -2097,5 +2295,188 @@ describe("the choice judge's own model (settings.choiceCheck)", () => {
         ),
       ),
     ).toEqual([]);
+  });
+});
+
+describe("the follow-up turns' own model (settings.followUpModel)", () => {
+  const ISSUE = {
+    key: "followUpModel",
+    tab: "behavior",
+    sectionId: "proactive",
+  } as const;
+  const ladders = (
+    followUpModel: Record<string, unknown>,
+    on: { followUp?: boolean; snoozed?: boolean } = { followUp: true },
+    agentMonitoring = false,
+  ) => ({
+    ...base,
+    agentMonitoring,
+    settings: {
+      followUpModel,
+      followUp: { enabled: on.followUp === true },
+      snoozedFollowUp: { enabled: on.snoozed === true },
+    },
+  });
+
+  test("another vendor with no key of its own is flagged on either ladder", () => {
+    const own = { provider: "anthropic", model: "x" };
+    expect(computeConfigIssues(ladders(own))).toEqual([ISSUE]);
+    // Only the snoozed ladder on: the field is drawn in its section, so the issue links there.
+    expect(computeConfigIssues(ladders(own, { snoozed: true }))).toEqual([
+      { ...ISSUE, sectionId: "snoozedFollowUp" },
+    ]);
+    expect(
+      computeConfigIssues(ladders(own, { followUp: true, snoozed: true })),
+    ).toEqual([ISSUE]);
+  });
+
+  test("its own key, referenced and not filled in, is pending", () => {
+    expect(
+      computeConfigIssues({
+        ...ladders({
+          provider: "anthropic",
+          model: "x",
+          credentialRef: "vault:9",
+        }),
+        pendingRefs: new Set(["vault:9"]),
+      }),
+    ).toEqual([{ ...ISSUE, pending: true, vaultId: "9" }]);
+  });
+
+  test("the agent's vendor on its key, or another with its own key, is fine", () => {
+    expect(
+      computeConfigIssues(ladders({ provider: "openai", model: "gpt-5.4" })),
+    ).toEqual([]);
+    expect(
+      computeConfigIssues(
+        ladders({
+          provider: "anthropic",
+          model: "x",
+          credentialRef: "vault:3",
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  test("with both ladders off, or on a monitoring agent, nothing runs it", () => {
+    const own = { provider: "anthropic", model: "x" };
+    expect(computeConfigIssues(ladders(own, {}))).toEqual([]);
+    expect(computeConfigIssues(ladders(own, { followUp: true }, true))).toEqual(
+      [],
+    );
+  });
+});
+
+// A key rotation that skipped an entry: it exists, it is filled, and the current ENCRYPTION_KEY
+// cannot open it. The runtime treats it as absent, so the panel names it, and the fix is the entry's
+// own form (enter its secret again), which is why the issue carries the vault id.
+describe("computeConfigIssues — a credential the current key cannot decrypt", () => {
+  const facts = (unreadable: string[], kind = "openai") =>
+    new Map(
+      ["vault:1", "vault:2", "vault:3", "vault:4"].map((ref) => [
+        ref,
+        { kind, valueFitsKind: true, readable: !unreadable.includes(ref) },
+      ]),
+    );
+  const vault = (unreadable: string[], kind?: string) => ({
+    knownRefs: new Set(["vault:1", "vault:2", "vault:3", "vault:4"]),
+    refFacts: facts(unreadable, kind),
+  });
+
+  test("the agent's model, on its field, pointing at the entry", () => {
+    expect(computeConfigIssues({ ...base, ...vault(["vault:1"]) })).toEqual([
+      {
+        key: "model",
+        tab: "general",
+        sectionId: "general-model",
+        undecryptable: true,
+        vaultId: "1",
+      },
+    ]);
+  });
+
+  test("a secondary model names it too", () => {
+    const issues = computeConfigIssues({
+      ...base,
+      ...vault(["vault:2"]),
+      settings: {
+        followUpModel: {
+          provider: "openai",
+          model: "gpt-4o-mini",
+          credentialRef: "vault:2",
+        },
+        followUp: { enabled: true },
+      },
+      savedFollowUpModelCredentialBaseURL: null,
+    });
+    expect(
+      issues.map((i) => ({
+        key: i.key,
+        undecryptable: i.undecryptable,
+        vaultId: i.vaultId,
+      })),
+    ).toEqual([{ key: "followUpModel", undecryptable: true, vaultId: "2" }]);
+  });
+
+  test("the tenant's Langfuse credential and each granted MCP connection's", () => {
+    const issues = computeConfigIssues({
+      ...base,
+      ...vault(["vault:3", "vault:4"]),
+      langfuseCredentialRef: "vault:3",
+      mcpConnections: [
+        { name: "crm", credentialRef: "vault:4" },
+        { name: "sheets", credentialRef: "vault:1" },
+        { name: "public", credentialRef: "" },
+      ],
+    });
+    expect(issues).toEqual([
+      { key: "langfuse", undecryptable: true, vaultId: "3" },
+      {
+        key: "mcpCredential",
+        undecryptable: true,
+        vaultId: "4",
+        mcpConnectionName: "crm",
+      },
+    ]);
+  });
+
+  test("readable entries, an unset Langfuse ref and a vault not answered yet raise nothing", () => {
+    expect(
+      computeConfigIssues({
+        ...base,
+        ...vault([]),
+        langfuseCredentialRef: "vault:3",
+        mcpConnections: [{ name: "crm", credentialRef: "vault:4" }],
+      }),
+    ).toEqual([]);
+    expect(
+      computeConfigIssues({
+        ...base,
+        langfuseCredentialRef: "vault:3",
+        mcpConnections: [{ name: "crm", credentialRef: "vault:4" }],
+      }),
+    ).toEqual([]);
+    expect(
+      computeConfigIssues({
+        ...base,
+        ...vault(["vault:3"]),
+        langfuseCredentialRef: "",
+      }),
+    ).toEqual([]);
+  });
+
+  // Another credential would also fix a type that cannot serve the field, and only that one would:
+  // entering this entry's secret again would leave it the wrong type.
+  test("a type that cannot serve the field stays wrongKind", () => {
+    expect(
+      computeConfigIssues({ ...base, ...vault(["vault:1"], "google_oauth") }),
+    ).toEqual([
+      {
+        key: "model",
+        tab: "general",
+        sectionId: "general-model",
+        wrongKind: true,
+      },
+    ]);
   });
 });

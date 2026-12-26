@@ -21,6 +21,7 @@ import {
   runLoadedTurn,
 } from "@/graph/runtime";
 import { readTurnClaim } from "@/graph/thread-claim";
+import type { AnswerDelivery } from "@/graph/tools/native";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { isMonitoring } from "@/modules/agents/mode";
 import { agentObservesNow, agentStillSpeaks } from "@/modules/agents/speaks";
@@ -28,17 +29,27 @@ import { retireRedirectFollowUp } from "@/modules/channel-redirect/followup";
 import { readChannelRedirectConfig } from "@/modules/channel-redirect/service";
 import {
   awaitOpenTranscriptions,
+  type MediaAnnotation,
+  mediaAnnotationFor,
+  mediaAnnotationsBornAt,
+  mediaStillArriving,
   overlayMediaAnnotations,
+  stashMediaAnnotation,
+  transcriptionOpen,
+  transcriptionPending,
 } from "@/modules/chatwoot/annotations";
 import {
+  decideDoubtfulRows,
   recordTurnCoverage,
   retireCoveredDeliveries,
+  settlementOf,
 } from "@/modules/chatwoot/delivery-sweep";
 import {
   describeClosedGate,
   type GateCloseDetail,
 } from "@/modules/chatwoot/gate-close";
 import { loadChatwootClient } from "@/modules/chatwoot/instance";
+import { turnReadsMedia } from "@/modules/chatwoot/media-reader";
 import {
   buildQuoteResolver,
   type ChatwootMessageRow,
@@ -51,7 +62,7 @@ import {
   heldByAnotherParty,
   shouldBotHandle,
 } from "@/modules/chatwoot/normalize";
-import { renderInboundMessage } from "@/modules/chatwoot/render";
+import { lateParts, renderInboundMessage } from "@/modules/chatwoot/render";
 import { turnHadTheWords } from "@/modules/chatwoot/webhook";
 import type { AuthContext } from "@/modules/contact-auth/check";
 import { mediaRefusedThrough } from "@/modules/contact-auth/media-refusal";
@@ -70,6 +81,7 @@ import {
   recordConversationError,
 } from "@/modules/conversations/error";
 import { announceFailedTurn } from "@/modules/conversations/failure-note";
+import { settleHolder } from "@/modules/conversations/held-release";
 import { armNothingToAnswer } from "@/modules/conversations/nothing-to-answer";
 import { emitFlowEvent, writeFlowEvent } from "@/modules/flowlog/service";
 import type { FlowStage } from "@/modules/flowlog/stages";
@@ -77,6 +89,10 @@ import { emitUnroutedMessage } from "@/modules/flowlog/unrouted";
 import { readMemoryConfig } from "@/modules/memory/settings";
 import { armObserve } from "@/modules/observe/job";
 import { readMonitoringConfig } from "@/modules/observe/settings";
+import {
+  fixedActionTaps,
+  hasOpenDispatch,
+} from "@/modules/proactive-messages/tap";
 import {
   type ClaimedJob,
   jobRetired,
@@ -108,9 +124,14 @@ import {
   readBurstStart,
   readDeferringSince,
   readLastMessageId,
+  readLiveSince,
+  readMediaOnly,
+  readMediaWaitSince,
   readReactionArmed,
   readReactionFrom,
+  readSendUnconfirmed,
   stampDeferral,
+  stampSendUnconfirmed,
 } from "./service";
 import { readDebounceConfig } from "./settings";
 import {
@@ -135,6 +156,14 @@ const DEFER_ON_TURN_MS = 2_000;
 // the conversation.
 const DEFER_CEILING_MS = 5 * 60_000;
 
+// A file the arrival pass could not download, on a failure that may pass, is one external storage
+// has not finished writing. The flush comes back for it instead of rendering it unread, every
+// `MEDIA_DEFER_MS`, and each round tries the download again (free: the provider was never asked).
+// Past `MEDIA_DEFER_CEILING_MS` from the first such deferral the reply goes with what it has, so a
+// file that never lands costs the customer a minute, not the deferral's five.
+const MEDIA_DEFER_MS = 5_000;
+const MEDIA_DEFER_CEILING_MS = 60_000;
+
 // The DEBOUNCE flush: re-fetch the conversation from Chatwoot, coalesce the inbound messages past the
 // watermark into one turn, and answer once. Two re-fetches by design: the first builds the burst to
 // answer; the second (in shouldPost, just before posting) is the n8n-faithful post-response
@@ -155,11 +184,14 @@ function err(e: unknown): string {
 // `Conversation.lastRepliedMessageId`, not on the handled watermark (skips advance that one too, so a
 // re-engage tail would lose forever), and no transaction is held across the turn's network I/O.
 export interface CoalesceTurnContext {
-  // The scheduler job's signal when a flush runs this; the re-engage has none.
+  // The scheduler job's signal, when one runs this; an operator's re-engage has none.
   signal?: AbortSignal;
   // Handed straight to `runLoadedTurn`: what the job does with this burst if the turn throws. Only
   // the flush has a job; see the field on `RunLoadedTurnParams`.
   afterThrow?: "retry" | "dead_letter";
+  // The flush's job and the burst it was armed for, on which a doubtful send is recorded
+  // (`stampSendUnconfirmed`) for its dead letter to read. The re-engage has none.
+  job?: { id: bigint; lastMessageId: number | null };
   tenantId: bigint;
   instanceId: bigint;
   conversationId: number;
@@ -178,6 +210,9 @@ export interface CoalesceTurnContext {
   selectPending: (
     messages: ChatwootMessageRow[],
   ) => ChatwootMessageRow[] | Promise<ChatwootMessageRow[]>;
+  // What counts as somebody else's answer when a turn asks before posting. Unset, every message
+  // `foreignReplyBoundary` takes. For a caller whose `selectPending` reads the tail by a narrower rule.
+  countsAsAnswer?: (m: ChatwootMessageRow) => boolean;
   // Whether the run that queued this turn is still wanted, handed straight to `runLoadedTurn`,
   // which asks it inside the `ingest:` lock and again before each post. REQUIRED and nullable so a
   // future caller has to answer it: `null` says "nothing queued this, nothing can call it off".
@@ -201,6 +236,16 @@ export interface CoalesceTurnContext {
   // runs seconds after that pass, and the attachments it still finds unread are the ones attached
   // AFTER the message was created, which the arrival pass never saw.
   fillMissingMedia?: "all" | "untried";
+  // Until when (epoch ms) the caller can come back later for media still being written
+  // (`mediaPending`). Only the flush can, up to its media ceiling, and it is asked after the retries,
+  // which take seconds per file: the re-engage has nowhere to defer to.
+  mediaWaitUntil?: number;
+  // The job was armed only to wait for a file, on an agent whose debounce is off: its burst is the
+  // late file plus what joined it, and the cap of a debounce it never turned on would drop the file.
+  mediaOnlyBurst?: boolean;
+  // The wait began before this process's annotation store existed (a restart): the marks that say
+  // which voice note to try again are gone, so a note nothing here knows about is tried once.
+  mediaMarksLost?: boolean;
   // The Chatwoot id of this tenant's agent bot, so the post gate can tell OUR outgoing message from
   // everybody else's. Null when the caller has no bot to name, and then every outgoing message on the
   // page counts as somebody else's.
@@ -252,6 +297,9 @@ interface AnswerableBurst {
   // Whether selection waited on extraction (up to 60 seconds per file): time in which the
   // conversation can change owner, so the caller that invokes the graph must know.
   waitedOnMedia: boolean;
+  // A message of the burst still has a file the download could not get on a failure that may pass,
+  // after this selection tried it again: the storage has not finished writing it.
+  mediaPending: boolean;
 }
 
 // The page the burst is selected from. The fork's default page carries only the reactions that reply
@@ -329,7 +377,11 @@ export async function selectAnswerableBurst(
     | "settings"
     | "label"
     | "catchUp"
+    | "mediaWaitUntil"
+    | "mediaOnlyBurst"
+    | "mediaMarksLost"
     | "onEmptyBurst"
+    | "initiatedBy"
   > & {
     // Presente só quando o chamador quer os anexos sem extração abertos antes do render (ver
     // `fillMissingMedia` em CoalesceTurnContext). Os ids são os da linha de log: sem eles a linha
@@ -362,6 +414,19 @@ export async function selectAnswerableBurst(
   // vision extraction) reaches the flush. Meta values, when present, stay authoritative.
   overlayMediaAnnotations(tenantId, instanceId, messages);
   let pending = await ctx.selectPending(messages);
+  // A tap on a proactive message's fixed action is answered by the action, not by this turn.
+  // Only left out: were its recovery to give up, a later burst of the agent's has to find it open.
+  const taps = await fixedActionTaps({
+    tenantId,
+    conversation: {
+      chatwootInstanceId: instanceId,
+      chatwootConversationId: conversationId,
+    },
+    page: pending,
+    initiatedBy: ctx.initiatedBy,
+    base,
+  });
+  pending = pending.filter((m) => !taps.has(m.id));
   // NOTE: Drop what another turn's claim already covers: between that claim and its watermark advance
   // the message sits above the mark, and the all-or-nothing claim would refuse this whole burst,
   // leaving the unclaimed message beside it with nothing coming.
@@ -389,7 +454,7 @@ export async function selectAnswerableBurst(
   let dropped: typeof pending = [];
 
   const cfg = readDebounceConfig(ctx.settings);
-  if (pending.length > cfg.maxMessagesPerBurst) {
+  if (!ctx.mediaOnlyBurst && pending.length > cfg.maxMessagesPerBurst) {
     logger.warn(
       "%s: burst of %d messages capped to %d (conv=%s)",
       ctx.label,
@@ -419,6 +484,7 @@ export async function selectAnswerableBurst(
       messages,
       pending,
       fill: ctx.fillMedia,
+      retryUntil: ctx.mediaWaitUntil,
       base,
       deps,
     });
@@ -448,10 +514,18 @@ export async function selectAnswerableBurst(
   const unheard = pending
     .filter((m) => m.attachmentTypes.includes("audio") && !m.transcribedText)
     .map((m) => m.id);
+  // Never past the media ceiling: a note still open there is rendered as late, not waited for again.
+  const transcriptionWaitMs = Math.min(
+    deps?.transcriptionWaitMs ?? FLUSH_TRANSCRIPTION_WAIT_MS,
+    ctx.mediaWaitUntil === undefined
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, ctx.mediaWaitUntil - Date.now()),
+  );
   if (
     unheard.length > 0 &&
+    transcriptionWaitMs > 0 &&
     (await awaitOpenTranscriptions(tenantId, instanceId, unheard, {
-      timeoutMs: deps?.transcriptionWaitMs ?? FLUSH_TRANSCRIPTION_WAIT_MS,
+      timeoutMs: transcriptionWaitMs,
       signal: ctx.signal,
     }))
   )
@@ -460,6 +534,41 @@ export async function selectAnswerableBurst(
   // first overlay above, during the selection's own reads, is closed by now and stashed all the same.
   if (unheard.length > 0)
     overlayMediaAnnotations(tenantId, instanceId, messages);
+  // Read after the wait, so a download the arrival pass is still retrying has settled into words or
+  // into the mark this asks for.
+  if (
+    unheard.length > 0 &&
+    ctx.fillMedia?.mode === "untried" &&
+    (await fillMissingAudio({
+      tenantId,
+      instanceId,
+      conversationId,
+      settings: ctx.settings,
+      pending,
+      fill: ctx.fillMedia,
+      base,
+      deps,
+      onlyUnavailable: true,
+      marksLost: ctx.mediaMarksLost,
+      retryUntil: ctx.mediaWaitUntil,
+    }))
+  )
+    waitedOnMedia = true;
+  // NOTE: Once more after the last fill: a transcription that settled while another note was being
+  // retried is closed by now, and only the stash has its words.
+  if (unheard.length > 0)
+    overlayMediaAnnotations(tenantId, instanceId, messages);
+  // NOTE: Rendered now, a note still being transcribed says so instead of reading as inaudible, and
+  // so does one this process holds nothing about after a restart: nobody heard it.
+  for (const m of pending)
+    if (
+      unheard.includes(m.id) &&
+      !m.transcribedText &&
+      (transcriptionPending(tenantId, instanceId, m.id) ||
+        (ctx.mediaMarksLost === true &&
+          !audioTried(mediaAnnotationFor(tenantId, instanceId, m.id))))
+    )
+      m.transcriptionLate = true;
 
   const targetWatermark = pending[pending.length - 1]?.id as number;
   // The agent answers the burst's MOST RECENT message, so {{message_id}} must be that exact id.
@@ -501,7 +610,46 @@ export async function selectAnswerableBurst(
     inTurn: rendered.map((r) => r.message),
     text: rendered.map((r) => r.text).join("\n"),
     waitedOnMedia,
+    mediaPending: await mediaStillRetryable(
+      tenantId,
+      instanceId,
+      ctx,
+      pending,
+      base,
+    ),
   };
+}
+
+// Whether a file of the burst is still on its way AND the next flush would try it again: the agent
+// still reads that kind of file, and the conversation's media refusal mark does not cover it. A file
+// no flush will open is no reason to wait. A voice note still being transcribed is on its way too:
+// its words land in the stash without another attempt.
+async function mediaStillRetryable(
+  tenantId: bigint,
+  instanceId: bigint,
+  ctx: { fillMedia?: { convDbId: bigint }; settings: unknown },
+  pending: ChatwootMessageRow[],
+  base: PrismaClient,
+): Promise<boolean> {
+  if (!ctx.fillMedia) return false;
+  const sttOn = readSttConfig(ctx.settings).enabled;
+  const visionOn = readVisionConfig(ctx.settings).enabled;
+  // The fetched row still has to carry the file: an edit can remove it after the download failed.
+  const waiting = pending.filter(
+    (m) =>
+      (sttOn &&
+        m.audio &&
+        !m.transcribedText &&
+        (m.transcriptionUnavailable === true ||
+          transcriptionPending(tenantId, instanceId, m.id))) ||
+      (visionOn &&
+        hasUnextractedVisual(m.visuals) &&
+        mediaStillArriving({ ...m, transcriptionUnavailable: false })),
+  );
+  if (waiting.length === 0) return false;
+  const fill = ctx.fillMedia;
+  const recusadaAte = await refusalMarkOrClosed({ tenantId, fill, base });
+  return waiting.some((m) => recusadaAte === null || m.id > recusadaAte);
 }
 
 // Extracts the burst's attachments nobody has read yet. Returns whether any extraction was attempted,
@@ -529,6 +677,9 @@ export async function fillMissingVisuals(args: {
   // Asked before each paid read: a caller whose work can be withdrawn while it reads (a retired job)
   // stops opening files there. Absent answers yes.
   stillWanted?: () => Promise<boolean>;
+  // Past this instant (epoch ms) a file is no longer opened again for being late: the media wait is
+  // over and the reply goes with what it has. Files never tried are still read.
+  retryUntil?: number;
 }): Promise<boolean> {
   // DAS SETTINGS QUE O TURNO JÁ CARREGOU, sem ir ao banco. `resolveVisionConfig` faz exatamente
   // isto depois de descobrir o agente pela inbox, e aqui o agente já está decidido: quem chegou até
@@ -540,15 +691,23 @@ export async function fillMissingVisuals(args: {
   // attachment meta and the overlaid stash meet): re-extracting a partial one could publish a poorer
   // aggregate over the complete one. An email body image has no attachment meta, so only the body
   // pass's stash covers it.
-  const alvos = args.pending.filter(
-    (m) =>
+  const alvos = args.pending.filter((m) => {
+    // The files' own mark only: a voice note on its way says nothing about them. A message read in
+    // part is opened again for its late file, and the files already read come back from the per-file
+    // cache (`rememberFileRead`), so the aggregate is complete and nothing is paid twice.
+    const late =
+      mediaStillArriving({ ...m, transcriptionUnavailable: false }) &&
+      (args.retryUntil === undefined || Date.now() < args.retryUntil);
+    return (
       hasUnextractedVisual(m.visuals) &&
-      ((m.bodyImages ?? 0) > 0
-        ? !m.bodyRead
-        : !m.imageDescription && !m.extractedText) &&
+      (late ||
+        ((m.bodyImages ?? 0) > 0
+          ? !m.bodyRead
+          : !m.imageDescription && !m.extractedText)) &&
       // The arrival pass's count of unread files is the mark that it tried: see `fillMissingMedia`.
-      (args.fill.mode === "all" || !m.attachmentsUnread),
-  );
+      (args.fill.mode === "all" || !m.attachmentsUnread || late)
+    );
+  });
   if (alvos.length === 0) return false;
   // Media the contact authorization refused stays unread even when the gate now says yes
   // (docs/contact-auth.md, "Media waits for the gate").
@@ -557,6 +716,16 @@ export async function fillMissingVisuals(args: {
     (m) => recusadaAte === null || m.id > recusadaAte,
   );
   if (abriveis.length === 0) return false;
+  if (
+    !(await turnReadsMedia(
+      args.tenantId,
+      args.fill.inboxDbId,
+      args.conversationId,
+      args.fill.agentId,
+      args.base,
+    ))
+  )
+    return false;
 
   // UMA MENSAGEM DE CADA VEZ, e os anexos DENTRO de cada uma em paralelo (é o que
   // `extractMessageVisuals` faz). O paralelo que importa é o de arquivos da mesma mensagem, que é
@@ -572,6 +741,14 @@ export async function fillMissingVisuals(args: {
       const agora = await refusalMarkOrClosed(args);
       if (agora !== null && m.id <= agora) continue;
     }
+    // NOTE: An earlier download, or the reads above, can run the media wait out; a file tried before
+    // is not opened again past it, and a file never tried still is.
+    if (
+      args.retryUntil !== undefined &&
+      Date.now() >= args.retryUntil &&
+      mediaStillArriving({ ...m, transcriptionUnavailable: false })
+    )
+      continue;
     try {
       const lido = await extractMessageVisuals({
         tenantId: args.tenantId,
@@ -581,6 +758,13 @@ export async function fillMissingVisuals(args: {
         visuals: m.visuals,
         cfg,
         signal: args.fill.signal,
+        // NOTE: Only a file tried before is bounded: a file never tried is read past the wait too.
+        downloadRetryUntil: mediaStillArriving({
+          ...m,
+          transcriptionUnavailable: false,
+        })
+          ? args.retryUntil
+          : undefined,
         stillAllowed: async () => {
           if (args.stillWanted && !(await args.stillWanted())) return false;
           const agora = await refusalMarkOrClosed(args);
@@ -649,15 +833,46 @@ export async function fillMissingAudio(args: {
   base: PrismaClient;
   deps?: RuntimeDeps;
   stillWanted?: () => Promise<boolean>;
+  // Only the voice notes the arrival pass could not download (`transcriptionUnavailable`): the flush
+  // reads after that pass, which already tried every other one.
+  onlyUnavailable?: boolean;
+  // With `onlyUnavailable`: a note this process holds no annotation for is tried too, once.
+  marksLost?: boolean;
+  // Past this instant (epoch ms) no further voice note is tried: the media wait is over.
+  retryUntil?: number;
   // True once a transcription was attempted: the caller waited on the provider.
 }): Promise<boolean> {
   const cfg = readSttConfig(args.settings);
   if (!cfg.enabled) return false;
-  const alvos = args.pending.filter((m) => m.audio && !m.transcribedText);
+  const alvos = args.pending.filter(
+    (m) =>
+      m.audio &&
+      !m.transcribedText &&
+      (!args.onlyUnavailable ||
+        ((m.transcriptionUnavailable ||
+          (args.marksLost === true &&
+            !audioTried(
+              mediaAnnotationFor(args.tenantId, args.instanceId, m.id),
+            ))) &&
+          // NOTE: The arrival pass is still retrying it: a second download would pay the provider
+          // twice, and the note stays on its way for the next round.
+          !transcriptionOpen(args.tenantId, args.instanceId, m.id))),
+  );
   if (alvos.length === 0) return false;
+  if (
+    !(await turnReadsMedia(
+      args.tenantId,
+      args.fill.inboxDbId,
+      args.conversationId,
+      args.fill.agentId,
+      args.base,
+    ))
+  )
+    return false;
   let attempted = false;
   for (const m of alvos) {
     if (args.fill.signal?.aborted) break;
+    if (args.retryUntil !== undefined && Date.now() >= args.retryUntil) break;
     if (args.stillWanted && !(await args.stillWanted())) break;
     const recusadaAte = await refusalMarkOrClosed(args);
     if (recusadaAte !== null && m.id <= recusadaAte) continue;
@@ -676,6 +891,7 @@ export async function fillMissingAudio(args: {
         cfg,
         base: args.base,
         signal: args.fill.signal,
+        downloadRetryUntil: args.retryUntil,
         flow: {
           tenantId: args.tenantId,
           turnId: args.fill.turnId,
@@ -700,8 +916,32 @@ export async function fillMissingAudio(args: {
         err instanceof Error ? err.message : String(err),
       );
     }
+    // The row carries what this attempt's download left, so `mediaPending` reads it. Stashed
+    // even when nothing was left, so a note tried for lost marks is not tried again every round.
+    const left = mediaAnnotationFor(args.tenantId, args.instanceId, m.id);
+    m.transcriptionUnavailable = left?.transcriptionUnavailable === true;
+    if (!audioTried(left))
+      stashMediaAnnotation(
+        {
+          tenantId: args.tenantId,
+          instanceId: args.instanceId,
+          messageId: m.id,
+        },
+        { transcriptionUnavailable: false },
+      );
   }
   return attempted;
+}
+
+// Whether this process holds anything about the voice note's own attempt. Another pass's fields on
+// the same message (an image read beside the note) say nothing about it.
+function audioTried(note: MediaAnnotation | null): boolean {
+  return (
+    note?.transcribedText !== undefined ||
+    note?.transcriptionEmpty !== undefined ||
+    note?.transcriptionUnavailable !== undefined ||
+    note?.transcriptionTimedOut !== undefined
+  );
 }
 
 // The conversation's media refusal mark, or null without one. Unreadable closes everything.
@@ -753,11 +993,22 @@ export function oldestCreatedAt(rows: ChatwootMessageRow[]): Date | null {
   return dated > 1 ? oldest : null;
 }
 
+// `media-pending` only comes back to a caller that said it can come back (`mediaWaitUntil`).
+export async function coalesceAndRunTurn(
+  ctx: CoalesceTurnContext & { mediaWaitUntil?: undefined },
+  base: PrismaClient,
+  deps?: RuntimeDeps,
+): Promise<RunAgentTurnOutcome | "empty">;
 export async function coalesceAndRunTurn(
   ctx: CoalesceTurnContext,
   base: PrismaClient,
   deps?: RuntimeDeps,
-): Promise<RunAgentTurnOutcome | "empty"> {
+): Promise<RunAgentTurnOutcome | "empty" | "media-pending">;
+export async function coalesceAndRunTurn(
+  ctx: CoalesceTurnContext,
+  base: PrismaClient,
+  deps?: RuntimeDeps,
+): Promise<RunAgentTurnOutcome | "empty" | "media-pending"> {
   const {
     tenantId,
     instanceId,
@@ -793,6 +1044,13 @@ export async function coalesceAndRunTurn(
     deps,
   );
   if (!burst) return "empty";
+  // NOTE: Before any claim or invoke, so nothing is written and the burst stays owed to the return.
+  if (
+    burst.mediaPending &&
+    ctx.mediaWaitUntil !== undefined &&
+    Date.now() < ctx.mediaWaitUntil
+  )
+    return "media-pending";
   const {
     client,
     pending,
@@ -846,18 +1104,36 @@ export async function coalesceAndRunTurn(
         messageIds: pendingIncoming(latest, null).map((m) => m.id),
         base,
       });
-      const openAbove = selectOpenMessages({
-        page: latest,
+      const { countsAsAnswer } = ctx;
+      const judged = countsAsAnswer
+        ? latest.filter(
+            (m) => m.messageType === "incoming" || countsAsAnswer(m),
+          )
+        : latest;
+      const above = selectOpenMessages({
+        page: judged,
         scalarFloor: targetWatermark,
         state,
         purpose: "reply",
         managedBotId: ctx.managedBotId,
         whatsappProvider: ctx.whatsappProvider,
-      }).some((m) => m.id > targetWatermark);
+      }).filter((m) => m.id > targetWatermark);
+      // A tap on a fixed action arms no flush, so deferring to it would leave this burst unanswered.
+      const tapsAbove = await fixedActionTaps({
+        tenantId,
+        conversation: {
+          chatwootInstanceId: instanceId,
+          chatwootConversationId: conversationId,
+        },
+        page: above,
+        initiatedBy: "automatic",
+        base,
+      });
+      const openAbove = above.some((m) => !tapsAbove.has(m.id));
       // And whether somebody else already answered this burst, which writes no row. Asked as
       // the foreign-reply boundary, not "are my ids still open": a member another TURN claimed is not
       // open either, and that case belongs to the claim, whose `partial` sends the flush back.
-      const boundary = foreignReplyBoundary(latest, {
+      const boundary = foreignReplyBoundary(judged, {
         managedBotId: ctx.managedBotId,
         whatsappProvider: ctx.whatsappProvider,
       });
@@ -918,6 +1194,54 @@ export async function coalesceAndRunTurn(
   // straddles `graph.invoke` both ways). Recorded as coverage there, not settled: a send failing after
   // the invoke would skip the settlement, and closing a row mid-turn hides it from the sweep.
   let foldedIn = false;
+  // Whether an answer reached the customer, reported on the way out of the turn (`settlementOf`).
+  let answerDelivery: AnswerDelivery | null = null;
+  // The operator lines of the burst's marks, written once the turn has released its claim.
+  let doubtLines: () => Promise<number> = async () => 0;
+  // Whether the job's record of the doubt and the burst's marks were written: two writes, so rows held
+  // by another transaction do not keep the job's record from landing. One that failed is tried again
+  // once the turn is over, since the dead letter reads the job's record.
+  let doubtOnJob = ctx.job === undefined;
+  let doubtOnRows = false;
+  const doubtRecorded = () => doubtOnJob && doubtOnRows;
+  const recordDoubt = async () => {
+    const job = ctx.job;
+    if (!doubtOnJob && job !== undefined) {
+      try {
+        await runScopedOn(base, sysCtx(tenantId), (db) =>
+          stampSendUnconfirmed(db, job),
+        );
+        doubtOnJob = true;
+      } catch (e) {
+        logger.error(
+          { err: e },
+          "debounce flush: could not record a send that could not be confirmed on its job (conv=%d)",
+          conversationId,
+        );
+      }
+    }
+    if (doubtOnRows) return;
+    try {
+      doubtLines = await decideDoubtfulRows({
+        tenantId,
+        instanceId,
+        conversationId,
+        conversationRowId: convDbId,
+        messageIds: pending.map((m) => m.id),
+        base,
+      });
+      doubtOnRows = true;
+    } catch (e) {
+      logger.warn(
+        { err: e },
+        "debounce flush: could not mark the burst's deliveries as waiting on a send that could not be confirmed (conv=%d)",
+        conversationId,
+      );
+    }
+  };
+  // Only the messages whose words reached the turn's input: a voice note still waiting on STT is a
+  // placeholder here, and claiming it would suppress the ingest its write-back arms.
+  const withWords = inTurn.filter((m) => turnHadTheWords(toRenderable(m)));
   const outcome = await runLoadedTurn({
     signal: ctx.signal,
     afterThrow: ctx.afterThrow,
@@ -925,14 +1249,6 @@ export async function coalesceAndRunTurn(
     // into minutes, so the ownership gate runs again after the wait.
     waitedBeforeInvoke: waitedOnMedia,
     onFoldedIn: async () => {
-      // Only the messages whose words reached the turn's input: a voice note still waiting on
-      // STT is a placeholder here, and claiming it would suppress the ingest its write-back arms.
-      const withWords = inTurn.filter((m) =>
-        turnHadTheWords({
-          hasAudio: m.attachmentTypes.includes("audio"),
-          transcribedText: m.transcribedText,
-        }),
-      );
       foldedIn = withWords.length === pending.length;
       if (withWords.length > 0) {
         await recordTurnCoverage({
@@ -944,6 +1260,12 @@ export async function coalesceAndRunTurn(
           base,
         });
       }
+    },
+    // A doubtful send decides the burst's DEAD rows here, before the turn releases its claim: a worker
+    // that exits in the turn's tail leaves them decided for their queued recoveries.
+    onAnswerDelivery: async (d) => {
+      answerDelivery = d;
+      if (d === "unconfirmed") await recordDoubt();
     },
     stillWanted: ctx.stillWanted,
     standDownIfThreadHeld: ctx.standDownIfThreadHeld,
@@ -967,6 +1289,10 @@ export async function coalesceAndRunTurn(
     // The WHOLE burst for the read receipt, not just the id above: WhatsApp acknowledges the
     // messages it is given, so passing only the newest leaves the ones before it on grey ticks.
     readMessageIds: pending.map((m) => m.id),
+    inputMessageIds: withWords.map((m) => m.id),
+    inputPendingParts: Object.fromEntries(
+      inTurn.map((m) => [m.id, lateParts(toRenderable(m)).pending]),
+    ),
     userSentAudio: pending.some((m) => m.attachmentTypes.includes("audio")),
     base,
     deps,
@@ -981,21 +1307,81 @@ export async function coalesceAndRunTurn(
       // NOTE: `inTurn`, not `pending`: claiming a member that never reached the model (a voice note
       // awaiting transcription) would close a message the reply never read.
       messageIds: inTurn.map((m) => m.id),
+      silenceUpTo: pending.findLast((m) => !m.isReaction)?.id ?? null,
       initiatedBy: ctx.initiatedBy,
       ...(ctx.onClaimLost ? { onLost: ctx.onClaimLost } : {}),
     },
+  }).catch(async (e: unknown) => {
+    if (answerDelivery === "unconfirmed" && !doubtRecorded())
+      await recordDoubt();
+    // NOTE: a burst whose rows were all closed before the turn has no row to carry the operator's
+    // line, and this run may still end on a retry that never dies: the burst says it instead.
+    if ((await doubtLines()) === 0 && answerDelivery === "unconfirmed")
+      await writeFlowEvent(
+        {
+          tenantId,
+          turnId,
+          source: "inbox",
+          conversationId: loaded.conversationDbId,
+          agentId: loaded.agentId,
+          inboxId: loaded.inboxDbId,
+          threadId,
+          base,
+        },
+        {
+          stage: "delivery",
+          level: "error",
+          status: "error",
+          detail: { outcome: "unconfirmed", messages: pending.length },
+          errorMessage: UNCONFIRMED_BURST_MESSAGE,
+        },
+      ).catch((le: unknown) =>
+        logger.error(
+          "%s: could not write the line of a send it could not confirm (conv=%s): %s",
+          ctx.label,
+          String(conversationId),
+          err(le),
+        ),
+      );
+    // A send it could not confirm went out before the throw (a transfer's closing line on the failure
+    // path): the burst's rows say so, so one the sweep already reported lost is decided rather than
+    // answered again by its queued recovery. Best-effort, never masking the turn's error.
+    if (answerDelivery === "unconfirmed") {
+      await retireCoveredDeliveries({
+        tenantId,
+        instanceId,
+        conversationId,
+        conversationRowId: convDbId,
+        settlement: "unconfirmed",
+        covered: foldedIn,
+        messageIds: pending.map((m) => m.id),
+        base,
+      }).catch((re) => {
+        logger.warn(
+          "%s: could not settle the burst after a send it could not confirm (conv=%s): %s",
+          ctx.label,
+          String(conversationId),
+          err(re),
+        );
+      });
+    }
+    throw e;
   });
+  if (answerDelivery === "unconfirmed" && !doubtRecorded()) await recordDoubt();
+  await doubtLines();
   // NOTE: Every outcome not excluded here consumed the burst (answered or deliberately dropped), so
   // the watermark advances and the next flush cannot re-answer it. The list is by EXCLUSION: a new
   // outcome advances by default. Excluded: `superseded` (the re-armed flush answers the full burst),
   // `stale` (withdrawn with the cleared thread, never answered), `agent-unavailable` (the rolled-back
-  // turn left it in nobody's memory; the caller re-reads the agent), and `thread-busy` and
+  // turn left it in nobody's memory; the caller re-reads the agent), `agent-changed` (the pass over
+  // the inbox owes it, ../conversations/held.ts), and `thread-busy` and
   // `taken-over-unread` (the turn stood down before the invoke, so nothing has seen these messages).
   if (
     outcome !== "superseded" &&
     outcome !== "stale" &&
     outcome !== "thread-busy" &&
     outcome !== "taken-over-unread" &&
+    outcome !== "agent-changed" &&
     outcome !== "agent-unavailable"
   ) {
     await advanceHandledWatermark({
@@ -1023,15 +1409,10 @@ export async function coalesceAndRunTurn(
         instanceId,
         conversationId,
         conversationRowId: convDbId,
-        // "posted" is the only outcome that reached the customer. Every other one here consumed the
-        // burst deliberately — an empty reply, a guardrail going silent, a human taking over
-        // mid-turn — and calling those answered would be the lie the parameter exists to prevent.
-        // `posted-partial` counts as answered for the same reason: part of the reply reached the
-        // customer, so the burst was not merely consumed.
-        settlement:
-          outcome === "posted" || outcome === "posted-partial"
-            ? "answered"
-            : "consumed",
+        // What reached the customer decides (`settlementOf`): a transfer's closing line answers even
+        // when the turn ends taken over, and an empty reply, a silent guardrail or a human taking over
+        // mid-turn consumed the burst deliberately.
+        settlement: settlementOf(answerDelivery),
         // NOTE: Independent of the settlement: a burst answered with nothing is in memory like a
         // posted one. Reported by the runtime, since the outcome word straddles the invoke.
         covered: foldedIn,
@@ -1082,6 +1463,68 @@ export interface FlushDebounceParams {
   signal?: AbortSignal;
 }
 
+// The messages in the range that may be a fixed action's, among those whose delivery is still open.
+// These exits decide before any fetch, so the messages are read only where one of ours can still be
+// tapped and a delivery is open, back to the oldest of those; one the walk never reached stays open.
+async function tapsBelow(params: {
+  tenantId: bigint;
+  instanceId: bigint;
+  conversationId: number;
+  afterMessageId: number | null;
+  upToMessageId: number;
+  base: PrismaClient;
+  makeClient?: RuntimeDeps["makeClient"];
+}): Promise<number[]> {
+  const { tenantId, instanceId, base } = params;
+  const conversation = {
+    chatwootInstanceId: instanceId,
+    chatwootConversationId: params.conversationId,
+  };
+  if (!(await hasOpenDispatch({ tenantId, conversation, base }))) return [];
+  const rows = await runScopedOn(base, sysCtx(tenantId), (db) =>
+    db.chatwootWebhookDelivery.findMany({
+      where: {
+        chatwootInstanceId: instanceId,
+        conversationId: params.conversationId,
+        status: { in: ["PROCESSING", "DEAD"] },
+        inboundMessageId: {
+          lte: params.upToMessageId,
+          ...(params.afterMessageId !== null
+            ? { gt: params.afterMessageId }
+            : {}),
+        },
+      },
+      select: { inboundMessageId: true },
+    }),
+  );
+  const open = rows.flatMap((r) => r.inboundMessageId ?? []);
+  // Infinity with none open, and nothing is read.
+  const lowest = Math.min(...open);
+  const client = await loadChatwootClient(tenantId, instanceId, {
+    base,
+    makeClient: params.makeClient,
+  });
+  const page: ChatwootMessageRow[] = [];
+  let from = params.upToMessageId + 1;
+  for (let reads = 0; reads < CATCH_UP_MAX_READS && from > lowest; reads++) {
+    const older = parseChatwootMessages(
+      await client.getMessages(params.conversationId, { before: from }),
+    );
+    page.push(...older);
+    from = older.reduce((min, m) => Math.min(min, m.id), from);
+    // The start of the conversation: a message not seen by now is gone from Chatwoot.
+    if (older.length === 0) from = lowest;
+  }
+  const taps = await fixedActionTaps({
+    tenantId,
+    conversation,
+    page,
+    initiatedBy: "automatic",
+    base,
+  });
+  return open.filter((id) => taps.has(id) || id < from);
+}
+
 // A gate exit consumed the burst without a turn, and the ledger has to hear it too, or a stranded
 // row below the advanced watermark reports as lost a message the product declined to answer.
 // Best-effort: a miss costs a line in the loss list, never a reply.
@@ -1102,6 +1545,7 @@ async function settleGateExit(params: {
   // change or a decision about the contact. The one thing about the gate this exit is scoped by.
   heldByAnotherBot: boolean;
   base: PrismaClient;
+  makeClient?: RuntimeDeps["makeClient"];
   label: string;
 }): Promise<void> {
   // NOTE: Skipped whole when another bot holds the conversation: Chatwoot fans a message to up to two
@@ -1123,6 +1567,9 @@ async function settleGateExit(params: {
         : {
             afterMessageId: params.afterMessageId,
             upToMessageId: params.upToMessageId,
+            // A fixed action runs whoever holds the conversation and past every gate this flush asks,
+            // so a tap in the range is not what the gate decided about.
+            exceptMessageIds: await tapsBelow(params),
           }),
       base: params.base,
     });
@@ -1422,6 +1869,7 @@ async function ingestObservedBurst(args: {
           text,
           role: "customer",
           sentAt: m.createdAt ?? null,
+          lateParts: lateParts(toRenderable(m)),
           agentId: ctx.agentId,
           compactionEnabled,
           base,
@@ -1560,8 +2008,22 @@ export async function flushDebounceJob(
   if (!parsed || parsed.tenantId !== job.tenantId) return { outcome: "done" };
   const { instanceId, conversationId } = parsed;
   const tenantId = job.tenantId;
+  // The inbox's bot NOW, when it has one: the payload names the one of when the message arrived, and an
+  // inbox that changed agents in between would have this flush judge the conversation as the previous
+  // agent. A conversation still held by a bot of ours that does not answer the inbox is moved first
+  // (../conversations/held.ts), so the burst is answered by the agent that took over instead of being
+  // marked as handled by nobody.
   const agentBotId =
-    typeof job.payload.agentBotId === "number" ? job.payload.agentBotId : null;
+    (await settleHolder({
+      tenantId,
+      instanceId,
+      conversationId,
+      base,
+      makeClient: deps?.makeClient,
+    })) ??
+    (typeof job.payload.agentBotId === "number"
+      ? job.payload.agentBotId
+      : null);
 
   // 1. Scoped read: mirror conv + gate + resolve the agent config (DB only).
   const ctx = await runScopedOn(base, sysCtx(tenantId), async (db) => {
@@ -1799,6 +2261,7 @@ export async function flushDebounceJob(
         upToMessageId: last,
         heldByAnotherBot: ctx.heldByAnotherBot,
         base,
+        makeClient: params.deps?.makeClient,
         label: "debounce flush",
       });
     }
@@ -1971,6 +2434,7 @@ export async function flushDebounceJob(
             instanceId,
             conversationId,
             convDbId: ctx.convDbId,
+            initiatedBy: "automatic",
             selectPending,
             settings: ctx.settings,
             label: "debounce flush",
@@ -2160,6 +2624,7 @@ export async function flushDebounceJob(
         // the TENANT, which holds for whichever route carried the message.
         heldByAnotherBot: false,
         base,
+        makeClient: params.deps?.makeClient,
         label: "debounce flush",
       });
     }
@@ -2223,6 +2688,7 @@ export async function flushDebounceJob(
           // holds for whichever route carried the message, so the wide scope is the honest one.
           heldByAnotherBot: false,
           base,
+          makeClient: params.deps?.makeClient,
           label: "debounce flush",
         });
       }
@@ -2243,6 +2709,25 @@ export async function flushDebounceJob(
       agentBotId,
       base,
     });
+    if (!recheck.ours && recheck.heldByAnotherBot) {
+      // A change of agent during the call: the next run loads the one the inbox has now.
+      const botNow = await settleHolder({
+        tenantId,
+        instanceId,
+        conversationId,
+        base,
+        makeClient: deps?.makeClient,
+      });
+      const now = await conversationStillOurs({
+        tenantId,
+        instanceId,
+        conversationId,
+        agentBotId: botNow,
+        base,
+      });
+      if (botNow !== null && now.ours)
+        return { outcome: "reschedule", runAt: new Date() };
+    }
     if (!recheck.ours) {
       // NOTE: The same exit as the gate on the way in, so it writes the same line: in those seconds
       // Chatwoot can also escalate the conversation out of `pending` with nobody on it.
@@ -2287,6 +2772,7 @@ export async function flushDebounceJob(
           upToMessageId: last,
           heldByAnotherBot: recheck.heldByAnotherBot,
           base,
+          makeClient: params.deps?.makeClient,
           label: "debounce flush",
         });
       }
@@ -2337,6 +2823,9 @@ export async function flushDebounceJob(
   const deferringSince =
     readDeferringSince(job.payload) ?? readBurstStart(job.payload) ?? nowMs;
   const pastDeferralCeiling = nowMs >= deferringSince + DEFER_CEILING_MS;
+  // The media wait counts from the flush that first found a file on its way, on its own stamp: the
+  // debounce window and the time spent waiting for a busy thread are not time spent waiting for it.
+  const mediaSince = readMediaWaitSince(job.payload) ?? nowMs;
   if (
     isTurnInFlight(graphThreadId) ||
     isFlushHeld(graphThreadId) ||
@@ -2352,6 +2841,7 @@ export async function flushDebounceJob(
       // eventually dead-letter). Stamped under the arm lock, not as a `payloadPatch`, whose CAS fails
       // once a message re-armed the row to PENDING. See `stampDeferral`.
       await stampDeferral({
+        job,
         tenantId,
         threadId,
         since: deferringSince,
@@ -2418,6 +2908,7 @@ export async function flushDebounceJob(
         },
         signal: params.signal,
         afterThrow: jobRetriesAfterFailure(job) ? "retry" : "dead_letter",
+        job: { id: job.id, lastMessageId: readLastMessageId(job.payload) },
         tenantId,
         instanceId,
         conversationId,
@@ -2451,6 +2942,16 @@ export async function flushDebounceJob(
         // NOTE: Some transports attach the file after creating the message: the arrival pass saw
         // nothing to read, and this is the last read before the turn renders the file as unread.
         fillMissingMedia: "untried",
+        mediaWaitUntil: mediaSince + MEDIA_DEFER_CEILING_MS,
+        mediaOnlyBurst: readMediaOnly(job.payload),
+        // NOTE: The arm time too: a job armed for a file and not yet flushed has no wait stamp.
+        mediaMarksLost:
+          Math.min(
+            mediaSince,
+            readLiveSince(job.payload) ??
+              readBurstStart(job.payload) ??
+              mediaSince,
+          ) < mediaAnnotationsBornAt(),
         managedBotId: ctx.loaded.agentBotId,
         whatsappProvider: ctx.loaded.whatsappProvider,
         onClaimLost: (reason) => {
@@ -2485,10 +2986,57 @@ export async function flushDebounceJob(
         base,
       });
     }
+    // The media wait's stamp outlives every exit that leaves the same messages owed (a throw
+    // above, a busy thread, a superseded turn), so a retry keeps the deadline, and goes once the burst
+    // is settled.
+    const clearMediaWait = async () => {
+      if (readMediaWaitSince(job.payload) === null) return;
+      await clearDeferral({
+        tenantId,
+        threadId,
+        field: "mediaWaitSince",
+        job,
+        base,
+      }).catch((e) =>
+        logger.warn(
+          "debounce flush: could not clear the media wait stamp on thread %s: %s",
+          graphThreadId,
+          err(e),
+        ),
+      );
+    };
+    if (
+      outcome !== "media-pending" &&
+      outcome !== "thread-busy" &&
+      outcome !== "superseded" &&
+      outcome !== "agent-unavailable"
+    )
+      await clearMediaWait();
+    // NOTE: A file of the burst is still being written to storage. Nothing was claimed or invoked; the
+    // stamp carries the burst's start across re-arms, so the media ceiling holds.
+    if (outcome === "media-pending") {
+      const retryAt = new Date(
+        Math.min(
+          Date.now() + MEDIA_DEFER_MS,
+          mediaSince + MEDIA_DEFER_CEILING_MS,
+        ),
+      );
+      await stampDeferral({
+        job,
+        tenantId,
+        threadId,
+        since: mediaSince,
+        field: "mediaWaitSince",
+        retryAt,
+        base,
+      });
+      return { outcome: "reschedule", runAt: retryAt };
+    }
     // NOTE: Nothing was written and the burst is still owed: another invoke held the thread at claim
     // time. Deferred like the busy thread above, with the stamp keeping the ceiling honest.
     if (outcome === "thread-busy") {
       await stampDeferral({
+        job,
         tenantId,
         threadId,
         since: deferringSince,
@@ -2503,12 +3051,16 @@ export async function flushDebounceJob(
     // memory: an observer's ingestion marks it once it has it; a switched-off agent's burst waits.
     if (outcome === "agent-unavailable") {
       retryFlushOnFailedHandOver(await handOverIfObserving(), conversationId);
+      // NOTE: Only past a hand-over that did not throw: the burst is settled, and a later one on this
+      // thread must not inherit its deadline.
+      await clearMediaWait();
     }
     // NOTE: A partial claim conflict is the one refusal with nothing coming after it: the unclaimed
     // members have no flush armed. Rescheduled, the next selection drops the taken message and
     // claims the rest; the deferral stamp keeps the ceiling honest.
     if (claimLostPartial) {
       await stampDeferral({
+        job,
         tenantId,
         threadId,
         since: deferringSince,
@@ -2569,6 +3121,10 @@ function debounceFlushHandler(
 // retry is coming and the customer is waiting on nobody. This is the only place on this path where
 // that can be said: the handler's catch runs on attempt 1 too, and cannot know whether another
 // attempt exists.
+// What the operator reads where a flush's reply may have landed.
+const UNCONFIRMED_BURST_MESSAGE =
+  "The reply to the customer's message may have landed: Chatwoot refused the send and could not be read back. Check the conversation before answering again.";
+
 export async function announceDeadDebounceFlush(
   job: ClaimedJob,
   error: string,
@@ -2579,7 +3135,37 @@ export async function announceDeadDebounceFlush(
   if (!threadId) return;
   const parsed = parseThreadId(threadId);
   if (!parsed || parsed.tenantId !== job.tenantId) return;
-  await writeUnansweredLine(job, threadId, parsed, base);
+  await announceDeath(job, threadId, parsed, error, base);
+}
+
+// The death, read from the job as its runs left it. A run that sent a reply it could not confirm
+// recorded it there: the reply may have landed, so the line says to check the conversation and nothing
+// is handed over for a second answer. A job that cannot be read announces nothing.
+async function announceDeath(
+  job: ClaimedJob,
+  threadId: string,
+  parsed: { instanceId: bigint; conversationId: number },
+  error: string,
+  base: PrismaClient,
+): Promise<void> {
+  const row = await runScopedOn(base, sysCtx(job.tenantId), (db) =>
+    db.schedulerJob.findUnique({
+      where: { id: job.id },
+      select: { status: true, attempts: true, payload: true },
+    }),
+  ).catch((e: unknown) => {
+    logger.error(
+      "debounce flush: its job could not be read, so its death is not announced (thread=%s): %s",
+      threadId,
+      err(e),
+    );
+    return undefined;
+  });
+  if (row === undefined) return;
+  const doubtful = readSendUnconfirmed(row?.payload);
+  if (row?.status === "DEAD")
+    await writeDeathLine(job, threadId, parsed, base, row.attempts, doubtful);
+  if (doubtful) return;
   await announceFailedTurn({
     tenantId: job.tenantId,
     instanceId: parsed.instanceId,
@@ -2589,13 +3175,13 @@ export async function announceDeadDebounceFlush(
     // that is coming — announcing over it is what would make an operator take over and close the
     // gate that queued flush depends on.
     assess: async () => {
-      const row = await runScopedOn(base, sysCtx(job.tenantId), (db) =>
+      const now = await runScopedOn(base, sysCtx(job.tenantId), (db) =>
         db.schedulerJob.findUnique({
           where: { id: job.id },
           select: { status: true },
         }),
       );
-      return { path: "job", deadLettered: row?.status === "DEAD" };
+      return { path: "job", deadLettered: now?.status === "DEAD" };
     },
     // The burst's newest message: one mirrored past it is a newer delivery still on its way to
     // re-arming this row, with no turn claim yet for the fence to see.
@@ -2606,39 +3192,34 @@ export async function announceDeadDebounceFlush(
 }
 
 // The outcome line the runs' own `generate` lines left to the death: each of them was `info`, because
-// a run with another one behind it had not lost the customer yet. This is the one that alerts. Read
-// against the row, like the note, so a burst re-armed by a new message (a turn that is coming) is not
-// reported as lost. Best-effort: a failed read or write costs the line, never the note.
-async function writeUnansweredLine(
+// a run with another one behind it had not lost the customer yet. This is the one that alerts, and it
+// says `unconfirmed` where a run's reply may have landed. Best-effort: a failed write costs the line,
+// never the note.
+async function writeDeathLine(
   job: ClaimedJob,
   threadId: string,
   parsed: { instanceId: bigint; conversationId: number },
   base: PrismaClient,
+  runs: number,
+  doubtful: boolean,
 ): Promise<void> {
   try {
-    const [row, conv] = await runScopedOn(base, sysCtx(job.tenantId), (db) =>
-      Promise.all([
-        db.schedulerJob.findUnique({
-          where: { id: job.id },
-          select: { status: true, attempts: true },
-        }),
-        db.conversation.findUnique({
-          where: {
-            tenantId_chatwootInstanceId_chatwootConversationId: {
-              tenantId: job.tenantId,
-              chatwootInstanceId: parsed.instanceId,
-              chatwootConversationId: parsed.conversationId,
-            },
+    const conv = await runScopedOn(base, sysCtx(job.tenantId), (db) =>
+      db.conversation.findUnique({
+        where: {
+          tenantId_chatwootInstanceId_chatwootConversationId: {
+            tenantId: job.tenantId,
+            chatwootInstanceId: parsed.instanceId,
+            chatwootConversationId: parsed.conversationId,
           },
-          select: {
-            id: true,
-            inboxId: true,
-            inbox: { select: { agentId: true } },
-          },
-        }),
-      ]),
+        },
+        select: {
+          id: true,
+          inboxId: true,
+          inbox: { select: { agentId: true } },
+        },
+      }),
     );
-    if (row?.status !== "DEAD") return;
     await writeFlowEvent(
       {
         tenantId: job.tenantId,
@@ -2654,13 +3235,15 @@ async function writeUnansweredLine(
         stage: "generate",
         level: "error",
         status: "error",
-        detail: { outcome: "unanswered", runs: row.attempts },
-        errorMessage: `The customer's message went unanswered: the turn failed on all ${row.attempts} runs.`,
+        detail: { outcome: doubtful ? "unconfirmed" : "unanswered", runs },
+        errorMessage: doubtful
+          ? UNCONFIRMED_BURST_MESSAGE
+          : `The customer's message went unanswered: the turn failed on all ${runs} runs.`,
       },
     );
   } catch (e) {
     logger.warn(
-      "debounce flush: could not write the unanswered line (thread=%s): %s",
+      "debounce flush: could not write the death line (thread=%s): %s",
       threadId,
       err(e),
     );

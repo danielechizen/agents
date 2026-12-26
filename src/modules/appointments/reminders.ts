@@ -12,6 +12,7 @@ import { assertSafeOutboundUrl } from "@/lib/ssrf";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   loadAppointmentContext,
+  localStart,
   parseStartMs,
 } from "@/modules/appointments/context";
 import {
@@ -114,6 +115,8 @@ export interface ScheduleAppointmentRemindersArgs {
   // directly in Google Calendar goes stale until the next reschedule re-arms.
   summary?: string | null;
   calendarLabel?: string | null;
+  // Read back by the reminder turn (ReminderNudgeArgs.sensitive). Absent on every other row.
+  sensitive?: boolean;
   base?: PrismaClient;
   now?: Date;
 }
@@ -152,6 +155,7 @@ export async function enqueueAppointmentReminders(
         askConfirmation: args.askConfirmationOnLast,
         summary: args.summary ?? null,
         calendarLabel: args.calendarLabel ?? null,
+        ...(args.sensitive ? { sensitive: true } : {}),
       },
       base: args.base,
     });
@@ -170,6 +174,8 @@ export interface AppointmentBookedArgs {
   calendarId?: string | null;
   calendarLabel?: string | null;
   credentialRef?: string | null;
+  // The tool that declared the booking is sensitive (docs/logs.md): its reminders carry the mark.
+  sensitive?: boolean;
   // The reminder POLICY, or null for "arm nothing". Null is an ordinary answer, not an error: an
   // integration with reminders switched off books real appointments.
   reminders: {
@@ -273,6 +279,7 @@ export async function appointmentBooked(
             askConfirmationOnLast: args.reminders.askConfirmationOnLast,
             summary: args.summary,
             calendarLabel: args.calendarLabel,
+            ...(args.sensitive ? { sensitive: true } : {}),
             base: args.base,
             now: args.now,
           },
@@ -427,6 +434,9 @@ export interface ReminderNudgeArgs {
   // Null for a booking with no Google calendar behind it: the ref is then omitted rather than
   // carrying "primary", the same rule the context block follows.
   calendarId: string | null;
+  // Decided when the booking was made, by the tool that declared it: the reminder turn hands the
+  // model the event id, the summary and the start, and its directive is marked like the call was.
+  sensitive?: boolean;
   // The clock at SEND time, injected. Required so a caller cannot silently drop the temporal
   // grounding from the reminder.
   now: Date;
@@ -543,6 +553,7 @@ export function reminderNudge(a: ReminderNudgeArgs): AgentNudge {
   return {
     source: "appointment_reminder",
     kind: "reminder",
+    ...(a.sensitive ? { sensitive: true } : {}),
     template: {
       kind: "appointment_reminder",
       offsetHours: a.offsetHours,
@@ -636,12 +647,17 @@ async function fetchEventStatus(
 // retry through and the sentence the customer reads must not come from different clocks, or a
 // reminder allowed because the calendar now says 3pm goes out announcing the 10am it replaced.
 // The live answer wins whenever the lookup gave one (an event edited directly in Google moves
-// without a re-arm); otherwise the armed snapshot decides.
+// without a re-arm); otherwise the armed snapshot decides. So does it when both name the same instant:
+// the snapshot is spelled in local time, and Google spells the same start in the calendar's own zone.
 export function authoritativeReminderStart(
   live: { startISO: string | null } | undefined,
   snapshotStartISO: string,
 ): string {
-  return live?.startISO ?? snapshotStartISO;
+  const liveStart = live?.startISO;
+  if (!liveStart) return snapshotStartISO;
+  return parseStartMs(liveStart) === parseStartMs(snapshotStartISO)
+    ? snapshotStartISO
+    : liveStart;
 }
 
 // Has the appointment this reminder announces already begun? A reminder that arrives after the
@@ -757,6 +773,26 @@ export async function appointmentReminderHandler(
   // ran before a network call long enough for the reset to land inside it.
   if (await retired()) return { outcome: "done" };
 
+  const nudgeStartingAt = (start: string): AgentNudge =>
+    reminderNudge({
+      isLast,
+      askConfirmation,
+      offsetHours:
+        typeof p.offsetHours === "number" ? p.offsetHours : undefined,
+      calendarLabel:
+        typeof p.calendarLabel === "string" ? p.calendarLabel : null,
+      canOperate: credentialRef !== null,
+      provider,
+      summary,
+      startISO: start,
+      // NOTE: The clock HERE, not the armed offset: only the send time knows how far it actually is.
+      now: new Date(nowMs()),
+      eventId,
+      calendarId,
+      sensitive: p.sensitive === true,
+    });
+  // The same value the start check just used, for the reason its header gives.
+  const start = authoritativeReminderStart(live, startISO);
   const outcome = await runAgentNudge({
     signal: ctx?.signal,
     runKey: `job:${job.id}`,
@@ -771,23 +807,8 @@ export async function appointmentReminderHandler(
     stillWanted: async ({ strict }) =>
       !(await (strict ? retiredStrict() : retired())) &&
       !reminderAlreadyStarted(live, startISO, nowMs()),
-    nudge: reminderNudge({
-      isLast,
-      askConfirmation,
-      offsetHours:
-        typeof p.offsetHours === "number" ? p.offsetHours : undefined,
-      calendarLabel:
-        typeof p.calendarLabel === "string" ? p.calendarLabel : null,
-      canOperate: credentialRef !== null,
-      provider,
-      summary,
-      // NOTE: The same value the start check just used, for the reason its header gives.
-      startISO: authoritativeReminderStart(live, startISO),
-      // NOTE: The clock HERE, not the armed offset: only the send time knows how far it actually is.
-      now: new Date(nowMs()),
-      eventId,
-      calendarId,
-    }),
+    nudge: nudgeStartingAt(start),
+    nudgeIn: (timezone) => nudgeStartingAt(localStart(start, timezone)),
     base,
     deps,
   });

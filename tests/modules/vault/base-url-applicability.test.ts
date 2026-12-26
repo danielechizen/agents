@@ -13,6 +13,8 @@ import {
   getSecretType,
   getSecretTypeFields,
   SECRET_TYPE_IDS,
+  secretTypeGrant,
+  secretTypeHasOperatorFields,
   secretTypeIsManagedBlob,
   secretTypeNeedsParamName,
   secretTypeRefusesBaseUrl,
@@ -26,6 +28,7 @@ import {
   tryResolveApiKeyEntry,
   tryResolveVaultEntry,
   updateVaultEntry,
+  validateBaseUrl,
 } from "@/modules/vault/service";
 import { dbProbeFailed } from "@/tests/db-gate";
 import { codeOnly } from "@/tests/utils/source-text";
@@ -87,6 +90,8 @@ const refusal = async (run: () => Promise<unknown>): Promise<AppError> => {
 // wrong never reaches the rule, and the test would pass on the wrong refusal.
 const validValue = (kind: string): string | Record<string, string> => {
   if (secretTypeIsManagedBlob(kind)) return {};
+  // Operator-defined fields: any name a placeholder can carry.
+  if (secretTypeHasOperatorFields(kind)) return { api_token: "abc123TOKEN" };
   const fields = getSecretTypeFields(kind);
   if (fields) return Object.fromEntries(fields.map((f) => [f.key, "abc123"]));
   return "abc123TOKEN";
@@ -104,9 +109,11 @@ describe("nothing reads a base URL past the gate", () => {
   // that a NEW reader has to be looked at rather than silently join either side.
   const SELECTS = /baseUrl:\s*true/g;
   const LEDGER: Record<string, "gated" | "raw by design"> = {
-    "src/api/v1/oauth-mcp.controller.ts": "gated",
+    "src/modules/vault/mcp-oauth.ts": "gated",
     "src/graph/tools/assemble.ts": "gated",
     "src/modules/tool-definitions/test-run.ts": "gated",
+    // The export, of the kinds that obtain their own token alone, which all take one.
+    "src/modules/agents/transfer.ts": "raw by design",
     // The four resolvers, the audit projection (the row as it was), `listVaultInfos` (the row as the
     // console shows it) and `readVaultRefFacts` (which hands the tool writer the stored value on
     // purpose — the wiring warning judges what the ROW says, and its own gate is the resolve).
@@ -134,6 +141,8 @@ describe("nothing reads a base URL past the gate", () => {
     string,
     "gated" | "via the hook" | "raw by design"
   > = {
+    // Edits the row itself, and compares what is on screen with what is stored.
+    "src/client/components/CredentialForm.tsx": "raw by design",
     // Displays what the picker holds, and hands the raw value to the credential form, which edits
     // the row itself.
     "src/client/components/CredentialPicker.tsx": "raw by design",
@@ -166,9 +175,11 @@ describe("the catalog is the rule", () => {
     const takes = SECRET_TYPE_IDS.filter(secretTypeSupportsBaseUrl);
     expect(takes).toEqual([
       "generic",
+      "multi_field",
       "bearer_token",
       "header",
       "basic_auth",
+      "oauth_client_credentials",
       "query",
       "openai_compatible",
       "typesafe",
@@ -240,6 +251,9 @@ describe.skipIf(!dbUp)("vault: a base URL the kind cannot use", () => {
         kind,
         baseUrl: ELSEWHERE,
         paramName: validParamName(kind),
+        oauth: secretTypeGrant(kind)
+          ? { tokenUrl: "https://203.0.113.20/token" }
+          : undefined,
       };
       if (!takes) {
         const e = await refusal(() =>
@@ -273,6 +287,15 @@ describe.skipIf(!dbUp)("vault: a base URL the kind cannot use", () => {
       expect(row?.baseUrl).toBe(ELSEWHERE);
     });
   }
+
+  test("an address that reads the data of a message is refused", () => {
+    expect(() =>
+      validateBaseUrl("https://api.example.com/{{proactive.id}}"),
+    ).toThrow("{{proactive.<field>}}");
+    expect(validateBaseUrl("https://api.example.com/{{account_id}}")).toBe(
+      "https://api.example.com/{{account_id}}",
+    );
+  });
 
   test("the redirect the issue describes is refused, and the kind that exists for it is not", async () => {
     // The sharpest case: an `openai` credential carrying a base URL the console never shows.

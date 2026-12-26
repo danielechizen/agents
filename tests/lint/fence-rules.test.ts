@@ -51,12 +51,15 @@ const RULES = {
   drain: "A scheduler drain without",
   bareTenant: "not its bare id",
   vault: "Write vault entries through",
+  toolRename: "Rename a custom tool through renameCustomTool",
   secretRef: "Only the owning service writes",
   staleness: "makes the check a tautology",
   marker: "Write an audit marker through",
   dynamicImport: "A dynamic import in the console goes through",
   chartImport: "Import charts only from a chart module",
   viewerCookie: "Only the dashboard viewer's controller and module read",
+  chatwootTargets:
+    "Read the Chatwoot agents and teams through useChatwootTargets",
   unusedWaiver: "Suppression comment has no effect",
 } as const;
 type Rule = keyof typeof RULES;
@@ -126,6 +129,13 @@ const PROBES: Record<string, string> = {
     'declare const cookie: Record<string, { value?: string }>;\ndeclare const VIEWER_COOKIE: string;\nexport const a = cookie.fazerai_dashboard_viewer;\nexport const b = cookie["fazerai_dashboard_viewer"]?.value;\nexport const c = cookie[VIEWER_COOKIE]?.value;\n',
   [P("viewer-cookie-other.ts")]:
     'declare const cookie: Record<string, { value?: string }>;\nexport const a = cookie.fazerai_auth_token?.value;\nexport const b = "dashboard viewer";\n',
+
+  // one-chatwoot-targets-reader
+  [P("chatwoot-targets-read.ts")]:
+    'declare const api: any;\nexport const a = api.api.v1.chatwoot["agents-teams"];\nexport const b = `/api/v1/chatwoot/agents-teams/$' +
+    "{String(1)}`.length;\n",
+  [P("chatwoot-targets-other.ts")]:
+    'declare const api: any;\nexport const a = api.api.v1.chatwoot.labels;\nexport const b = "agents and teams";\n',
 
   // require-textarea-cap, require-highlighted-cap
   [P("textarea-uncapped.tsx")]:
@@ -252,6 +262,8 @@ const PROBES: Record<string, string> = {
   // require-tenant-on-scheduler-drain
   [P("drain.ts")]:
     `${ANY}await runSchedulerTick(db, { staleMs: 5, batchSize: 20 });\nawait runSchedulerTick(db, { batchSize: f(g(1)), tenantId: x });\nawait claimDueJobs(50, db, new Date(), x.tenantId);\n`,
+  [P("drain-held.ts")]:
+    `${ANY}await claimDueHeldJobs(1, 1, db);\nawait runHeldTick(db, { slots: 1, perTenant: 1, staleMs: 5 });\nawait claimDueHeldJobs(1, 1, db, new Date(), x.tenantId);\nawait runHeldTick(db, { slots: 1, perTenant: 1, staleMs: 5, tenantId: x });\n`,
   [P("drain-mention.ts")]:
     `${ANY}// runSchedulerTick(db, { batchSize: 20 }) would be unfenced here.\nexport const sample = "runSchedulerTick(db, { batchSize: 20 })";\nawait runSchedulerTick(db, { batchSize: 20, tenantId: x });\n`,
 
@@ -268,6 +280,14 @@ const PROBES: Record<string, string> = {
     `${ANY}await db.vaultEntry.create({ data: x });\nawait db.vaultEntry.upsert(x);\n`,
   [P("vault-read.ts")]:
     `${ANY}await db.vaultEntry.findMany({ where: x });\nawait db.vaultEntry.createManyAndReturn({ data: x });\n`,
+
+  // no-tool-rename-outside-owner
+  [P("tool-rename-write.ts")]:
+    `${ANY}await db.toolDefinition.update({ where: x, data: { name: w } });\nawait db.codeToolDefinition.updateMany({ where: x, data: { label: w, name } });\nawait x.db.toolDefinition.upsert({ where: x, create: x, update: { name: w } });\n`,
+  [P("tool-rename-type.ts")]:
+    "import type { Prisma } from 'x';\nexport const a: Prisma.ToolDefinitionUpdateInput = {};\nexport const b: Prisma.CodeToolDefinitionUncheckedUpdateInput = {};\n",
+  [P("tool-rename-innocent.ts")]:
+    `${ANY}await db.toolDefinition.update({ where: { name: x }, data: { label: w }, select: { name: true } });\nawait db.toolDefinition.findMany({ where: { name: x } });\nawait db.toolDefinition.create({ data: { name: x } });\n`,
 
   // no-secret-ref-write-outside-owner
   [P("secret-ref-webhook.ts")]:
@@ -301,6 +321,7 @@ const OWNERS = [
   `${SRC}/modules/chatwoot/gate-close.ts`,
   `${SRC}/modules/scheduler/service.ts`,
   `${SRC}/modules/vault/service.ts`,
+  `${SRC}/modules/tool-definitions/rename.ts`,
   `${SRC}/modules/webhooks/outbound/subscriptions.ts`,
   `${SRC}/modules/flowlog/channels.ts`,
   `${SRC}/graph/tools/native.ts`,
@@ -317,6 +338,7 @@ const OWNERS = [
 const PLUGIN: Partial<Record<Rule, string>> = {
   schedulerRow: "no-scheduler-row-outside-service.grit",
   vault: "no-vault-entry-write-outside-service.grit",
+  toolRename: "no-tool-rename-outside-owner.grit",
   secretRef: "no-secret-ref-write-outside-owner.grit",
   marker: "no-raw-audit-marker.grit",
   verify: "no-verify-password-outside-login.grit",
@@ -328,6 +350,7 @@ const PLUGIN: Partial<Record<Rule, string>> = {
 const EXEMPTED: Array<[string, Rule]> = [
   [`${SRC}/modules/scheduler/service.ts`, "schedulerRow"],
   [`${SRC}/modules/vault/service.ts`, "vault"],
+  [`${SRC}/modules/tool-definitions/rename.ts`, "toolRename"],
   [`${SRC}/modules/webhooks/outbound/subscriptions.ts`, "secretRef"],
   [`${SRC}/modules/flowlog/channels.ts`, "secretRef"],
   [`${SRC}/graph/tools/native.ts`, "marker"],
@@ -464,6 +487,8 @@ describe("each fence refuses its shape and nothing else", () => {
     ["chart-lazy.tsx", {}],
     ["viewer-cookie-read.ts", { viewerCookie: 2 }],
     ["viewer-cookie-other.ts", {}],
+    ["chatwoot-targets-read.ts", { chatwootTargets: 2 }],
+    ["chatwoot-targets-other.ts", {}],
     ["textarea-uncapped.tsx", { textarea: 1 }],
     ["textarea-capped.tsx", {}],
     ["textarea-waived.tsx", {}],
@@ -514,12 +539,16 @@ describe("each fence refuses its shape and nothing else", () => {
     ["scheduler-insert-sql.ts", { schedulerRow: 1 }],
     ["scheduler-innocent.ts", {}],
     ["drain.ts", { drain: 1 }],
+    ["drain-held.ts", { drain: 2 }],
     ["drain-mention.ts", {}],
     ["bare-tenant-helper.ts", { bareTenant: 1 }],
     ["bare-tenant-inline.ts", { bareTenant: 1 }],
     ["bare-tenant-context.ts", {}],
     ["vault-write.ts", { vault: 2 }],
     ["vault-read.ts", {}],
+    ["tool-rename-write.ts", { toolRename: 3 }],
+    ["tool-rename-type.ts", { toolRename: 2 }],
+    ["tool-rename-innocent.ts", {}],
     ["secret-ref-webhook.ts", { secretRef: 1 }],
     ["secret-ref-alert.ts", { secretRef: 1 }],
     ["secret-ref-read.ts", {}],

@@ -14,12 +14,14 @@ import { isTestSilenced } from "@/modules/agents/test-mode";
 import { episodeTestActivatedAt } from "@/modules/channel-redirect/episode";
 import { readChannelRedirectConfig } from "@/modules/channel-redirect/service";
 import { emitFlowEvent, type FlowContext } from "@/modules/flowlog/service";
+import { PROACTIVE_SEND_ID_PREFIX } from "@/modules/proactive-messages/definition";
 import { type ClaimedJob, enqueueJob } from "@/modules/scheduler/service";
 import { type JobResult, registerJobHandler } from "@/modules/scheduler/worker";
 import { proactiveSendMode } from "@/modules/service-window/service";
 import { attachSignature, signatureFor } from "@/modules/signature/service";
 import { mediaAnnotationFor } from "./annotations";
 import { replyKeyOf } from "./constants";
+import { channelErrorCode } from "./error-code";
 import { type LoadChatwootClientDeps, loadChatwootClient } from "./instance";
 import { literalForChatwoot } from "./liquid";
 import { chatwootMessageListLength, parseChatwootMessages } from "./messages";
@@ -115,6 +117,26 @@ function isReplacement(sendId: string): boolean {
   );
 }
 
+const REPLACED_MESSAGE_ID = new RegExp(
+  `(?:^|:)(?:${MEDIA_FALLBACK_SEND_ID}|${RESEND_SEND_ID})(\\d+)$`,
+);
+
+// The refused message a resend of ours replaces, read off the send id `replacementSendId` gave it.
+// Null for every other send, so the console can link a resend to the reply it stands in for.
+export function replacedMessageId(sendId: string | null): number | null {
+  if (!sendId) return null;
+  const id = Number(REPLACED_MESSAGE_ID.exec(sendId)?.[1]);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+// What `handleChannelFailure` did about a refusal, as its `channel_error` line records it.
+export type ChannelFailureAction =
+  | "text_fallback"
+  | "resend"
+  | "not_resent"
+  | "no_text"
+  | "none";
+
 export interface ChannelFailure {
   messageId: number;
   conversationId: number;
@@ -133,6 +155,9 @@ export interface ChannelFailure {
   rendered: boolean;
   // The failed message was itself a resend of ours, so it is not resent again.
   wasResend: boolean;
+  // A proactive message's template, which is never sent again as text, whether or not its dispatch
+  // could be read.
+  template: boolean;
   // The key the failed message's reply shares with its other messages, when it carries one: those are
   // the rest of the same reply, not a newer one.
   replyKey: string | null;
@@ -145,11 +170,6 @@ function classify(code: string | null): ChannelFailureClass {
   if (ACCOUNT_ERROR_CODES.has(code)) return "account";
   if (RATE_LIMIT_ERROR_CODES.has(code)) return "rate_limit";
   return "unknown";
-}
-
-export function channelErrorCode(externalError: string): string | null {
-  const m = externalError.match(/^\s*(?:\(#(\d+)\)|(\d+)\b)/);
-  return m?.[1] ?? m?.[2] ?? null;
 }
 
 // Whether a refusal on this message gets a resend armed for it, once its webhook arrives: the same
@@ -166,7 +186,8 @@ export function resendExpected(
     hasText &&
     kind !== "delivery" &&
     kind !== "account" &&
-    !isReplacement(sendId ?? "")
+    !isReplacement(sendId ?? "") &&
+    !sendId?.startsWith(PROACTIVE_SEND_ID_PREFIX)
   );
 }
 
@@ -209,6 +230,7 @@ export function channelFailureOf(
     byOperator: m.replyByOperator === true,
     rendered: spoken === null && content !== null,
     wasResend: isReplacement(sendId),
+    template: sendId.startsWith(PROACTIVE_SEND_ID_PREFIX),
     replyKey: replyKeyOf(m.sendId),
   };
 }
@@ -292,11 +314,12 @@ export async function handleChannelFailure(params: {
             params.base,
           ),
         };
-  // What the class asks for: the media text now, a resend after its delay, or nothing for a wall.
+  // What the class asks for: the media text now, a resend after its delay, or nothing for a wall or a
+  // template.
   const wants: { mode: "media" | "resend"; delayMs: number } | null =
-    f.kind === "media"
+    f.kind === "media" && !f.template
       ? { mode: "media", delayMs: 0 }
-      : f.kind === "delivery" || f.kind === "account"
+      : f.kind === "delivery" || f.kind === "account" || f.template
         ? null
         : {
             mode: "resend",
@@ -305,8 +328,7 @@ export async function handleChannelFailure(params: {
                 ? RATE_LIMITED_RESEND_DELAY_MS
                 : RESEND_DELAY_MS,
           };
-  let action: "text_fallback" | "resend" | "not_resent" | "no_text" | "none" =
-    "none";
+  let action: ChannelFailureAction = "none";
   if (wants !== null) {
     if (f.wasResend) {
       // NOTE: the second refusal of the same reply: the channel has had two chances at it, and a

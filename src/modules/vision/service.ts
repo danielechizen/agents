@@ -11,7 +11,10 @@ import {
   rememberFileRead,
   stashMediaAnnotation,
 } from "@/modules/chatwoot/annotations";
-import type { ChatwootClient } from "@/modules/chatwoot/client";
+import {
+  ChatwootApiError,
+  type ChatwootClient,
+} from "@/modules/chatwoot/client";
 import { loadChatwootClient } from "@/modules/chatwoot/instance";
 import {
   emitFlowEvent,
@@ -32,6 +35,7 @@ import {
 import { readImageDimensions } from "./convert/dimensions";
 import { isDecorativeImage } from "./decorative";
 import { visionAcceptsDocuments } from "./document-support";
+import { playgroundEndUserId, visionEndUserId } from "./end-user";
 import {
   imageLimitsFor,
   normalizeMediaType,
@@ -39,6 +43,7 @@ import {
 } from "./media-conversion";
 import {
   getVisionProvider,
+  sendsEndUserId,
   type VisionKind,
   type VisionProvider,
   type VisionRequest,
@@ -280,6 +285,8 @@ export interface ExtractInboundParams {
   stashAnnotation?: boolean;
   // The caller's deadline, handed to the provider attempts.
   signal?: AbortSignal;
+  // Bounds the download's retries only (`AttachmentDownloadOptions.retryUntil`), never the provider.
+  downloadRetryUntil?: number;
   // The ledger step the call is billed under: an agent's reading by default, the occurrence
   // monitor's when it reads again what upstream Chatwoot no longer holds.
   usageNode?: Extract<UsageNode, "vision" | "occurrence_vision">;
@@ -580,14 +587,25 @@ async function extractInboundOnce(
   // instead of letting it vanish, and absorb Chatwoot's write race on a freshly-posted attachment.
   let bytes: ArrayBuffer;
   let contentType: string | null;
+  let missing = false;
   try {
     // A body image was stored by the mailbox before the message existed: its 404 will not heal, and
     // retrying it would multiply whatever a crafted body asks for.
     ({ bytes, contentType } = await client.downloadAttachment(params.dataUrl, {
       retryOnMissing: !params.bodyImage,
       signal: params.signal,
+      retryUntil: params.downloadRetryUntil,
+      onMissing: () => {
+        missing = true;
+      },
     }));
-  } catch (err) {
+  } catch (caught) {
+    // A retry cut short with no answer (a timeout, an abort) leaves the storage's last answer standing:
+    // the file is still on its way, not unreadable.
+    const err =
+      missing && !(caught instanceof ChatwootApiError)
+        ? new ChatwootApiError(404, "GET attachment")
+        : caught;
     if (params.flow) {
       emitFlowEvent(params.flow, {
         stage: "vision",
@@ -595,7 +613,7 @@ async function extractInboundOnce(
         status: "error",
         provider: cfg.provider,
         detail: { step: "download" },
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorMessage: caught instanceof Error ? caught.message : String(caught),
       });
     }
     throw err;
@@ -644,6 +662,16 @@ async function extractInboundOnce(
     return skip("spend_ceiling");
   }
 
+  // Looked up only for an endpoint that takes the id: each read holds a transaction for it, and a
+  // message reads up to eight files at once.
+  const endUserId = sendsEndUserId(cfg.provider, entry.baseUrl ?? cfg.baseURL)
+    ? await visionEndUserId({
+        tenantId: params.tenantId,
+        instanceId: params.instanceId,
+        conversationId: params.conversationId,
+        base,
+      })
+    : null;
   let extracted: VisionResult;
   const readStartedAt = performance.now();
   try {
@@ -667,6 +695,7 @@ async function extractInboundOnce(
         fetchImpl: params.deps?.fetchImpl ?? fetch,
         maxOutputTokens: cfg.maxOutputTokens,
         reasoningEffort: cfg.reasoningEffort,
+        endUserId,
       },
     });
   } catch (e) {
@@ -888,6 +917,7 @@ export async function extractPlaygroundFile(
         fetchImpl: params.deps?.fetchImpl ?? fetch,
         maxOutputTokens: cfg.maxOutputTokens,
         reasoningEffort: cfg.reasoningEffort,
+        endUserId: playgroundEndUserId(params.ctx.tenantId as bigint),
       },
     });
     if (params.flow && extracted.usage) {

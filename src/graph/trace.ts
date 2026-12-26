@@ -92,6 +92,12 @@ export function traceGuardrail(r: GuardrailReport): TraceGuardrail {
     ...(r.action ? { action: r.action } : {}),
     ...(r.held ? { held: true as const } : {}),
     ...(r.check ? { check: r.check } : {}),
+    ...(r.step ? { step: r.step } : {}),
+    ...(r.tool ? { tool: scrubbedClip(r.tool, CATEGORY_MAX) } : {}),
+    ...(r.callId ? { callId: r.callId } : {}),
+    ...(r.callOrdinal ? { callOrdinal: r.callOrdinal } : {}),
+    ...(r.afterCallId ? { afterCallId: r.afterCallId } : {}),
+    ...(r.afterCalls !== undefined ? { afterCalls: r.afterCalls } : {}),
     // The factual-grounding claims: model-written, quoting the reply and the tool results.
     ...(r.claims?.length
       ? {
@@ -128,6 +134,9 @@ export function traceGuardrail(r: GuardrailReport): TraceGuardrail {
     ...(r.rationale
       ? { rationale: scrubbedClip(r.rationale, OUTPUT_MAX) }
       : {}),
+    // A turn-review rule's name: the operator's text, bounded like a category.
+    ...(r.rule ? { rule: scrubbedClip(r.rule, CATEGORY_MAX) } : {}),
+    ...(r.line ? { line: true as const } : {}),
     // Numbers and the screening's own question keys (./guardrails/classify), not model text: copied
     // as they are, bounded in count like the categories.
     ...(r.scores?.length
@@ -203,6 +212,98 @@ function extractSources(artifact: unknown): TraceSource[] | undefined {
     });
   }
   return out.length ? out : undefined;
+}
+
+// The turn's entries with each call verdict placed right after the call it judged (by its place
+// among the turn's calls, `callOrdinal`, or for a verdict without one by id and tool name, taken
+// once, in order), as the review ran: before the call was answered. A verdict on a reply (the
+// turn review's, a factual-grounding rewrite's) goes after the results of the step of its
+// `afterCallId` (or of the turn's `afterCalls`-th call), before the step a redo or a rewrite made,
+// or ahead of every call when the turn had made none. Any other verdict keeps its place at the end.
+export function withCallVerdicts(
+  entries: readonly TraceEntry[],
+  verdicts: readonly TraceGuardrail[],
+): TraceEntry[] {
+  const pending = [...verdicts];
+  // How many calls carry each id: the fallback by id alone is taken only when it cannot be wrong.
+  const idCount = new Map<string, number>();
+  for (const e of entries)
+    if (e.type === "tool_call" && e.id)
+      idCount.set(e.id, (idCount.get(e.id) ?? 0) + 1);
+  // Ahead of the first step: a reply judged before any call (`afterCalls: 0`), and a turn review
+  // of a reply that carries no anchor at all.
+  const opensTurn = (v: TraceGuardrail) =>
+    v.afterCalls === 0 ||
+    (v.check === "turn_review" &&
+      v.step === "reply" &&
+      v.afterCallId === undefined &&
+      v.afterCalls === undefined);
+  const take = (keep: (v: TraceGuardrail) => boolean) => {
+    const out: TraceGuardrail[] = [];
+    for (let i = 0; i < pending.length; )
+      if (keep(pending[i] as TraceGuardrail)) out.push(...pending.splice(i, 1));
+      else i++;
+    return out;
+  };
+  // A reply review with no earlier call ran before the first step; the others wait for the results
+  // of theirs (`due`), and go out before the next entry that is not one.
+  const out: TraceEntry[] = [];
+  let due: TraceGuardrail[] = [];
+  const firstCall = entries.findIndex((e) => e.type === "tool_call");
+  // The step opens on the text written beside its calls, when there is one.
+  const firstStep =
+    firstCall > 0 && entries[firstCall - 1]?.type === "assistant"
+      ? firstCall - 1
+      : firstCall;
+  let callsSeen = 0;
+  entries.forEach((e, i) => {
+    if (e.type !== "tool_result") {
+      out.push(...due);
+      due = [];
+    }
+    if (i === firstStep) out.push(...take(opensTurn));
+    out.push(e);
+    if (e.type === "tool_call") {
+      callsSeen++;
+      due.push(...take((v) => v.afterCalls === callsSeen));
+    }
+    if (e.type === "tool_result" && e.id)
+      due.push(...take((v) => v.afterCallId === e.id));
+    // By its place among the turn's calls first, every verdict that names it: a call can carry
+    // two (a rule's observation and the model reviewer's), and an id may be missing or repeated.
+    const placed =
+      e.type === "tool_call"
+        ? take(
+            (v) =>
+              v.step === "call" &&
+              v.callOrdinal === callsSeen &&
+              (v.callId === undefined || v.callId === e.id) &&
+              (v.tool === undefined || e.name.startsWith(v.tool)),
+          )
+        : [];
+    out.push(...placed);
+    if (e.type === "tool_call" && e.id && placed.length === 0) {
+      // By id and tool name, in order: an id a provider repeats does not pair a verdict with the
+      // wrong call.
+      // Only a verdict that names no place: one with an ordinal waits for its own call.
+      let k = pending.findIndex(
+        (v) =>
+          v.callOrdinal === undefined && v.callId === e.id && v.tool === e.name,
+      );
+      // By id alone only for a verdict that names no tool, or an id no other call carries whose
+      // tool name the trace may have clipped.
+      if (k < 0)
+        k = pending.findIndex(
+          (v) =>
+            v.callOrdinal === undefined &&
+            v.callId === e.id &&
+            (v.tool === undefined ||
+              (idCount.get(e.id as string) === 1 && e.name.startsWith(v.tool))),
+        );
+      if (k >= 0) out.push(...pending.splice(k, 1));
+    }
+  });
+  return [...out, ...due, ...pending];
 }
 
 export function buildPlaygroundTrace(

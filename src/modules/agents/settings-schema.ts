@@ -1,6 +1,10 @@
 import { z } from "zod";
+import { isValidHttpUrl } from "@/client/lib/validation";
 import { MODEL_PROVIDERS } from "@/graph/model-config";
-import { NATIVE_TOOL_NAMES } from "@/graph/tools/catalog";
+import {
+  CONVERSATION_PRIORITY_VALUES,
+  NATIVE_TOOL_NAMES,
+} from "@/graph/tools/catalog";
 import { inRange, type NumberRange } from "@/lib/number-range";
 import {
   CALL_RANGES,
@@ -30,6 +34,8 @@ import { RESOLVE_LABELS_MAX } from "@/modules/agents/resolve-labels";
 import {
   CUSTOM_POLICY_MAX,
   GENERATION_PROMPT_MAX,
+  HANDOFF_DESTINATION_DESCRIPTION_MAX,
+  HANDOFF_DESTINATION_NAME_MAX,
   SNOOZED_FOLLOW_UP_MAX_CADENCES,
   SNOOZED_FOLLOW_UP_MAX_LABELED_CADENCES,
   TEMPLATE_MESSAGE_MAX,
@@ -70,10 +76,23 @@ import {
   GUARDRAIL_FAILURE_MODES,
   GUARDRAIL_THRESHOLD_KEYS,
   isExternalCheckUrl,
+  isTurnRuleWritableTool,
   MAX_REFERENCE_KNOWLEDGE_BASES,
   MAX_SOURCE_TOOLS,
+  MAX_TURN_REVIEW_RULES,
+  TURN_REVIEW_ACTIONS,
+  TURN_REVIEW_FALLBACKS,
+  TURN_RULE_NAME_MAX,
+  TURN_RULE_NOTE_MAX,
+  TURN_RULE_PATTERN_MAX,
+  TURN_RULE_TOOLS_MAX,
+  turnRulePatternProblem,
 } from "@/modules/guardrails/settings";
-import { HANDOFF_MODES } from "@/modules/handoff/settings";
+import {
+  HANDOFF_DESTINATIONS_MAX,
+  HANDOFF_MODES,
+} from "@/modules/handoff/settings";
+import { NOTE_PREFIX_MAX_CHARS } from "@/modules/observe/settings";
 import {
   OTHER_INBOXES_LIMITS,
   OTHER_INBOXES_MAX_INBOXES,
@@ -112,6 +131,20 @@ import {
 // one shape `z.enum` cannot take; the registries are module-level literals and never empty.
 function oneOf(names: readonly string[]) {
   return z.enum(names as [string, ...string[]]);
+}
+
+// An entry a turn review rule may be written with (`isTurnRuleWritableTool`). Whether an operator's
+// name or ref is one of the account's tools that declares when it acted is asked by the write
+// (`resolveTurnRuleTools`), which also turns a name into the tool's ref.
+function turnRuleToolName() {
+  return z.string().superRefine((v, ctx) => {
+    if (isTurnRuleWritableTool(v)) return;
+    ctx.addIssue({
+      code: "custom",
+      message: "a product tool, or one of yours that declares when it acted",
+      params: { expected: "turnRuleTool" },
+    });
+  });
 }
 
 // Every credential field on every block: a vault entry NAME, or a `vault:<id>` ref when two entries
@@ -470,7 +503,7 @@ const grounding = z.looseObject({
     .describe("cosine ceiling for a knowledge hit; null = no filter"),
 });
 
-const followUpStepShape = z.looseObject({
+const followUpStepFields = {
   delayValue: delayValue().describe("30 days at most, in any unit"),
   delayUnit: oneOf(FOLLOW_UP_DELAY_UNITS).optional(),
   instructions: z
@@ -488,10 +521,28 @@ const followUpStepShape = z.looseObject({
     .describe(
       "let THIS step fire while a booking stands; no-op unless followUp.pauseWhileAppointment is on",
     ),
+};
+const STEP_TEMPLATE_DOC =
+  "HSM THIS step sends outside the 24h window, ahead of serviceWindow.templates; null = none";
+// The arguments take the step's template loosely, as `serviceWindow.templates` does: the
+// choice's schema twice per listing (both ladders) would cost every MCP listing; the write boundary
+// asks the full choice of the merged block.
+const followUpStepShape = z.looseObject({
+  ...followUpStepFields,
+  template: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .optional()
+    .describe(
+      "own HSM outside the 24h window, a serviceWindow.templates choice",
+    ),
 });
-const followUpStep = followUpStepShape.superRefine((v, ctx) =>
-  refineDelay(v, ctx, "delayValue", "delayUnit"),
-);
+const followUpStep = z
+  .looseObject({
+    ...followUpStepFields,
+    template: templateChoice.nullable().optional().describe(STEP_TEMPLATE_DOC),
+  })
+  .superRefine((v, ctx) => refineDelay(v, ctx, "delayValue", "delayUnit"));
 
 // Built from a step schema so the MCP arguments can take the steps unrefined (see
 // BEHAVIOR_PATCH_ARGS_SHAPE) while the write boundary asks the refined ones.
@@ -528,6 +579,92 @@ const snoozedFollowUpOf = <S extends z.ZodType>(step: S) => {
 const followUp = followUpOf(followUpStep);
 const snoozedFollowUp = snoozedFollowUpOf(followUpStep);
 
+const handoffDestination = z.looseObject({
+  kind: z.enum(["agent", "team"]),
+  id: z.number().int().positive().max(2_147_483_647),
+  name: nonBlank("must not be blank").describe(
+    `the name the model picks. Max ${HANDOFF_DESTINATION_NAME_MAX} chars`,
+  ),
+  description: toolNote()
+    .nullable()
+    .optional()
+    .describe(
+      `when to send here, shown to the model. Max ${HANDOFF_DESTINATION_DESCRIPTION_MAX} chars`,
+    ),
+  isDefault: z.boolean().optional(),
+});
+
+// A name leads the model's pick to one target, so names repeat in no case, and neither do targets.
+// Asked of the raw block, also when an item fails its own shape (BLOCK_REFINEMENTS), and each issue
+// says what an edit has to change for it to count (`wholeBlock`, see closedValueIssues): an item
+// without its target is judged as the item, a repeat or a second default as the whole list (the item
+// that repeats may be the one left untouched), and a list without its account as the block.
+function refineHandoffDestinations(
+  block: Record<string, unknown>,
+  ctx: z.RefinementCtx,
+): void {
+  const list = block.destinations;
+  if (!Array.isArray(list)) return;
+  if (list.length > 0 && typeof block.destinationsInstanceId !== "number")
+    ctx.addIssue({
+      code: "custom",
+      path: ["destinationsInstanceId"],
+      message: "the account the destinations were picked in is required",
+      params: { wholeBlock: 1, expected: "required" },
+    });
+  const targets = new Set<string>();
+  const names = new Set<string>();
+  let defaults = 0;
+  list.forEach((raw, i) => {
+    const d = (raw && typeof raw === "object" ? raw : {}) as Record<
+      string,
+      unknown
+    >;
+    for (const key of ["kind", "id", "name"] as const) {
+      const ok =
+        key === "kind"
+          ? d.kind === "agent" || d.kind === "team"
+          : key === "id"
+            ? typeof d.id === "number" && Number.isInteger(d.id) && d.id > 0
+            : typeof d.name === "string" && /\S/.test(d.name);
+      if (!ok)
+        ctx.addIssue({
+          code: "custom",
+          path: ["destinations", i, key],
+          message: `${key} is required`,
+          params: { wholeBlock: 1, expected: "required" },
+        });
+    }
+    const whole = { wholeBlock: 2 };
+    const target = `${String(d.kind)}:${String(d.id)}`;
+    if (targets.has(target))
+      ctx.addIssue({
+        code: "custom",
+        path: ["destinations", i, "id"],
+        message: "this target is already on the list",
+        params: whole,
+      });
+    targets.add(target);
+    const name =
+      typeof d.name === "string" ? d.name.trim().toLowerCase() : null;
+    if (name && names.has(name))
+      ctx.addIssue({
+        code: "custom",
+        path: ["destinations", i, "name"],
+        message: "another destination has this name",
+        params: whole,
+      });
+    if (name) names.add(name);
+    if (d.isDefault === true && ++defaults > 1)
+      ctx.addIssue({
+        code: "custom",
+        path: ["destinations", i, "isDefault"],
+        message: "only one destination can be the default",
+        params: whole,
+      });
+  });
+}
+
 const handoff = z.looseObject({
   mode: oneOf(HANDOFF_MODES)
     .optional()
@@ -546,6 +683,16 @@ const handoff = z.looseObject({
     .optional()
     .describe(
       "appended to the handoff_to_human tool description; null clears it",
+    ),
+  destinationsInstanceId: chatwootId().describe(
+    "the ChatwootInstance the destinations came from; required with them",
+  ),
+  destinations: z
+    .array(handoffDestination)
+    .max(HANDOFF_DESTINATIONS_MAX)
+    .optional()
+    .describe(
+      "agent_choice only: the only targets the model may pick; off the list or none goes to the one isDefault item (else Chatwoot routing). Empty = the live list",
     ),
 });
 
@@ -582,6 +729,10 @@ const limits = z.looseObject({
   maxProactivePerDay: ranged(LIMITS_RANGES.maxProactivePerDay)
     .optional()
     .describe("per conversation per 24h; 0 = off"),
+  allowJsonReply: z
+    .boolean()
+    .optional()
+    .describe("deliver a reply carrying JSON; default FALSE"),
 });
 
 const availability = z.looseObject({
@@ -950,6 +1101,16 @@ const choiceCheck = z.looseObject({
   baseURL: baseURL(),
 });
 
+// The model the follow-up turns run on (both ladders, `followUp` and `snoozedFollowUp`), as an
+// override of the agent's (`resolveModelOverride`). All four absent runs them on the agent's model;
+// one that cannot run leaves the step unsent and retried, never on the agent's key.
+const followUpModel = z.looseObject({
+  provider: oneOf(MODEL_PROVIDERS).nullable().optional(),
+  model: z.string().nullable().optional(),
+  credentialRef: credentialRef(),
+  baseURL: baseURL(),
+});
+
 const modelFallback = z.looseObject({
   // Where the turn goes when the agent's own provider cannot take it (`resolveModelOverride`). Unlike
   // its siblings, absent does NOT mean the agent's model (that is the provider that just failed): a
@@ -1086,6 +1247,100 @@ const guardrailDecisions = z.looseObject({
     ),
 });
 
+// An endpoint that is not an http(s) URL. Empty and null pass: they clear the field. `trimmed`: the
+// reader trims it, so a value that differs from the stored one only by padding is the stored one.
+function refineHttpBaseUrl(
+  v: string | null | undefined,
+  ctx: z.core.$RefinementCtx,
+) {
+  if (typeof v !== "string" || isValidHttpUrl(v)) return;
+  ctx.addIssue({
+    code: "custom",
+    message: "must be an http(s) URL",
+    params: { wholeBlock: 0, expected: "httpUrl", trimmed: true },
+  });
+}
+
+// One rule of the turn review (docs/turn-review.md). The pattern is refused here, on the write, when
+// it does not compile or passes its cap: the reader drops such a rule, so a stored one would be a
+// rule that silently never fires.
+function requireTurnRuleFields(
+  v: Record<string, unknown>,
+  ctx: z.core.$RefinementCtx,
+) {
+  for (const key of ["name", "pattern", "note"] as const) {
+    if (v[key] !== undefined) continue;
+    ctx.addIssue({
+      code: "custom",
+      path: [key],
+      message: `a rule needs its ${key}`,
+      params: { wholeBlock: 1, expected: "required" },
+    });
+  }
+}
+
+// The caps of `name` and `note` are asked of the value AS SENT, before the trim: the write stores
+// the bag it was given, so a cap read after trimming would let a padded value through and store it.
+const turnReviewRule = z
+  .looseObject({
+    name: z
+      .string()
+      .max(TURN_RULE_NAME_MAX)
+      .trim()
+      .min(1)
+      .optional()
+      .describe("required; named in the log line"),
+    pattern: z
+      .string()
+      .min(1)
+      .max(TURN_RULE_PATTERN_MAX)
+      .superRefine((v, ctx) => {
+        if (turnRulePatternProblem(v) === "invalid")
+          ctx.addIssue({
+            code: "custom",
+            message: "a regular expression that compiles",
+            params: { expected: "regex" },
+          });
+      })
+      .optional()
+      .describe(
+        "required; regex on the reply about to be sent, case-insensitive, refused when it does not compile",
+      ),
+    unlessTools: z
+      .array(turnRuleToolName())
+      .max(TURN_RULE_TOOLS_MAX)
+      .optional()
+      .describe(
+        "fires only when none of these tools acted in the turn: a product tool's name, or one of the account's HTTP tools that declares when it acted (actedWhen), as http:<id> or by its name, stored as http:<id>",
+      ),
+    // A rule written before the list names one tool here. Still taken, and read as a list of one
+    // when `unlessTools` is absent; the same names are allowed, without repeating the enum.
+    unlessTool: z
+      .string()
+      .nullable()
+      .optional()
+      .superRefine((v, ctx) => {
+        if (v == null || isTurnRuleWritableTool(v)) return;
+        ctx.addIssue({
+          code: "custom",
+          message: "one of the names unlessTools accepts",
+          params: { expected: "turnRuleTool" },
+        });
+      })
+      .describe("single-tool form, ignored when unlessTools is given"),
+    note: z
+      .string()
+      .max(TURN_RULE_NOTE_MAX)
+      .trim()
+      .min(1)
+      .optional()
+      .describe("required; told to the agent with the refused draft"),
+  })
+  // The three required fields, refused by absence here and not by type: the write boundary judges a
+  // value by whether the write changed it, and an absent field never differs from an absent stored
+  // one. `wholeBlock` asks instead whether the rule changed.
+  .superRefine(requireTurnRuleFields);
+
 const guardrails = z
   .looseObject({
     enabled: z.boolean().optional(),
@@ -1191,9 +1446,41 @@ const guardrails = z
         model: z.string().nullable().optional(),
         credentialRef: credentialRef(),
         baseURL: baseURL(),
+        scopeGuidance: z
+          .string()
+          .optional()
+          .describe(
+            "general guidance that needs no source, after the reviewer's fixed rules (blank = default)",
+          ),
       })
       .optional()
       .describe("reviews the reply against recent source results"),
+    turnReview: z
+      .looseObject({
+        enabled: z.boolean().optional(),
+        action: oneOf(TURN_REVIEW_ACTIONS)
+          .optional()
+          .describe("revise sends a flagged step back to the agent"),
+        maxAttempts: ranged(GUARDRAIL_RANGES.turnReviewMaxAttempts).optional(),
+        fallback: oneOf(TURN_REVIEW_FALLBACKS)
+          .optional()
+          .describe("ends the turn once maxAttempts is spent"),
+        judge: z
+          .boolean()
+          .optional()
+          .describe("model reviewer; false = rules only; new block: false"),
+        rules: z
+          .array(turnReviewRule)
+          .max(MAX_TURN_REVIEW_RULES)
+          .optional()
+          .describe(
+            "no-model checks of the final reply, before the reviewer, on the same action, maxAttempts and fallback",
+          ),
+      })
+      .optional()
+      .describe(
+        "judges each write call and the final reply against the agent's instructions before they take effect",
+      ),
     onFailure: oneOf(GUARDRAIL_FAILURE_MODES)
       .optional()
       .describe(
@@ -1236,6 +1523,12 @@ const kanban = z.looseObject({
     .optional()
     .describe(
       `funnel guidance appended to the kanban_move_card tool description; null clears it. The board itself follows the conversation's linked card. Refused above ${TOOL_INSTRUCTIONS_MAX} characters, not trimmed`,
+    ),
+  requireBasis: z
+    .boolean()
+    .optional()
+    .describe(
+      "true: kanban_move_card asks the model what the conversation says about the target step and refuses a move it marks as a question or as still pending. Helps on gpt-6-luna, costs moves on other models (docs/graph.md)",
     ),
 });
 
@@ -1325,6 +1618,14 @@ const setLabels = z
     "per-agent configuration for the set_labels native tool that is not a note (the note lives in toolGuidance.set_labels)",
   );
 
+// The `set_conversation_priority` fence: the priorities it may set.
+const setConversationPriority = z.looseObject({
+  allowed: z
+    .array(z.enum(CONVERSATION_PRIORITY_VALUES))
+    .describe("the only values set_conversation_priority may set; empty = any")
+    .optional(),
+});
+
 // The `set_custom_attribute` fence: the attributes it may write. The VALUE rules come from the
 // account's Chatwoot definitions, not from here.
 const setCustomAttribute = z
@@ -1402,17 +1703,37 @@ const monitoringShape = (decisions: z.ZodType<Record<string, unknown>>) => ({
     .describe(
       "provider openai|typesafe, model, credentialRef, questions, rules",
     ),
-  analysis: oneOf(["incremental", "on_resolve"] as const)
+  analysis: oneOf(["incremental", "on_resolve", "notes_only"] as const)
     .optional()
     .describe(
-      "per burst + on resolve, or on resolve only; default incremental",
+      "per burst + on resolve, on resolve only, or notes only; default incremental",
     ),
+  attendedBy: oneOf(["any", "human", "ai"] as const)
+    .optional()
+    .describe(
+      "only while a person (human) or an AI agent (ai) attends; default any",
+    ),
+  notes: z
+    .looseObject({
+      trigger: oneOf(["off", "all", "prefix"] as const).optional(),
+      prefix: z.string().trim().max(NOTE_PREFIX_MAX_CHARS).optional(),
+    })
+    .optional()
+    .describe("team notes that start a turn answered by note; default off"),
   window: z
     .looseObject({
       messages: ranged(MONITORING_RANGES.windowMessages).optional(),
     })
     .optional()
     .describe("newest messages the model reads; default 20"),
+  transcript: z
+    .looseObject({
+      messageIds: z.boolean().optional(),
+      dates: z.boolean().optional(),
+      senderNames: z.boolean().optional(),
+    })
+    .optional()
+    .describe("line shows #<id>, local time, sender name; default off"),
   debounce: z
     .looseObject({
       // A negative window is refused, not read as 0: 0 is the one value that changes what the agent
@@ -1428,9 +1749,36 @@ const monitoringShape = (decisions: z.ZodType<Record<string, unknown>>) => ({
 // The engine and its block are one choice: `decisions` without a block would skip every tick.
 // `wholeBlock`, so any edit of the monitoring block re-asks it (see decisionsSchema).
 function refineMonitoringEngine(
-  v: { engine?: unknown; decisions?: unknown },
+  v: {
+    engine?: unknown;
+    decisions?: unknown;
+    notes?: unknown;
+    analysis?: unknown;
+  },
   ctx: z.RefinementCtx,
 ) {
+  const notes = v.notes as { trigger?: unknown; prefix?: unknown } | undefined;
+  if (
+    notes?.trigger === "prefix" &&
+    (typeof notes.prefix !== "string" || notes.prefix.trim() === "")
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["notes", "prefix"],
+      message: "the prefix trigger needs a prefix",
+      // Switching the trigger to `prefix` over an empty prefix is the change that makes it invalid.
+      params: { pairedWith: "trigger" },
+    });
+  }
+  // The decisions engine answers no note, so `notes_only` would leave it with nothing that runs it.
+  if (v.engine === "decisions" && v.analysis === "notes_only") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["analysis"],
+      message: "the decisions engine does not run on notes alone",
+      params: { wholeBlock: 1 },
+    });
+  }
   if (v.engine === "decisions" && (v.decisions ?? null) === null) {
     ctx.addIssue({
       code: "custom",
@@ -1458,6 +1806,7 @@ export const BEHAVIOR_PATCH_SHAPE = {
   grounding: grounding.optional(),
   followUp: followUp.optional(),
   snoozedFollowUp: snoozedFollowUp.optional(),
+  followUpModel: followUpModel.optional(),
   handoff: handoff.optional(),
   takeover: takeover.optional(),
   conversationNotes: conversationNotes.optional(),
@@ -1480,6 +1829,7 @@ export const BEHAVIOR_PATCH_SHAPE = {
   toolGuidance: toolGuidance.optional(),
   setLabels: setLabels.optional(),
   setCustomAttribute: setCustomAttribute.optional(),
+  setConversationPriority: setConversationPriority.optional(),
   toolPreconditions: toolPreconditions.optional(),
   choiceCheck: choiceCheck.optional(),
   monitoring: monitoring.optional(),
@@ -1495,6 +1845,9 @@ const delayPairs = (...pairs: [value: string, unit: string][]) =>
   });
 const stepDelays = z.array(delayPairs(["delayValue", "delayUnit"]));
 export const BLOCK_REFINEMENTS: Record<string, z.ZodType> = {
+  // The closed handoff list, asked of the raw block: an item that fails its own shape must not hide a
+  // repeat or a second default, and a write is judged by what it changed (refineHandoffDestinations).
+  handoff: z.looseObject({}).superRefine(refineHandoffDestinations),
   followUp: z.looseObject({ steps: stepDelays.optional() }),
   snoozedFollowUp: z.looseObject({
     cadences: z
@@ -1503,6 +1856,20 @@ export const BLOCK_REFINEMENTS: Record<string, z.ZodType> = {
   }),
   channelRedirect: delayPairs(...REDIRECT_DELAY_PAIRS),
   monitoring: z.looseObject({}).superRefine(refineMonitoringEngine),
+  // A rule's required fields, asked also when another field of the rule fails: a stored tool
+  // outside the closed list is tolerated unchanged, and must not hide a note the write removed.
+  // The chat model's endpoint, asked of the merged block so a value stored before the check is
+  // tolerated while it is sent back unchanged, by REST and MCP alike.
+  guardrails: z.looseObject({
+    baseURL: z.string().nullable().optional().superRefine(refineHttpBaseUrl),
+    turnReview: z
+      .looseObject({
+        rules: z
+          .array(z.looseObject({}).superRefine(requireTurnRuleFields))
+          .optional(),
+      })
+      .optional(),
+  }),
 };
 
 // What agent_settings_set takes: the patch shape with `monitoring.decisions` and the delays unrefined,

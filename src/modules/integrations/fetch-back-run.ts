@@ -10,12 +10,14 @@ import {
   CONTEXT_VAR_NAMES,
   HTTP_TOOL_ONLY_VAR_NAMES,
   normalizeToolShapes,
-  renderedVariableNames,
+  sentVariableNames,
 } from "@/modules/tool-definitions/normalize";
+import { isProactiveName } from "@/modules/tool-definitions/proactive-placeholder";
 import {
   runToolTest,
   type ToolTestDeps,
 } from "@/modules/tool-definitions/test-run";
+import { readableVaultRef } from "@/modules/vault/service";
 
 export type FetchBackOutcome =
   | { ok: true; status: number; response: unknown; tool: string }
@@ -50,6 +52,7 @@ const TOOL_SELECT = {
 export function fetchBackToolProblem(
   tool: {
     enabled: boolean;
+    method: string;
     urlTemplate: string;
     headers: unknown;
     query: unknown;
@@ -67,9 +70,9 @@ export function fetchBackToolProblem(
     body: tool.body as Record<string, unknown>,
     inputSchema: tool.inputSchema as Record<string, unknown>,
   }).shapes;
-  const conversational = [...renderedVariableNames(shapes)].filter((n) =>
-    CONVERSATION_VARS.has(n),
-  );
+  const conversational = [
+    ...sentVariableNames({ ...shapes, method: tool.method }),
+  ].filter((n) => CONVERSATION_VARS.has(n) || isProactiveName(n));
   if (conversational.length) {
     return `names a tool that renders ${conversational.map((n) => `{{${n}}}`).join(", ")}, which only exists inside a conversation`;
   }
@@ -173,7 +176,12 @@ export async function runFetchBack(params: {
           inputSchema: tool.inputSchema as Record<string, unknown>,
           query: tool.query as Record<string, unknown>,
           body: tool.body as Record<string, unknown>,
-          credentialRef: tool.credentialRef,
+          // A row may hold an older spelling every reader accepts (`vault: 7`): handed over in the
+          // canonical form the test run's checks take. One no reader parses goes as is, and is refused.
+          credentialRef:
+            tool.credentialRef === null
+              ? null
+              : (readableVaultRef(tool.credentialRef) ?? tool.credentialRef),
           expectedStatuses: tool.expectedStatuses,
           outputSchema: tool.outputSchema as Record<string, unknown>,
           maxResponseChars: tool.maxResponseChars,

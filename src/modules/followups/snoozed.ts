@@ -27,11 +27,12 @@ import {
   type ChatwootMessageRow,
   chatwootMessageListLength,
   parseChatwootMessages,
+  personWrote,
+  toAttendantRenderable,
 } from "@/modules/chatwoot/messages";
 import {
   isSnoozedForAPerson,
   parseLiveConversation,
-  phoneReplyMarked,
 } from "@/modules/chatwoot/normalize";
 import { renderAttendantMessage } from "@/modules/chatwoot/render";
 import {
@@ -51,7 +52,16 @@ import {
   jobRetiredStrict,
 } from "@/modules/scheduler/service";
 import type { JobContext, JobResult } from "@/modules/scheduler/worker";
-import { closesWithoutModel, stepDelayMinutes } from "./settings";
+import {
+  readServiceWindowConfig,
+  resolveTemplateChoice,
+  type TemplateChoice,
+} from "@/modules/service-window/service";
+import {
+  closesWithoutModel,
+  laterStepCanStillSend,
+  stepDelayMinutes,
+} from "./settings";
 import {
   pickSnoozedCadence,
   readSnoozedFollowUpConfig,
@@ -265,22 +275,6 @@ export interface SnoozedAnchor {
   text: string;
 }
 
-// A message a PERSON on the team wrote to the customer, by either route `foreignReplyBoundary` trusts:
-// the Chatwoot composer (a `user` row the platform did not post under an admin token), or the phone
-// paired to the inbox's number (a sender-less row marked as the session's, trusted only where the
-// provider reserves echo ids). A WhatsApp template a person sent is theirs too (`template`, as there).
-// A reaction is a nod, not a request, and an imported row is old history sorted under a new id.
-function personWrote(
-  r: ChatwootMessageRow,
-  opts: { whatsappProvider: string | null },
-): boolean {
-  if (r.messageType !== "outgoing" && r.messageType !== "template")
-    return false;
-  if (r.private || r.isReaction || r.imported) return false;
-  if (r.senderType === "user") return !r.platformSent;
-  return r.senderType === null && phoneReplyMarked(r, opts.whatsappProvider);
-}
-
 function customerWrote(r: ChatwootMessageRow): boolean {
   return (
     r.messageType === "incoming" && !r.private && !r.isReaction && !r.imported
@@ -348,11 +342,7 @@ export function findSnoozedAnchor(
         // Rendered as the agent's memory renders a person's reply: a voice note carries an empty
         // `content` and its words on the transcription, and a file with no caption is still named.
         text: clipText(
-          renderAttendantMessage({
-            text: m.content ?? "",
-            attachmentTypes: m.attachmentTypes,
-            transcribedText: m.transcribedText,
-          }),
+          renderAttendantMessage(toAttendantRenderable(m)),
           ANCHOR_TEXT_MAX,
         ),
       };
@@ -403,11 +393,15 @@ export function snoozedNudge(params: {
   anchorMessageId: number;
   anchorText: string;
   conversation: string;
+  // The step's own template outside the window, ahead of the kind's.
+  template?: TemplateChoice;
 }): AgentNudge {
   return {
     source: "followup",
     kind: "snoozed",
-    template: { kind: "snoozed_followup" },
+    template: params.template
+      ? { kind: "snoozed_followup", stepChoice: params.template }
+      : { kind: "snoozed_followup" },
     // The directive itself is the framing's (renderNudge); the summary carries only the facts.
     framing: "snoozed_reminder",
     summary: `a person asked the customer ${params.idleMin} minutes ago; no reply yet`,
@@ -739,6 +733,7 @@ export async function snoozedFollowUpHandler(
       anchorMessageId: anchor.messageId,
       anchorText: anchor.text,
       conversation,
+      template: step.template,
     }),
     postActions: {
       assignLabels:
@@ -748,6 +743,8 @@ export async function snoozedFollowUpHandler(
       resolve: isLast && step.resolve === true,
     },
     postActionsOnly: closesWithoutModel(step, isLast),
+    // The follow-up turns' own model, when the agent sets one (settings.followUpModel).
+    followUpModel: true,
     requireLiveBotOwnership: true,
     holder: "snoozed-human",
     signature: ctx.cfg.signature,
@@ -808,8 +805,20 @@ export async function snoozedFollowUpHandler(
   // No reminder reached the customer (the WhatsApp window closed and no template is configured): the
   // ladder ENDS on this message of the person, as the bot's does, and leaves the conversation to them,
   // unresolved. Recorded, because the note just written is itself an event the sweep would re-arm on,
-  // and a re-armed run would write it again; spent whole, so no later closing step runs.
-  if (outcome === "noted-window") {
+  // and a re-armed run would write it again; spent whole, so no later closing step runs. A later step
+  // that sends another template can still reach the customer, so then the ladder goes on.
+  if (
+    outcome === "noted-window" &&
+    !laterStepCanStillSend(
+      cadence.steps,
+      stepIndex,
+      (s) =>
+        s.template ??
+        resolveTemplateChoice(readServiceWindowConfig(ctx.settings), {
+          kind: "snoozed_followup",
+        }),
+    )
+  ) {
     await stampStep(true);
     return { outcome: "done" };
   }

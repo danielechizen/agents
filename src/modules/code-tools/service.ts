@@ -14,15 +14,21 @@ import { runScopedOn, type ScopedDb, type TenantContext } from "@/lib/tenancy";
 import { markUndisclosed, undisclosedMoved } from "@/modules/audit/projection";
 import { auditMutation, projectionMoved } from "@/modules/audit/service";
 import {
-  documentHoldingToolName,
   isRagToolName,
   lockToolNames,
+  resourceHoldingToolName,
   toolsUnderModelName,
 } from "@/modules/tool-definitions/namespace";
 import {
   hasReservedFieldName,
   normalizeToolShapes,
 } from "@/modules/tool-definitions/normalize";
+import {
+  announceFollowedAgents,
+  type CodeToolRowPatch,
+  type RenameToolResult,
+  renameCustomTool,
+} from "@/modules/tool-definitions/rename";
 import {
   type ResourceReferences,
   TOOL_LABEL_MAX,
@@ -44,6 +50,8 @@ export interface CodeToolDto {
   enabled: boolean;
   // A clip of what the body returns is logged at info instead of paging; false is the default.
   silenceTruncationAlert: boolean;
+  // Its arguments and result are never recorded; false is the default.
+  sensitive: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -65,6 +73,7 @@ const SELECT = {
   code: true,
   enabled: true,
   silenceTruncationAlert: true,
+  sensitive: true,
   createdAt: true,
   updatedAt: true,
 } as const;
@@ -84,6 +93,7 @@ interface Row {
   code: string;
   enabled: boolean;
   silenceTruncationAlert: boolean;
+  sensitive: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -97,6 +107,7 @@ function toListDto(r: Omit<Row, "code">): CodeToolListDto {
     inputSchema: (r.inputSchema ?? {}) as Record<string, unknown>,
     enabled: r.enabled,
     silenceTruncationAlert: r.silenceTruncationAlert,
+    sensitive: r.sensitive,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -112,6 +123,7 @@ function toDto(r: Row): CodeToolDto {
     code: r.code,
     enabled: r.enabled,
     silenceTruncationAlert: r.silenceTruncationAlert,
+    sensitive: r.sensitive,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -131,6 +143,7 @@ function auditProjection(r: {
   code: string;
   enabled: boolean;
   silenceTruncationAlert: boolean;
+  sensitive: boolean;
 }) {
   const schema = r.inputSchema;
   return {
@@ -138,6 +151,7 @@ function auditProjection(r: {
     label: r.label,
     enabled: r.enabled,
     silenceTruncationAlert: r.silenceTruncationAlert,
+    sensitive: r.sensitive,
     inputFieldCount:
       schema && typeof schema === "object" ? Object.keys(schema).length : 0,
   };
@@ -167,6 +181,7 @@ export const codeToolCreateSchema = z
     code: z.string().min(1).max(SANDBOX_CODE_MAX_CHARS),
     enabled: z.boolean().optional(),
     silenceTruncationAlert: z.boolean().optional(),
+    sensitive: z.boolean().optional(),
   })
   .strict();
 export type CodeToolCreate = z.infer<typeof codeToolCreateSchema>;
@@ -237,15 +252,16 @@ async function assertNameFree(
       "name",
     );
   }
-  const [under, document] = await Promise.all([
+  const [under, resource] = await Promise.all([
     // By the name the MODEL sees, not by the stored spelling: a row written before names were
     // canonicalized reaches the model normalized, and two spellings would then be one name there.
     toolsUnderModelName(db, name),
-    // A document template publishes `send_<slug>`, and it is assembled before either tool table.
-    moving ? documentHoldingToolName(db, name) : null,
+    // A document template publishes `send_<slug>` and a data table `query_<slug>`, assembled before
+    // either tool table.
+    moving ? resourceHoldingToolName(db, name) : null,
   ]);
   const own = under.codeIds.filter((id) => id !== exceptId);
-  if (own.length > 0 || under.httpIds.length > 0 || document) {
+  if (own.length > 0 || under.httpIds.length > 0 || resource) {
     throw new ConflictError(
       "tool name already in use",
       "errors.codeToolNameTaken",
@@ -337,6 +353,7 @@ export async function createCodeTool(
         code: data.code,
         enabled: data.enabled ?? true,
         silenceTruncationAlert: data.silenceTruncationAlert ?? false,
+        sensitive: data.sensitive ?? false,
       },
       select: SELECT,
     });
@@ -359,6 +376,7 @@ export async function updateCodeTool(
   const data = assertCodeToolPatchValid(patch);
   const warnings =
     data.code !== undefined ? await checkCodeToolSyntax(data.code) : [];
+  let followed: RenameToolResult["agents"] = [];
   const tool = await runScopedOn(base, ctx, async (db) => {
     // The namespace lock before the row lock, for the ordering reason `updateToolDefinition` in
     // tool-definitions/service.ts spells out.
@@ -374,8 +392,7 @@ export async function updateCodeTool(
       throw new NotFoundError("code tool not found", "errors.codeToolNotFound");
     }
     if (data.name) await assertNameFree(db, data.name, id, current.name);
-    const patchData: Prisma.CodeToolDefinitionUpdateInput = {};
-    if (data.name !== undefined) patchData.name = data.name;
+    const patchData: CodeToolRowPatch = {};
     if (data.label !== undefined) patchData.label = data.label;
     if (data.description !== undefined)
       patchData.description = data.description;
@@ -385,6 +402,19 @@ export async function updateCodeTool(
     if (data.enabled !== undefined) patchData.enabled = data.enabled;
     if (data.silenceTruncationAlert !== undefined)
       patchData.silenceTruncationAlert = data.silenceTruncationAlert;
+    if (data.sensitive !== undefined) patchData.sensitive = data.sensitive;
+    // NOTE: The rename first, against the row as it was (updateToolDefinition says why).
+    if (data.name !== undefined && data.name !== current.name) {
+      followed = (
+        await renameCustomTool(db, {
+          kind: "code",
+          id,
+          from: current.name,
+          to: data.name,
+          reason: "console",
+        })
+      ).agents;
+    }
     await db.codeToolDefinition.update({ where: { id }, data: patchData });
     const row = await db.codeToolDefinition.findUniqueOrThrow({
       where: { id },
@@ -403,6 +433,7 @@ export async function updateCodeTool(
     }
     return toDto(row);
   });
+  announceFollowedAgents(ctx, followed);
   return { tool, warnings };
 }
 

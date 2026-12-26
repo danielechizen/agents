@@ -19,6 +19,7 @@ import {
   type CodeToolTestInput,
   runCodeToolTest,
 } from "@/modules/code-tools/test-run";
+import { CONTEXT_VAR_NAMES } from "@/modules/tool-definitions/normalize";
 
 // The error catalog this controller's routes answer with (tools.controller.ts explains the
 // mechanism). The reserved-name refusal is the HTTP tool's own key: one namespace, one sentence.
@@ -70,7 +71,7 @@ export const writeBody = t.Object({
   code: t.Optional(
     t.String({
       description:
-        "The body of `function (input, context) { … }`, plain JavaScript (ES2023): `input` holds the arguments, `context` the conversation variables (conversation_id, message_id, contact_id, contact_name, contact_email, contact_phone, contact_identifier, inbox_id, inbox_name, company_name, agent_name, conversationAttributes, contactAttributes), and the result is what the body `return`s (rendered as JSON for the agent; console.log output is returned with it). Available inside: TIMEZONE, NOW_LOCAL, and Date in the agent's zone. No network, no imports, no async. Limits: 1000 ms of CPU, 32 MB. A `throw` or a limit is an integration failure (alerted); a business outcome is a returned value. Code that does not parse is saved and reported in `warnings`; it fails at call time.",
+        "The body of `function (input, context) { … }`, in plain JavaScript (ES2023) with no network, imports or async: `input` is the arguments, `context` the variables that `POST /v1/code-tools/test` lists. It `return`s the result as JSON. TIMEZONE, NOW_LOCAL and Date are in the agent's zone. Limits: 1000 ms of CPU, 32 MB; hitting one or a `throw` alerts.",
     }),
   ),
   enabled: t.Optional(
@@ -80,6 +81,12 @@ export const writeBody = t.Object({
     t.Boolean({
       description:
         "Whether a clip of what the body returns stops alerting. A clip is always written to the flow log as `response_clipped`; on, that line is `info` instead of `warn`, so no alert channel is paged for it. A `throw` or a limit still alerts. Default false.",
+    }),
+  ),
+  sensitive: t.Optional(
+    t.Boolean({
+      description:
+        "Whether nothing this tool is handed or answers is recorded. On, the flow log keeps only the call's line (name, status, duration, result size), and the Langfuse spans go out with input and output redacted, whatever the agent's `settings.observability.logToolValues` and the tenant's `sendContent` say. The agent still receives the result. Default false.",
     }),
   ),
 });
@@ -183,7 +190,7 @@ export const codeToolsController = new Elysia({
       requireRole: "TENANT_ADMIN",
       detail: doc(
         "Test a code tool",
-        "Runs the supplied (unsaved) body once in the sandbox with the given arguments and returns the exact text the agent would receive, whether it failed, the raw outcome (value, error, limit) and the static syntax warnings. Adds no capability over saving the tool and calling it: the same sandbox, limits and clock apply.",
+        "Runs the supplied (unsaved) body once in the sandbox with the given arguments and returns the exact text the agent would receive (the result and the console.log output), whether it failed, the raw outcome (value, error, limit) and the static syntax warnings. Adds no capability over saving the tool and calling it: the same sandbox, limits and clock apply.",
       ),
       response: errors(400, 401, 403, 404, 422),
       body: t.Object({
@@ -204,8 +211,7 @@ export const codeToolsController = new Elysia({
         ),
         context: t.Optional(
           t.Record(t.String(), t.String(), {
-            description:
-              "Values for the conversation/contact variables. Names outside the runtime's own list are ignored; the attribute bags are empty in a test.",
+            description: `Values for the variables a body reads on \`context\`: ${CONTEXT_VAR_NAMES.join(", ")}, others being ignored. One that reads \`context.proactive.<field>\` needs a value for each, as \`proactive.<field>\`; in a conversation it runs only with a proactive message the customer can still answer. \`conversationAttributes\` and \`contactAttributes\` are empty in a test.`,
           }),
         ),
         timezone: t.Optional(

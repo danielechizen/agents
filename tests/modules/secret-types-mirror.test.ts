@@ -21,11 +21,12 @@ describe("secret-types client mirror", () => {
     expect(clientIds).toEqual(serverIds);
   });
 
-  test("client meta (service + testable) matches the server catalog for every type", () => {
+  test("client meta (service, testable, obtainsToken) matches the server catalog for every type", () => {
     for (const type of SECRET_TYPES) {
       const meta = SECRET_TYPE_META[type.id as keyof typeof SECRET_TYPE_META];
       expect(meta?.service).toBe(type.service);
-      expect(!!meta?.testable).toBe(!!type.test);
+      expect(!!meta?.testable).toBe(!!type.test || !!type.grant);
+      expect(!!meta?.obtainsToken).toBe(!!type.grant);
     }
   });
 
@@ -37,6 +38,16 @@ describe("secret-types client mirror", () => {
     for (const type of SECRET_TYPES) {
       const meta = SECRET_TYPE_META[type.id as keyof typeof SECRET_TYPE_META];
       expect(!!meta?.needsParamName).toBe(!!type.needsParamName);
+    }
+  });
+
+  // The form renders name + value rows only for a kind whose client copy says the operator names the
+  // fields; drift would refuse every save (the server wants an object, the form sends a string) or
+  // send an object the server reads as a plain value.
+  test("client operatorFields matches the server catalog for every type", () => {
+    for (const type of SECRET_TYPES) {
+      const meta = SECRET_TYPE_META[type.id as keyof typeof SECRET_TYPE_META];
+      expect(!!meta?.operatorFields).toBe(!!type.operatorFields);
     }
   });
 
@@ -67,7 +78,7 @@ describe("secret-types client mirror", () => {
     expect(
       SERVER_SECRET_TYPE_IDS.filter((id) => clientDialable(id, BASE) === BASE)
         .length,
-    ).toBe(11);
+    ).toBe(13);
   });
 
   test("the client base-URL pair matches the server's single declaration", () => {

@@ -88,7 +88,8 @@ describe("the editor of a monitoring agent", () => {
     await open("monitoring");
     // NOTE: tools and knowledge are drawn: a watcher runs the ordinary graph, so its grants and its
     // knowledge bases are the whole of what it can do. What stays out is what only an agent that
-    // SPEAKS has: a reply to screen, a redirect that messages the customer, a playground.
+    // SPEAKS has: a reply to screen, a redirect that messages the customer, a proactive message, a
+    // playground.
     expect({ all, watcher: tabs().map((t) => t.name) }).toEqual({
       all: [
         "General",
@@ -97,6 +98,7 @@ describe("the editor of a monitoring agent", () => {
         "Redirect",
         "Tools",
         "Knowledge",
+        "Proactive messages",
         "Playground",
         "Channels",
       ],
@@ -409,6 +411,10 @@ describe("the Channels tab of a watcher", () => {
             },
           ],
         });
+      }
+      // Nothing in progress, so the change asks nothing first (held-conversations.test.tsx covers it).
+      if (path.endsWith("/held-conversations")) {
+        return json({ held: { count: 0, goesTo: "none" } });
       }
       if (path === "/api/v1/chatwoot/inboxes/bot-status") {
         return json({ statuses: {}, observerStatuses: {} });

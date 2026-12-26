@@ -1,3 +1,5 @@
+import { withoutLeadingQuoteMarker } from "@/modules/chatwoot/render";
+
 // What a model turn may hand to a person, and what counts as the model choosing to say nothing. The
 // proactive path can ask for EXACTLY `[[SKIP]]` (an "empty message" instruction yields narrated
 // emptiness, non-empty text that would be posted). The memory thread is keyed per contact-inbox, so
@@ -29,6 +31,14 @@ export function saysNothing(text: string): boolean {
   );
 }
 
+// A reply that carries a JSON object: `{` then `"`, anywhere in the text, closed or cut, in a code
+// fence or not. It is a call the model wrote out instead of making, or data no customer should read,
+// and it is never delivered unless the agent allows it (`limits.allowJsonReply`). Template
+// placeholders (`{{nome}}`) and a bare `{}` are not it.
+export function writesJson(text: string): boolean {
+  return /\{\s*"/.test(text);
+}
+
 export interface CustomerFacingReply {
   // The model said nothing this turn. Callers post no text; what else the turn produced (a queued
   // image, a deferred resolve, a handoff line) is a separate question and still applies.
@@ -57,7 +67,10 @@ export interface CustomerFacingReply {
 // swallowing a real answer is its own defect. A reply that REDUCES to the token is silence; a reply
 // that merely carries it keeps its text and loses the token.
 export function customerFacingReply(raw: string): CustomerFacingReply {
-  const trimmed = raw.trim();
+  // The one edit this makes to a real answer: a quote marker the model copied from its history
+  // to the top of the reply. It is our own syntax, never the customer's words, and a quote reaches
+  // the customer as the channel's quote (graph/quote.ts).
+  const trimmed = withoutLeadingQuoteMarker(raw.trim()).trim();
   const carriesToken = trimmed.includes(SENTINEL);
   const wroteText = trimmed.length > 0;
   // "reduces ENTIRELY to the marker" is the whole test, never a strip of the token wherever it

@@ -8,12 +8,18 @@ import {
   type LangfuseConfig,
 } from "@/graph/observability";
 import {
+  carriesSensitiveTool,
+  sensitiveFailureCause,
+  valuesLogged,
+} from "@/graph/tools/sensitive";
+import {
   recordDirectUsage,
   UsageCapture,
   type UsagePersist,
   usageAttribution,
 } from "@/graph/usage";
 import { scrubbedClip } from "@/lib/redact";
+import { withSensitiveScope } from "@/lib/sensitive-scope";
 import { clipText } from "@/lib/text";
 import type { ChatwootClient } from "@/modules/chatwoot/client";
 import { literalForChatwoot } from "@/modules/chatwoot/liquid";
@@ -29,7 +35,13 @@ import type { ExternalReport } from "./external";
 import type { FACTUAL_GROUNDING_KEY, GroundingClaim } from "./grounding";
 import { loggableCategories } from "./log-categories";
 import { judgesAnything } from "./prompts";
-import type { GuardrailAction, GuardrailsConfig } from "./settings";
+import {
+  type GuardrailAction,
+  type GuardrailsConfig,
+  resolveGuardrailsChatModel,
+} from "./settings";
+import type { TURN_REVIEW_KEY } from "./turn-review";
+import { analysisFailed } from "./verdict";
 
 // The moderation gate both runtimes call, one unit so the reactive and proactive (follow-up) paths
 // cannot drift. `GuardrailDecision` is what one screening DID, as a single union: separate flags for
@@ -117,11 +129,28 @@ export interface GuardrailReport {
   // As CARRIED OUT, and only on a trip. See the note on `effectiveAction` below.
   action?: GuardrailAction | "revise";
   // Set on a report of the factual-grounding check (./grounding-gate.ts), with the claims it found.
-  check?: typeof FACTUAL_GROUNDING_KEY;
+  check?: typeof FACTUAL_GROUNDING_KEY | typeof TURN_REVIEW_KEY;
+  // Set on a turn-review report: which step was judged, and the tool for a call.
+  step?: "call" | "reply";
+  tool?: string;
+  // The reviewed call's id, so a trace places the verdict beside the call it judged.
+  callId?: string;
+  // The same pairing for a call with no id: its place among the turn's calls, from 1.
+  callOrdinal?: number;
+  // On a verdict about a reply (a turn review's, a factual-grounding rewrite's): the id of the turn's
+  // last call before it, so a trace places the verdict after that call's step and before the calls
+  // a redo or a rewrite made.
+  afterCallId?: string;
+  // The same place when that call has no id: how many calls the turn had made, 0 for none.
+  afterCalls?: number;
   claims?: GroundingClaim[];
   // Model-written, and only on a trip.
   categories?: string[];
   rationale?: string;
+  // On a turn-review report an operator's rule made: the rule's name, with its note as `rationale`.
+  rule?: string;
+  // The rule matched the line a transfer carries for the customer, not the turn's reply.
+  line?: true;
   // The text that was refused, on a hand-over only: the person taking the case over has to read what
   // the customer was not sent, and nobody else will ever show it to them.
   refused?: string;
@@ -142,7 +171,10 @@ export interface GuardrailReport {
 export type GuardrailFailureCause =
   | "credential_not_found"
   | "model_unavailable"
-  | "analysis_failed";
+  | "analysis_failed"
+  // A turn review rule (turn-rules.ts) whose pattern ran out of time, or that the engine gave up on.
+  | "pattern_timeout"
+  | "pattern_error";
 
 // The cause in the words the note's reader uses. The provider's own error stays in the flow line.
 const HELD_CAUSE: Record<GuardrailFailureCause, string> = {
@@ -151,6 +183,10 @@ const HELD_CAUSE: Record<GuardrailFailureCause, string> = {
     "o modelo do guardrail não pôde ser usado com essa configuração",
   analysis_failed:
     "o modelo do guardrail falhou ou não respondeu dentro do limite",
+  pattern_timeout:
+    "o padrão de uma regra da revisão do turno não terminou de ser conferido dentro do limite",
+  pattern_error:
+    "o padrão de uma regra da revisão do turno não pôde ser conferido",
 };
 
 // The scores as one line an operator reads in the note: the tripped ones first.
@@ -220,7 +256,7 @@ export function chatwootNoteSink(
     const head = r.external
       ? externalNoteHead(r)
       : r.held
-        ? `Guardrail (${r.direction}): a checagem não pôde ser feita${r.cause ? ` (${HELD_CAUSE[r.cause]})` : ""}, e a mensagem foi segurada.${r.scores?.length ? ` ${scoresLine(r.scores)}` : ""}`
+        ? `Guardrail (${r.direction}): a checagem não pôde ser feita${r.cause ? ` (${HELD_CAUSE[r.cause]}${r.rule ? `: regra "${r.rule}"` : ""})` : ""}, e a mensagem foi segurada.${r.scores?.length ? ` ${scoresLine(r.scores)}` : ""}`
         : r.scores
           ? `Guardrail (${r.direction}): ${r.categories?.join(", ") || "policy"} — ${r.action}. ${scoresLine(r.scores)}`
           : `Guardrail (${r.direction}): ${r.categories?.join(", ") || "policy"} — ${r.action}. ${r.rationale ?? ""}`;
@@ -271,10 +307,21 @@ export interface GuardrailGateParams {
   // `observability.logToolValues`: an observed trip's rationale, model text that may quote the customer,
   // reaches the flow line only with it on. An observed trip posts no note, so the line is the one
   // place an operator can read why it tripped.
-  logValues?: boolean;
+  // A getter for a value the turn decides as it goes (a reply that read a sensitive tool's result).
+  logValues?: boolean | (() => boolean);
+  // Whether the turn has read a sensitive tool's call or result (sensitive.ts, TurnValueLog): a
+  // judge's error, which a provider can write by quoting the prompt, is then recorded as its class.
+  sensitiveRead?: () => boolean;
+  // The turn's sensitive tool names: an input context read from a thread that holds one's call or
+  // result (or a call marked sensitive) is judged on a trace sent without content.
+  sensitiveTools?: ReadonlySet<string>;
   // The thread the agent answers from, as it stood BEFORE this turn, for the input direction's context
   // window. Read only when the window is on and a screening runs; absent screens the message alone.
   inputContext?: () => Promise<readonly BaseMessage[]>;
+  // The part of that thread the window is cut from (the open attendance, on the inbox). Sensitivity is
+  // read from the WHOLE thread first: a reply in the window can quote a result that only an earlier
+  // attendance or the memory head carries the mark of. Absent, the window is cut from all of it.
+  contextScope?: (thread: readonly BaseMessage[]) => readonly BaseMessage[];
   makeModel?: typeof createChatModel;
   // Overrides the ledger sink. Tests inject; production takes the default, which writes the row.
   persistUsage?: UsagePersist;
@@ -319,7 +366,11 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
       turnId: p.flow.turnId,
       source: p.flow.source,
       updateRoot: false,
+      ...(contextSensitive ? { redactAll: true } : {}),
     });
+  // Set by `loadContext` when the thread the window was cut from carries a sensitive call or result:
+  // the window is flattened text by then, and an earlier reply may quote what the tool answered.
+  let contextSensitive = false;
   const callbacks = () => {
     const t = trace();
     return t ? [usage(), t] : [usage()];
@@ -360,20 +411,32 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
     direction: "input" | "output",
   ): BaseChatModel | null => {
     if (model === undefined) {
-      // NOTE: a key that never resolved is a gate configured to run that cannot, the same answer as a
-      // model that refuses to build. Kept apart from "the operator switched this off", or a deleted
-      // vault entry would read as "no guardrail ran" and stay invisible. `credential_not_found` is the
+      // A key that never resolved is a gate configured to run that cannot, the same answer as a model
+      // that refuses to build. Kept apart from "the operator switched this off", or a deleted vault
+      // entry would read as "no guardrail ran" and stay invisible. `credential_not_found` is the
       // fleet's name for this, used by the speech normalizer, vision, STT, TTS and memory compaction.
-      if (!p.apiKey) {
+      const chat = resolveGuardrailsChatModel(
+        gr,
+        p.apiKey,
+        p.credentialBaseUrl ?? null,
+      );
+      if (!chat.runnable) {
         model = null;
-        buildFailure = { outcome: "credential_not_found" };
+        buildFailure =
+          chat.reason === "credential_not_found"
+            ? { outcome: "credential_not_found" }
+            : {
+                outcome: "model_unavailable",
+                message:
+                  "the guardrails model's base URL is missing or is not an http(s) URL",
+              };
       } else {
         try {
           model = (p.makeModel ?? createChatModel)({
-            provider: gr.provider,
-            model: gr.model,
-            baseURL: p.credentialBaseUrl ?? gr.baseURL ?? undefined,
-            apiKey: p.apiKey,
+            provider: chat.provider,
+            model: chat.model,
+            baseURL: chat.baseURL ?? undefined,
+            apiKey: chat.apiKey,
             temperature: 0,
           });
         } catch (e) {
@@ -432,7 +495,7 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
           action,
           ...logged,
           ...(extra.rationale
-            ? p.logValues
+            ? valuesLogged(p.logValues) && !contextSensitive
               ? {
                   rationale: scrubbedClip(
                     extra.rationale,
@@ -552,7 +615,7 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
       categories: verdict.categories,
       scores: verdict.scores,
     };
-    if (verdict.error) {
+    if (analysisFailed(verdict)) {
       emitFlowEvent(p.flow, {
         stage: "guardrail",
         status: "error",
@@ -563,7 +626,10 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
           ...logged,
           ...judgedPartly(direction, verdict.violated),
         },
-        errorMessage: verdict.error,
+        errorMessage:
+          contextSensitive || p.sensitiveRead?.()
+            ? sensitiveFailureCause(verdict.error)
+            : verdict.error,
       });
     }
     // Nothing was asked: the only enabled check had nothing to judge with (competitor mentions
@@ -571,7 +637,7 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
     if (verdict.scores.length === 0) return { d: { kind: "not-run" }, r: null };
     if (!verdict.violated) {
       // A provider was asked, however it came back, so the caller's reads are a round trip old.
-      const d: GuardrailDecision = verdict.error
+      const d: GuardrailDecision = analysisFailed(verdict)
         ? { kind: "unavailable", modelRan: true }
         : { kind: "clean" };
       return {
@@ -580,7 +646,9 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
           direction,
           outcome: d.kind,
           scores: verdict.scores,
-          ...(verdict.error ? { cause: "analysis_failed" as const } : {}),
+          ...(analysisFailed(verdict)
+            ? { cause: "analysis_failed" as const }
+            : {}),
         },
       };
     }
@@ -601,7 +669,15 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
   ): Promise<GuardrailContextMessage[]> => {
     if (limit <= 0 || !p.inputContext) return [];
     try {
-      return guardrailContext(await p.inputContext(), limit);
+      const thread = await p.inputContext();
+      contextSensitive = carriesSensitiveTool(
+        thread,
+        p.sensitiveTools ?? new Set<string>(),
+      );
+      return guardrailContext(
+        p.contextScope ? p.contextScope(thread) : thread,
+        limit,
+      );
     } catch (err) {
       logger.warn(
         { err },
@@ -672,7 +748,7 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
     // A guardrail that could not run reads exactly like one that ran and approved, so without this
     // line an expired credential is silent moderation for as long as nobody notices. The turn is
     // NOT blocked (fail-open stays), only recorded.
-    if (verdict.error) {
+    if (analysisFailed(verdict)) {
       emitFlowEvent(p.flow, {
         stage: "guardrail",
         status: "error",
@@ -682,13 +758,16 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
           outcome: "analysis_failed",
           ...judgedPartly(direction, verdict.violated),
         },
-        errorMessage: verdict.error,
+        errorMessage:
+          contextSensitive || p.sensitiveRead?.()
+            ? sensitiveFailureCause(verdict.error)
+            : verdict.error,
       });
     }
     if (!verdict.violated) {
       // The call went out and came back, however it came back, so both answers here are downstream
       // of a round trip the caller's earlier reads did not survive.
-      const d: GuardrailDecision = verdict.error
+      const d: GuardrailDecision = analysisFailed(verdict)
         ? { kind: "unavailable", modelRan: true }
         : { kind: "clean" };
       return {
@@ -696,7 +775,9 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
         r: {
           direction,
           outcome: d.kind,
-          ...(verdict.error ? { cause: "analysis_failed" as const } : {}),
+          ...(analysisFailed(verdict)
+            ? { cause: "analysis_failed" as const }
+            : {}),
         },
       };
     }
@@ -736,7 +817,12 @@ export function buildGuardrailGate(p: GuardrailGateParams): GuardrailGate {
   });
 
   return async (direction, subject) => {
-    const screened = await screen(direction, subject);
+    // An error the process log writes during the screening keeps no text once its context or the turn
+    // read a sensitive call or result (src/lib/sensitive-scope.ts).
+    const screened = await withSensitiveScope(
+      () => contextSensitive || p.sensitiveRead?.() === true,
+      () => screen(direction, subject),
+    );
     const { d, r } =
       holdsOn(direction) && screened.d.kind === "unavailable"
         ? held(direction, subject, screened.r)

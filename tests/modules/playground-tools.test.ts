@@ -7,9 +7,16 @@ import { PrismaClient } from "@/../generated/prisma/client";
 import { encryptJson } from "@/api/lib/crypto";
 import { SKIP_REPLY_TOOL, skipReplyRan } from "@/graph/silence";
 import { buildSimulatedNativeTools } from "@/graph/tools/native";
-import { isReadOnlyTool, markReadOnly } from "@/graph/tools/reads";
+import {
+  isReadOnlyTool,
+  isReadTool,
+  markRead,
+  markReadOnly,
+} from "@/graph/tools/reads";
+import { isSensitiveTool, markSensitiveTool } from "@/graph/tools/sensitive";
 import type { TenantContext } from "@/lib/tenancy";
 import type { ChatwootClient } from "@/modules/chatwoot/client";
+import { turnRuleExcusers } from "@/modules/guardrails/turn-review";
 import {
   applyToolMocks,
   listPlaygroundTools,
@@ -118,6 +125,61 @@ describe("applyToolMocks (P4)", () => {
     });
     const mocked = applyToolMocks([get, post], { consultar: "x", gravar: "y" });
     expect(mocked.map(isReadOnlyTool)).toEqual([true, false]);
+  });
+
+  // The bug it catches: a mocked lookup counting as an accepted write, so an observer's playground
+  // turn ended without the model reading what the mock answered.
+  test("a mocked lookup is still a read, and a mocked write is not", () => {
+    const schema = z.object({});
+    const make = (name: string) =>
+      tool(async () => "real", { name, description: "", schema });
+    const mocked = applyToolMocks([markRead(make("a")), make("b")], {
+      a: "x",
+      b: "y",
+    });
+    expect(mocked.map(isReadTool)).toEqual([true, false]);
+  });
+
+  // The bug it catches: a mocked pack tool lost which source built it, so in the playground a turn
+  // review rule that names it was never excused, unlike production.
+  test("a mocked pack tool keeps its source, and an operator's tool of the same name gets none", () => {
+    const schema = z.object({});
+    const pack = tool(async () => "real", {
+      name: "calendar_create_event",
+      description: "",
+      schema,
+      metadata: { toolpack: "GOOGLE_CALENDAR" },
+    });
+    const operators = tool(async () => "real", {
+      name: "calendar_create_event",
+      description: "",
+      schema,
+    });
+    const mocks = { calendar_create_event: "Evento criado." };
+    expect([
+      [...turnRuleExcusers(applyToolMocks([pack], mocks))],
+      [...turnRuleExcusers(applyToolMocks([operators], mocks))],
+    ]).toEqual([["calendar_create_event"], []]);
+  });
+
+  // The bug it catches: the arguments the model hands a mocked sensitive tool reaching the flow log
+  // and Langfuse, which read the mark off the replacement.
+  test("a mocked sensitive tool stays sensitive, and a plain one does not become one", () => {
+    const schema = z.object({});
+    const secret = markSensitiveTool(
+      tool(async () => "real", { name: "conferir", description: "", schema }),
+    );
+    const plain = tool(async () => "real", {
+      name: "horarios",
+      description: "",
+      schema,
+    });
+    const mocked = applyToolMocks([secret, plain], {
+      conferir: "x",
+      horarios: "y",
+    });
+    expect(mocked[0]).not.toBe(secret);
+    expect(mocked.map(isSensitiveTool)).toEqual([true, false]);
   });
 
   // NOTE: the same exemption as the test at the top of this block, one layer over. The

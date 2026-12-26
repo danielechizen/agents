@@ -6,6 +6,7 @@ import { NUDGE_RETRY_BACKOFF_MS, NUDGE_RETRY_LIMIT } from "@/graph/nudge-retry";
 import { caseHoldOn } from "@/graph/resolve-labels";
 import { parseDbId } from "@/lib/db-id";
 import { withKeyedQueue } from "@/lib/locks";
+import { withLateSensitiveScope } from "@/lib/sensitive-scope";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { clipText, clipTextEnd } from "@/lib/text";
 import { agentStillSpeaks } from "@/modules/agents/speaks";
@@ -85,6 +86,7 @@ import {
   type ProactiveKind,
   proactiveSendMode,
   resolveTemplateChoice,
+  type TemplateChoice,
   type TemplateDefinition,
   type TemplateOccasion,
 } from "@/modules/service-window/service";
@@ -112,6 +114,7 @@ import { lastAssistantText, recursionLimitFor } from "./graph";
 import { owesHandbackNote } from "./handback";
 import { clearTurnInFlight, markTurnInFlight } from "./inflight";
 import { drainPendingIngest } from "./ingest-drain";
+import { closingLineHeldForJson, emitJsonHeldBack } from "./json-held-back";
 import {
   conversationDividerMessage,
   DATA_FENCE,
@@ -129,6 +132,7 @@ import {
   buildCallbacks,
   buildModelAndGraph,
   buildToolset,
+  followUpTurnModel,
   loadAgentConfig,
 } from "./prepare";
 import {
@@ -145,6 +149,7 @@ import {
   inertToolsFor,
   isNudgeSilent,
   proactiveReply,
+  saysNothing,
   withFollowupSilenceChannel,
   withoutLoneSilenceTool,
 } from "./silence";
@@ -174,9 +179,16 @@ import {
   type HandoffTurnState,
   handoffAnsweredTheTurn,
   handoffDeclaredSilence,
+  handoffLanded,
   ownerChangedByTurn,
   ownTransfer,
+  transferUnderClaim,
 } from "./tools/native";
+import {
+  markedSensitive,
+  sensitiveToolNames,
+  TurnValueLog,
+} from "./tools/sensitive";
 
 // agentNudge consumption: an inbound domain event (correlated to a conversation thread) is
 // injected into that thread as a NORMALIZED system turn (never the raw external JSON, so injection
@@ -219,6 +231,10 @@ export interface AgentNudge {
   // reminder that already went unanswered is the reason this one is due, not a duplicate of it.
   framing?: "operator_event" | "snoozed_reminder";
   instructions?: string;
+  // The occasion carries what a sensitive tool answered (a reminder of the booking it declared):
+  // the directive is marked like the call (tools/sensitive.ts), so no trace or later replay records
+  // it with content. Never rendered.
+  sensitive?: boolean;
   // For a follow-up sequence: the 1-based step that fired. Surfaced on the conversation timeline
   // ("Follow-up N enviado") and in the flow log. Undefined for non-sequenced nudges (inbound events).
   step?: number;
@@ -241,6 +257,8 @@ export interface AgentNudge {
 
 export interface NudgeTemplateOccasion {
   kind: ProactiveKind;
+  // A follow-up step's own template.
+  stepChoice?: TemplateChoice;
   offsetHours?: number;
   appointment?: Omit<AppointmentFacts, "fallbackTimezone">;
 }
@@ -255,6 +273,7 @@ function templateOccasionOf(
   if (!t) return undefined;
   return {
     kind: t.kind,
+    stepChoice: t.stepChoice,
     offsetHours: t.offsetHours,
     appointment: t.appointment
       ? { ...t.appointment, fallbackTimezone: timezone }
@@ -354,6 +373,9 @@ export interface RunAgentNudgeParams {
   tenantId: bigint;
   threadId: string;
   nudge: AgentNudge;
+  // The same nudge worded in the agent's timezone, which only the loaded agent knows. When set, it
+  // replaces `nudge` from there on.
+  nudgeIn?: (timezone: string) => AgentNudge;
   postActions?: NudgePostActions;
   // Nothing for the model to do: the occasion is only its post-actions (a follow-up's closing step
   // left without instructions). They run under the same gates and the model is never reached, so
@@ -378,6 +400,10 @@ export interface RunAgentNudgeParams {
   // instead, because a transfer would take the conversation from the person who holds it. Honored only
   // with `requireLiveBotOwnership`, the mode whose probe reads the live state the question needs.
   holder?: "bot" | "snoozed-human";
+  // The turn generates on the follow-up turns' own model (`settings.followUpModel`) instead of the
+  // agent's, when one is set. Only the two follow-up ladders pass it; every other caller keeps the
+  // agent's model. One that is set and cannot run answers `agent-unavailable` (the ladders retry it).
+  followUpModel?: boolean;
   // The agent the caller validated its plan against. The inbox's agent is re-read here, and a different
   // one (the inbox was rebound in between) answers `no-agent` instead of running someone else's plan.
   expectAgentId?: bigint;
@@ -461,6 +487,19 @@ export const OPERATOR_EVENT_NOTE_PREFIX =
 export const OUTSIDE_WINDOW_NOTE_PREFIX =
   "⏳ Fora da janela de 24h do WhatsApp: a mensagem abaixo NÃO foi enviada ao cliente. " +
   "Para reengajar fora da janela, configure um template aprovado (HSM) na aba Comportamento do agente.\n\n";
+
+// The same window note on a TRANSFER the window closed on, where the remedy above is the wrong one:
+// the default template is never sent for a transfer, so configuring it changes nothing. The operator
+// is told the customer was not warned and what does warn them.
+export const OUTSIDE_WINDOW_HANDOFF_NOTE_PREFIX =
+  "⏳ Fora da janela de 24h do WhatsApp: a conversa foi transferida, mas a mensagem abaixo NÃO foi enviada ao cliente, e ele não foi avisado da transferência. " +
+  'Envie um template pelo Chatwoot para avisá-lo, ou configure um template para a situação "Transferência para a equipe" na aba Comportamento do agente.\n\n';
+
+// And the note when the transfer's own template did go out: the customer was warned, and the line
+// the model promised stays with the team, since the template may say less.
+export function outsideWindowHandoffSentNotePrefix(template: string): string {
+  return `⏳ Fora da janela de 24h do WhatsApp: o cliente recebeu o template de transferência "${template}". A mensagem abaixo, escrita pelo agente para a transferência, NÃO foi enviada:\n\n`;
+}
 
 // External free-text is UNTRUSTED (the inbound poster controls it). Collapse control chars and
 // newlines to a single line (so it cannot forge multi-line "system" framing), drop the data fence
@@ -618,8 +657,19 @@ interface NudgeClosing {
 // the conversation over with a note, and a generation that failed can still deliver a promised
 // handoff line before it throws. Written here, around the whole turn, for whichever way it ended
 // without that line, so no message the turn created goes unnamed.
-export async function runAgentNudge(
+// The whole turn, its closing lines included, runs inside a sensitive scope that asks the turn's
+// TurnValueLog once one exists (src/lib/sensitive-scope.ts).
+export function runAgentNudge(
   params: RunAgentNudgeParams,
+): Promise<RunAgentNudgeOutcome> {
+  return withLateSensitiveScope((bindSensitive) =>
+    runScopedAgentNudge(params, bindSensitive),
+  );
+}
+
+async function runScopedAgentNudge(
+  params: RunAgentNudgeParams,
+  bindSensitive: (sensitive: () => boolean) => void,
 ): Promise<RunAgentNudgeOutcome> {
   const turnStartedAt = performance.now();
   const closing: NudgeClosing = {
@@ -635,7 +685,12 @@ export async function runAgentNudge(
   };
   let threw = false;
   try {
-    return await runAgentNudgeBody(params, closing, turnStartedAt);
+    return await runAgentNudgeBody(
+      params,
+      closing,
+      turnStartedAt,
+      bindSensitive,
+    );
   } catch (err) {
     threw = true;
     throw err;
@@ -665,6 +720,10 @@ export async function runAgentNudge(
   }
 }
 
+function directiveMarked<M extends BaseMessage>(m: M, nudge: AgentNudge): M {
+  return nudge.sensitive === true ? markedSensitive(m) : m;
+}
+
 function promptCapture(closing: NudgeClosing): {
   full?: { kind: "system_prompt"; text: string };
 } {
@@ -677,6 +736,7 @@ async function runAgentNudgeBody(
   params: RunAgentNudgeParams,
   closing: NudgeClosing,
   turnStartedAt: number,
+  bindSensitive: (sensitive: () => boolean) => void,
 ): Promise<RunAgentNudgeOutcome> {
   const base = params.base ?? basePrisma;
   const parsed = parseThreadId(params.threadId);
@@ -820,7 +880,21 @@ async function runAgentNudgeBody(
   // gate that produced them. Everything downstream (toolset, graph, guardrail) reads this binding,
   // so the block reaches all three without a second name to keep in sync.
   let cfg: AgentConfig = loaded.cfg;
+  // The follow-up turns' own model, resolved before any gate spends anything. Unset is the agent's
+  // model (undefined); set and unable to run holds the step as the agent's own unresolvable credential
+  // does, and never falls back to the agent's key. A step that only closes reaches no model, so it
+  // is not held.
+  const turnModel = params.followUpModel ? followUpTurnModel(cfg) : undefined;
+  if (turnModel === null && !params.postActionsOnly) {
+    logger.info(
+      "agentNudge: the follow-up turns' own model cannot run (conv=%s), nothing posted",
+      String(conversationId),
+    );
+    return "agent-unavailable";
+  }
   const contactInboxId = cfg.contactInboxId;
+  if (params.nudgeIn)
+    params = { ...params, nudge: params.nudgeIn(cfg.timezone) };
   const templateOccasion = templateOccasionOf(params.nudge, cfg.timezone);
 
   // Invoke on the SAME per-contact-inbox memory thread the reactive turn uses
@@ -1889,28 +1963,34 @@ async function runAgentNudgeBody(
                 // Asked after the screening and before the transfer: the screening was a wait, and inside
                 // `ownTransfer` the in-flight mark makes the ownership reads look past the turn's own change.
                 if (!(await toolFence())) return "drop";
+                // Under the turn's one reservation. A policy with no line is a SILENT transfer: said
+                // so, as the reactive binding does, or the model's own next reply could still reach
+                // the customer before the mirror catches up.
                 const handed = await ownTransfer(
                   handoffState,
-                  () =>
-                    applyGuardrailHandoff({
-                      client,
-                      conversationId,
-                      instanceId,
-                      handoff: nudgeCfg.handoffConfig,
-                      direction: "output",
-                      flow,
-                      stillWanted: toolFence,
-                    }),
+                  async () =>
+                    handoffLanded(
+                      await transferUnderClaim(
+                        handoffState,
+                        {
+                          line: d.reply,
+                          byOperator: true,
+                          silent: d.reply === null,
+                        },
+                        () =>
+                          applyGuardrailHandoff({
+                            client,
+                            conversationId,
+                            instanceId,
+                            handoff: nudgeCfg.handoffConfig,
+                            direction: "output",
+                            flow,
+                            stillWanted: toolFence,
+                          }),
+                      ),
+                    ),
                   (r) => r,
                 );
-                handoffState.completed = handed;
-                if (handed) {
-                  handoffState.customerMessage = d.reply;
-                  handoffState.lineByOperator = true;
-                  // A policy with no line is a SILENT transfer: said so, as the reactive binding does, or
-                  // the model's own next reply could still reach the customer before the mirror catches up.
-                  handoffState.declinedToSpeak = d.reply === null;
-                }
                 // Not landing is a failed transfer, not a dropped line (see the reactive binding).
                 return handed ? "handed" : "failed";
               },
@@ -1936,118 +2016,152 @@ async function runAgentNudgeBody(
   );
   // What this turn survives, for the turn-errors message the closing block posts.
   const turnErrors = new TurnErrors();
-  const graph = await buildModelAndGraph(cfg, tools, {
-    standingNotices,
-    makeModel: params.deps?.makeModel,
-    checkpointer,
-    // NOTE: THE SAME SEAM THE REACTIVE TURN HANDS DOWN: a nudge runs from a scheduler job that
-    // `/reset` retires, and the asks above and below sit BETWEEN steps while a tool call happens
-    // inside one, so without this a retirement during the model call leaves `set_labels` and
-    // `set_custom_attribute` free to write to a conversation the operator just cleared. Always
-    // present, because the local helper also reads the switch, the mode and the owner per hop, which
-    // can change even under a nudge nothing scheduled.
-    stillWanted: toolFence,
-    // NOTE: a reply that waited past the capacity threshold for a model permit: the operator's
-    // signal that the instance, not the model, is what the customer is waiting on.
-    onModelPermitWait: (wait) =>
-      emitCapacityWait(flow, "model_semaphore", wait),
-    // NOTE: to the graph's model call and tool boundary, never to `graph.invoke` (see
-    // BuildAgentGraphParams.signal).
-    signal: params.signal,
-    // NOTE: the same line the reactive turn leaves: a proactive send that only worked on the second
-    // attempt must not read like a clean one in the Logs.
-    onModelRetry: ({ attempt, provider, model }) => {
-      turnErrors.modelRetried();
-      emitFlowEvent(flow, {
-        stage: "generate",
-        level: "info",
-        status: "ok",
-        // NOTE: the retry can happen on either model, and the row names the one that made it. The
-        // labels ride on the event rather than being defaulted here, so there is no default to get
-        // wrong.
-        provider,
-        model,
-        // NOTE: written before the retry runs; a retry that also comes back empty fails the send,
-        // and that is the line that alerts.
-        detail: { retriedEmptyResponse: attempt, willRetry: true },
-      });
+  // A nudge that may only note writes to the human handling the conversation, not to the customer,
+  // so the rule that holds back JSON from a customer reply does not apply to it. Any other nudge's
+  // JSON is held by the graph and kept here (`heldJsonDraft`): only the send knows whether the text
+  // reaches the customer as free text, or as a template or a note when the window closed meanwhile.
+  let heldJsonDraft: string | null = null;
+  // Set where a template or a note carrying the held text is posted.
+  let heldJsonSent = false;
+  // The held draft's line, on whatever end the step takes: the graph's own failure included.
+  const reportHeldJson = () => {
+    if (heldJsonDraft !== null && !heldJsonSent) emitJsonHeldBack(flow);
+  };
+  const graph = await buildModelAndGraph(
+    canMessagePre ? cfg : { ...cfg, allowJsonReply: true },
+    tools,
+    {
+      standingNotices,
+      makeModel: params.deps?.makeModel,
+      ...(turnModel ? { primaryModel: turnModel } : {}),
+      checkpointer,
+      // NOTE: THE SAME SEAM THE REACTIVE TURN HANDS DOWN: a nudge runs from a scheduler job that
+      // `/reset` retires, and the asks above and below sit BETWEEN steps while a tool call happens
+      // inside one, so without this a retirement during the model call leaves `set_labels` and
+      // `set_custom_attribute` free to write to a conversation the operator just cleared. Always
+      // present, because the local helper also reads the switch, the mode and the owner per hop, which
+      // can change even under a nudge nothing scheduled.
+      stillWanted: toolFence,
+      // NOTE: a reply that waited past the capacity threshold for a model permit: the operator's
+      // signal that the instance, not the model, is what the customer is waiting on.
+      onModelPermitWait: (wait) =>
+        emitCapacityWait(flow, "model_semaphore", wait),
+      onJsonHeldBack: (text) => {
+        heldJsonDraft = text;
+      },
+      // NOTE: to the graph's model call and tool boundary, never to `graph.invoke` (see
+      // BuildAgentGraphParams.signal).
+      signal: params.signal,
+      // NOTE: the same line the reactive turn leaves: a proactive send that only worked on the second
+      // attempt must not read like a clean one in the Logs.
+      onModelRetry: ({ attempt, provider, model }) => {
+        turnErrors.modelRetried();
+        emitFlowEvent(flow, {
+          stage: "generate",
+          level: "info",
+          status: "ok",
+          // NOTE: the retry can happen on either model, and the row names the one that made it. The
+          // labels ride on the event rather than being defaulted here, so there is no default to get
+          // wrong.
+          provider,
+          model,
+          // NOTE: written before the retry runs; a retry that also comes back empty fails the send,
+          // and that is the line that alerts.
+          detail: { retriedEmptyResponse: attempt, willRetry: true },
+        });
+      },
+      // A fallback that ANSWERS produces a successful turn, so nothing else on it would ever say the
+      // primary was down: the reply went out, the customer was served, and the only trace would be a
+      // usage row under another model's name. Warn rather than info — this is the operator's one
+      // signal that a provider they are paying for is not taking their traffic.
+      onModelFallback: (info) => {
+        turnErrors.fallbackAnswered(info);
+        emitFallbackAnswered(
+          flow,
+          "generate",
+          (turnModel ?? cfg.mc).provider,
+          info,
+        );
+      },
+      // NOTE: the turn's real ending when there was a second provider and it failed too. ATTRIBUTION,
+      // not a second alarm, so `info` while `status` stays "error": the `generate` stage around this
+      // call emits its OWN error when the turn throws, and alert coalescing keys on (channel, stage,
+      // level), so a second `generate`/`error` would page twice for one outage. This line only says
+      // WHICH model died, since the stage is labelled with the primary by construction.
+      onModelFallbackFailed: (info) =>
+        emitFallbackFailed(flow, "generate", info),
+      // The mirror image, and it fires BEFORE any failure: a fallback the operator configured and that
+      // cannot be built leaves the turn with nothing behind it, which is indistinguishable from having
+      // configured none. Reported once per turn build rather than on the failure, because by then it
+      // is too late to be the warning it needs to be.
+      onModelFallbackUnavailable: ({ provider, model, reason }) =>
+        emitFlowEvent(flow, {
+          stage: "generate",
+          level: "warn",
+          status: "ok",
+          provider,
+          model,
+          detail: { fallbackUnavailable: reason },
+        }),
+      // The same thread as the reactive turn, so the same repair, and the same line when it is this
+      // turn that makes it.
+      onDanglingToolCalls: ({ calls }) =>
+        emitFlowEvent(flow, {
+          stage: "memory",
+          level: "info",
+          status: "ok",
+          detail: { reason: "repaired_dangling_tool_call", calls },
+        }),
+      onUnansweredInputs: ({ directives, duplicates }) =>
+        emitFlowEvent(flow, {
+          stage: "memory",
+          level: "info",
+          status: "ok",
+          detail: {
+            reason: "repaired_unanswered_inputs",
+            directives,
+            duplicates,
+          },
+        }),
+      onContradictedHandoff: ({ calls }) =>
+        emitFlowEvent(flow, {
+          stage: "generate",
+          level: "info",
+          status: "ok",
+          detail: { handoffIgnored: "resolve_in_same_step", calls },
+        }),
+      // The proactive turn runs on the SAME thread as the reactive one, so it is subject to the same
+      // ceiling and has to leave the same trace. INFO for the reason given in runtime.ts.
+      onThreadRead: (thread) => turnValues.read(thread),
+      onHistoryTrim: ({ kept, dropped, tokens }) =>
+        emitFlowEvent(flow, {
+          stage: "generate",
+          level: "info",
+          status: "ok",
+          detail: {
+            historyKept: kept,
+            historyDropped: dropped,
+            historyTokens: tokens,
+          },
+        }),
     },
-    // A fallback that ANSWERS produces a successful turn, so nothing else on it would ever say the
-    // primary was down: the reply went out, the customer was served, and the only trace would be a
-    // usage row under another model's name. Warn rather than info — this is the operator's one
-    // signal that a provider they are paying for is not taking their traffic.
-    onModelFallback: (info) => {
-      turnErrors.fallbackAnswered(info);
-      emitFallbackAnswered(flow, "generate", cfg.mc.provider, info);
-    },
-    // NOTE: the turn's real ending when there was a second provider and it failed too. ATTRIBUTION,
-    // not a second alarm, so `info` while `status` stays "error": the `generate` stage around this
-    // call emits its OWN error when the turn throws, and alert coalescing keys on (channel, stage,
-    // level), so a second `generate`/`error` would page twice for one outage. This line only says
-    // WHICH model died, since the stage is labelled with the primary by construction.
-    onModelFallbackFailed: (info) => emitFallbackFailed(flow, "generate", info),
-    // The mirror image, and it fires BEFORE any failure: a fallback the operator configured and that
-    // cannot be built leaves the turn with nothing behind it, which is indistinguishable from having
-    // configured none. Reported once per turn build rather than on the failure, because by then it
-    // is too late to be the warning it needs to be.
-    onModelFallbackUnavailable: ({ provider, model, reason }) =>
-      emitFlowEvent(flow, {
-        stage: "generate",
-        level: "warn",
-        status: "ok",
-        provider,
-        model,
-        detail: { fallbackUnavailable: reason },
-      }),
-    // The same thread as the reactive turn, so the same repair, and the same line when it is this
-    // turn that makes it.
-    onDanglingToolCalls: ({ calls }) =>
-      emitFlowEvent(flow, {
-        stage: "memory",
-        level: "info",
-        status: "ok",
-        detail: { reason: "repaired_dangling_tool_call", calls },
-      }),
-    onUnansweredInputs: ({ directives, duplicates }) =>
-      emitFlowEvent(flow, {
-        stage: "memory",
-        level: "info",
-        status: "ok",
-        detail: {
-          reason: "repaired_unanswered_inputs",
-          directives,
-          duplicates,
-        },
-      }),
-    onContradictedHandoff: ({ calls }) =>
-      emitFlowEvent(flow, {
-        stage: "generate",
-        level: "info",
-        status: "ok",
-        detail: { handoffIgnored: "resolve_in_same_step", calls },
-      }),
-    // The proactive turn runs on the SAME thread as the reactive one, so it is subject to the same
-    // ceiling and has to leave the same trace. INFO for the reason given in runtime.ts.
-    onHistoryTrim: ({ kept, dropped, tokens }) =>
-      emitFlowEvent(flow, {
-        stage: "generate",
-        level: "info",
-        status: "ok",
-        detail: {
-          historyKept: kept,
-          historyDropped: dropped,
-          historyTokens: tokens,
-        },
-      }),
-  });
+  );
   // Its tool calls on the flow log, as a reactive turn's are: a follow-up that hands over or stays
   // silent is counted where every other one is (docs/dashboard.md). Settled when the turn ends,
   // however it ends, so a tool that failed on every call is the turn's one `warn`.
   const toolLogger = new ToolFlowLogger(flow, {
     logValues: cfg.logToolValues,
     tools,
+    onModelInput: (m) => turnValues.heard(m),
     handedOff: () => handoffState.completed === true,
   });
+  // Whether text this turn wrote may be logged with its values (sensitive.ts, TurnValueLog).
+  const turnValues = new TurnValueLog(
+    cfg.logToolValues,
+    sensitiveToolNames(tools),
+  );
+  turnValues.calledBy(() => toolLogger.calledTools());
+  bindSensitive(turnValues.sensitive);
   if (cfg.turnErrors !== "off") {
     const format = cfg.turnErrors;
     closing.turnErrors = async () => {
@@ -2079,6 +2193,8 @@ async function runAgentNudgeBody(
       base,
       persistUsage: params.deps?.persistUsage,
       node: "nudge",
+      // NOTE: priced on the model that ran, the follow-up turns' own when one is set.
+      ...(turnModel ? { billedModel: turnModel } : {}),
       // Same id as the ExecutionLog turn → the Langfuse trace correlates 1:1 with our Logs.
       turnId: flow.turnId,
       tools,
@@ -2167,9 +2283,59 @@ async function runAgentNudgeBody(
       // Same sink as this turn's own callbacks (see the buildCallbacks call above).
       persistUsage: params.deps?.persistUsage,
       langfuseCfg: cfg.langfuseCfg,
-      logValues: cfg.logToolValues,
+      logValues: turnValues.logged,
+      sensitiveRead: turnValues.sensitive,
       proactive: true,
     })("output", text);
+
+  // THE TRANSFER'S OWN TEMPLATE, outside the window: the one template written to tell the
+  // customer the conversation went to the team. Never the default or another kind's
+  // (`resolveTemplateChoice` gives a transfer its own or nothing), so null without one, and null when
+  // a value renders empty or the send fails: the caller's note then says the customer was not told.
+  // "stale" when the run was retired while the definitions were read, the one wait before the send.
+  const sendHandoffTemplate = async (): Promise<
+    { name: string; content: string } | null | "stale"
+  > => {
+    // A run that may only leave notes never reaches the customer, a transfer's template included.
+    if (!canMessagePre || !cfg.serviceWindowConfig.templates.handoff)
+      return null;
+    let definitions: TemplateDefinition[] = [];
+    if (cfg.chatwootInboxId !== null) {
+      try {
+        definitions = await client.listTemplateDefinitions(cfg.chatwootInboxId);
+      } catch {
+        definitions = [];
+      }
+    }
+    const payload = buildTemplatePayload(
+      cfg.serviceWindowConfig,
+      cfg.contactName,
+      { kind: "handoff" },
+      definitions,
+    );
+    if (!payload) return null;
+    if (!(await stillWanted())) return "stale";
+    try {
+      delivered = true;
+      keepSentId(await client.sendTemplate(conversationId, payload));
+    } catch (e) {
+      logger.warn(
+        "agentNudge handoff template failed to send (conv=%s template=%s): %s",
+        String(conversationId),
+        payload.name,
+        e instanceof Error ? e.message : String(e),
+      );
+      return null;
+    }
+    await recordProactiveSpeech();
+    logger.info(
+      "agentNudge handoff templated (outside 24h window): conv=%s source=%s template=%s",
+      String(conversationId),
+      params.nudge.source,
+      payload.name,
+    );
+    return { name: payload.name, content: payload.content };
+  };
 
   // What the transfer promised the customer, delivered on the way OUT of the turn, whatever
   // the way out is: the tool can complete the transfer and the model's next step then throw, and no
@@ -2178,31 +2344,41 @@ async function runAgentNudgeBody(
   // or null when nothing was promised. Two call sites, exclusive because the failure path rethrows;
   // a third owns the at-most-once question, since a promise delivered twice is a duplicate message.
   const deliverPromisedLine = async (): Promise<
-    "messaged" | "noted-window" | "silent" | "stale" | null
+    "messaged" | "templated" | "noted-window" | "silent" | "stale" | null
   > => {
     if (!handoffAnsweredTheTurn(handoffState)) return null;
     const line = handoffState.customerMessage;
-    // Outside the window a free-form send is the one the provider refuses, and an approved template
-    // says nothing about a transfer, so neither reaches the customer. The operator gets the sentence
-    // instead, explained, like any other proactive text that could not be sent.
+    // Outside the window the provider refuses a free-form send and the default template says nothing
+    // about a transfer: the transfer's own template is what reaches the customer, when there is one,
+    // and the operator gets the sentence either way, explained like any unsent proactive text.
     //
     // What it carries is the line the MODEL wrote, on both paths that reach here and not only the
     // one that never screened it: a private note is written to the operator, and what the operator
     // needs to read is what the transfer promised. A judge that objected to it has already said so,
     // in its own note on this same conversation.
     const noteOutsideWindow = async () => {
+      const sent = await sendHandoffTemplate();
+      if (sent === "stale") return "stale" as const;
       delivered = true;
       await client.sendPrivateNote(
         conversationId,
-        `${OUTSIDE_WINDOW_NOTE_PREFIX}${handoffState.lineByOperator ? line : literalForChatwoot(line)}`,
+        `${sent ? outsideWindowHandoffSentNotePrefix(sent.name) : OUTSIDE_WINDOW_HANDOFF_NOTE_PREFIX}${handoffState.lineByOperator ? line : literalForChatwoot(line)}`,
       );
-      return "noted-window" as const;
+      return sent ? ("templated" as const) : ("noted-window" as const);
     };
     try {
       // NOTE: asked ONCE, after the screening and not before it: the handoff path skips the ownership
       // probe (`handedOff` short-circuits it), so nothing between the check above this function and
       // here can change the answer. The screening below is a model call, a stretch worth re-reading.
       if (sendModeNow() !== "freeform") return await noteOutsideWindow();
+      if (
+        closingLineHeldForJson(line, {
+          byOperator: handoffState.lineByOperator === true,
+          allowJsonReply: cfg.allowJsonReply,
+          flow,
+        })
+      )
+        return "silent";
       const lineDecision = await screenOutput(line);
       const line2 = screenedText(lineDecision, line);
       const line2ByOperator = guardrailTripped(lineDecision)
@@ -2625,6 +2801,8 @@ async function runAgentNudgeBody(
           )?.messages ?? [])
         : [];
     const carriedHandback = handbackDeferred && owesHandbackNote(before);
+    // The thread as it stood, when the line above read it (runtime.ts gives the reason).
+    if (handbackDeferred || directiveKey !== null) turnValues.read(before);
     closing.generating = true;
     closing.promptAudit = cfg.systemPromptAudit;
     result = await graph
@@ -2634,17 +2812,20 @@ async function runAgentNudgeBody(
             // The deferred note, before the directive, for the reason the reactive turn gives at its
             // own invoke (../graph/runtime.ts): the write had to wait, the correction did not.
             ...(carriedHandback ? [humanHandbackMessage(conversationId)] : []),
-            nudgeMessage(
-              renderNudge(
-                params.nudge,
-                canMessagePre,
-                // Asked of THIS turn's assembled toolset, not of the config that asked for it: a
-                // grant that produced no bound tool would otherwise have the directive name one.
-                followupSilenceChannel(nudgeCfg, tools),
+            directiveMarked(
+              nudgeMessage(
+                renderNudge(
+                  params.nudge,
+                  canMessagePre,
+                  // Asked of THIS turn's assembled toolset, not of the config that asked for it: a
+                  // grant that produced no bound tool would otherwise have the directive name one.
+                  followupSilenceChannel(nudgeCfg, tools),
+                ),
+                conversationId,
+                nudgeOccasionKey(instanceId, conversationId, params.nudge),
+                turnInputId(directiveKey, before, isNudgeTurn),
               ),
-              conversationId,
-              nudgeOccasionKey(instanceId, conversationId, params.nudge),
-              turnInputId(directiveKey, before, isNudgeTurn),
+              params.nudge,
             ),
           ],
         },
@@ -2655,7 +2836,8 @@ async function runAgentNudgeBody(
         // that happens BEFORE the post-generation retirement check below, so it asks first: outside
         // the window it posts an operator note, which a /reset that retired this job during the
         // failed invoke should not be followed by.
-        if (await stillWanted()) await deliverPromisedLine();
+        reportHeldJson();
+        if (await stillWanted().catch(() => false)) await deliverPromisedLine();
         throw e;
       });
   } finally {
@@ -2816,17 +2998,19 @@ async function runAgentNudgeBody(
     // Silence via the explicit sentinel / narrated-emptiness guard (never post that), else strip any
     // stray sentinel occurrence from a real reply so it can't leak into the customer message.
     const drafted = proactiveReply(lastAssistantText(result.messages));
+    turnValues.read(result.messages);
     const hiddenNotes = hiddenNotesThisTurn(result.messages as BaseMessage[]);
     if (hiddenNotes.length > 0)
       emitFlowEvent(flow, {
         stage: "generate",
         status: "ok",
-        detail: hiddenNotesDetail(hiddenNotes, cfg.logToolValues),
+        // A note beside a sensitive call can repeat its arguments, or quote its result.
+        detail: hiddenNotesDetail(hiddenNotes, turnValues.logged()),
       });
     // An approved document is owed to the customer whatever the agent wrote: a silence there would
     // keep the PDF the team just released.
-    const silent = drafted.silent && !approved;
-    const reply = drafted.text || (approved ? approved.caption : "");
+    let silent = drafted.silent && !approved;
+    let reply = drafted.text || (approved ? approved.caption : "");
 
     // 5. Re-check ownership at post time (a human may have taken over during the model call), for
     // BOTH the customer message and the post-actions. The live-gated path re-probes Chatwoot (the
@@ -2895,6 +3079,26 @@ async function runAgentNudgeBody(
         return refused(await noteOperatorEvent());
       }
       canMessagePost = owned === "ours";
+    }
+
+    // THE JSON RULE, asked once every model call is behind: a held draft that will not reach the
+    // customer as free text (the window closed or a person took over during the turn) goes where the
+    // send now goes, a template or a note, never the free-form send even if the clock moves back, and
+    // the branch that posts it says so (`heldJsonSent`).
+    // Every other end leaves it held, and the closing line of this function says why. Not over a
+    // silence the model chose, which has its own end (a hand-over to a person, below). A draft that
+    // says nothing once the JSON rule is waived (`{"` alone) is silence.
+    const heldDraft: string | null = heldJsonDraft;
+    const restored =
+      heldDraft !== null &&
+      !(canMessagePre && canMessagePost && sendModeNow() === "freeform") &&
+      chosenSilence(result.messages as BaseMessage[]) === null
+        ? proactiveReply(heldDraft).text
+        : "";
+    const jsonRestored = restored !== "" && !saysNothing(restored);
+    if (jsonRestored) {
+      reply = restored;
+      silent = false;
     }
 
     // Deterministic post-actions applied by the SYSTEM whenever the step fires and the bot still owns
@@ -2999,7 +3203,12 @@ async function runAgentNudgeBody(
     // conversation resolved by the post-actions, and a window that shut meanwhile turns the send into
     // one the provider refuses. A completed transfer left through `deliverPromisedLine` and never
     // reaches this branch.
-    if (canMessagePre && canMessagePost && sendModeNow() === "freeform") {
+    if (
+      !jsonRestored &&
+      canMessagePre &&
+      canMessagePost &&
+      sendModeNow() === "freeform"
+    ) {
       // The one branch whose text the CUSTOMER reads, so the one branch that is screened. A failed
       // send still throws here: nothing has been done to the conversation that a retry cannot repeat,
       // so the job should run again rather than swallow the miss.
@@ -3068,16 +3277,19 @@ async function runAgentNudgeBody(
         return refused("silent");
       }
       if (decision.kind === "handed-off" && canMessagePost) {
-        const handed = await applyGuardrailHandoff({
-          client,
-          conversationId,
-          instanceId,
-          handoff: cfg.handoffConfig,
-          direction: "output",
-          flow,
-          stillWanted,
-        });
-        handoffState.completed = handed;
+        const handed = handoffLanded(
+          await transferUnderClaim(handoffState, undefined, () =>
+            applyGuardrailHandoff({
+              client,
+              conversationId,
+              instanceId,
+              handoff: cfg.handoffConfig,
+              direction: "output",
+              flow,
+              stillWanted,
+            }),
+          ),
+        );
         // The transfer is one or two requests, and the send below is still ahead.
         if (!(await stillWanted())) return refused(standDown());
         // A transfer that did not land sends no line promising a person, and the ladder's resolve
@@ -3094,27 +3306,32 @@ async function runAgentNudgeBody(
           return refused("silent");
         }
         // The window closed during the judge's call or the transfer. The ordinary template below says
-        // nothing about a transfer, so it is not sent in the line's place: the operator gets the line
-        // as a note, which is what `deliverPromisedLine` does for the tool's own transfer.
+        // nothing about a transfer, so it is not sent in the line's place: the transfer's own template
+        // goes when there is one, and the operator gets the line as a note, which is what
+        // `deliverPromisedLine` does for the tool's own transfer.
         if (screened !== null && sendModeNow() !== "freeform") {
+          const sent = await sendHandoffTemplate();
+          if (sent === "stale") return refused(standDown());
           delivered = true;
           await client.sendPrivateNote(
             conversationId,
-            `${OUTSIDE_WINDOW_NOTE_PREFIX}${screenedIsOperator ? screened : literalForChatwoot(screened)}`,
+            `${sent ? outsideWindowHandoffSentNotePrefix(sent.name) : OUTSIDE_WINDOW_HANDOFF_NOTE_PREFIX}${screenedIsOperator ? screened : literalForChatwoot(screened)}`,
           );
-          await rememberDraftNoted("window", screened);
+          if (sent) await rememberTemplateSent(sent.content);
+          else await rememberDraftNoted("window", screened);
           // The transfer carried no file, so the approved document is the person's to send, said
           // beside the line as on the in-window transfer.
           if (approved) {
             delivered = true;
             await client.sendPrivateNote(conversationId, approved.heldNote);
           }
-          markFollowUp("noted-window");
+          const windowOutcome = sent ? "templated" : "noted-window";
+          markFollowUp(windowOutcome);
           await applyPostActions({
             canMessage: canMessagePost,
             allowResolve: false,
           });
-          return settled("noted-window");
+          return settled(windowOutcome);
         }
       }
       if (screened === null) {
@@ -3228,6 +3445,7 @@ async function runAgentNudgeBody(
         if (payload) {
           delivered = true;
           keepSentId(await client.sendTemplate(conversationId, payload));
+          heldJsonSent = true;
           await recordProactiveSpeech();
           await rememberTemplateSent(payload.content);
           logger.info(
@@ -3249,6 +3467,7 @@ async function runAgentNudgeBody(
         conversationId,
         `${OUTSIDE_WINDOW_NOTE_PREFIX}${literalForChatwoot(reply)}`,
       );
+      heldJsonSent = true;
       await rememberDraftNoted("window", reply);
       logger.info(
         "agentNudge noted (outside 24h window, no template): conv=%s source=%s",
@@ -3269,6 +3488,7 @@ async function runAgentNudgeBody(
     }
     delivered = true;
     await client.sendPrivateNote(conversationId, literalForChatwoot(reply));
+    heldJsonSent = true;
     await rememberDraftNoted("held", reply);
     logger.info(
       "agentNudge noted: conv=%s source=%s",
@@ -3279,6 +3499,6 @@ async function runAgentNudgeBody(
     await applyPostActions({ canMessage: canMessagePost });
     return settled("noted");
   };
-  const ended = await afterGeneration();
+  const ended = await afterGeneration().finally(reportHeldJson);
   return ended.undo ? rollBack(ended.outcome) : ended.outcome;
 }

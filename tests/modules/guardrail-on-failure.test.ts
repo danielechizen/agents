@@ -13,6 +13,11 @@ import {
 } from "@/modules/guardrails/settings";
 import { dbProbeFailed } from "@/tests/db-gate";
 import { clearFlowLog, flowLogRows } from "../utils/flowlog";
+import { captureProcessLog } from "../utils/process-log";
+import {
+  EMPTY_FAILURES,
+  passRawModelFailures,
+} from "../utils/raw-model-failures";
 import { guardrailModel } from "../utils/scripted-models";
 
 // `guardrails.onFailure: "hold"`: a screening that could not judge stops the message as a hand-over
@@ -206,6 +211,92 @@ describe.skipIf(!dbUp)("a guardrail that could not judge, under hold", () => {
       unchecked: false,
       held: true,
     });
+  });
+
+  // The bug it catches: a failure with nothing to say read as a clean screening, on one call or on
+  // one half of the split output screening.
+  test("a chat verdict that fails with an empty message is a failure: handed over under hold, unavailable under pass", async () => {
+    const raw = passRawModelFailures();
+    try {
+      for (const thrown of EMPTY_FAILURES) {
+        const failing = (() =>
+          guardrailModel(async () => {
+            throw thrown;
+          })) as never;
+        const f = flow();
+        const gate = buildGuardrailGate({
+          langfuseCfg: null,
+          cfg: held({
+            input: { ...cfg().input, handoffMessage: "LINHA-ENTRADA" },
+          }),
+          apiKey: "k",
+          flow: f,
+          makeModel: failing,
+        });
+        expect(await gate("input", CUSTOMER)).toEqual({
+          kind: "handed-off",
+          reply: "LINHA-ENTRADA",
+        });
+        expect((await lines(f.turnId))[0]?.detail).toMatchObject({
+          outcome: "analysis_failed",
+          held: true,
+        });
+
+        const reports: GuardrailReport[] = [];
+        const passing = buildGuardrailGate({
+          langfuseCfg: null,
+          cfg: cfg(),
+          apiKey: "k",
+          flow: flow(),
+          makeModel: failing,
+          announce: (r) => {
+            reports.push(r);
+          },
+        });
+        expect(await passing("input", CUSTOMER)).toEqual({
+          kind: "unavailable",
+          modelRan: true,
+        });
+        expect(reports).toMatchObject([
+          { outcome: "unavailable", cause: "analysis_failed" },
+        ]);
+
+        const relevanceFails = (() =>
+          guardrailModel(async (msgs) => {
+            if (
+              msgs.some((m) => String(m.content).includes("<customer_message>"))
+            )
+              throw thrown;
+            return {
+              content: JSON.stringify({
+                violated: false,
+                categories: [],
+                rationale: "",
+              }),
+            };
+          })) as never;
+        const split = buildGuardrailGate({
+          langfuseCfg: null,
+          cfg: held({
+            output: {
+              ...cfg().output,
+              checks: { ...ALL_CHECKS, answerRelevance: true },
+              handoffMessage: "LINHA-SAIDA",
+            },
+          }),
+          apiKey: "k",
+          flow: flow(),
+          makeModel: relevanceFails,
+          customerMessage: "Qual o horário?",
+        });
+        expect(await split("output", "Abrimos às 9h.")).toEqual({
+          kind: "handed-off",
+          reply: "LINHA-SAIDA",
+        });
+      }
+    } finally {
+      raw.mockRestore();
+    }
   });
 
   // The bug it catches: the reply going out unchecked, or the hand-over sending the input line.
@@ -481,5 +572,68 @@ describe("the note a held message leaves", () => {
     } as GuardrailReport);
     expect(notes[0]).toContain("toxicity 0.05 (threshold 0.80)");
     expect(notes[0]).toContain("unsafeContent ? (threshold 0.80)");
+  });
+});
+
+// A screening's provider rejects the prompt and quotes it back. The process log writes provider
+// errors whole, except while the turn has read a sensitive tool's call or result: then the screening's
+// failures reach it with the status and without the text, and the decision still follows onFailure.
+describe.skipIf(!dbUp)("a screening that failed in a sensitive turn", () => {
+  const QUOTED = "RESULTADO-SENSIVEL-6e02";
+  const MARK = "TRIAGEM-RECUSADA-48ad";
+  const quotingChat = (() =>
+    guardrailModel(async (msgs) => {
+      throw Object.assign(new Error(`${MARK}: ${JSON.stringify(msgs)}`), {
+        status: 400,
+      });
+    })) as never;
+
+  beforeAll(async () => {
+    tenantId = (
+      await suDb.tenant.create({
+        data: { name: "HeldSens", slug: `held-sens-${process.pid}` },
+      })
+    ).id;
+  });
+
+  afterAll(async () => {
+    if (tenantId) {
+      await clearFlowLog(suDb, { tenantId });
+      await suDb.$executeRawUnsafe(
+        `DELETE FROM tenants WHERE id = ${tenantId}`,
+      );
+    }
+  });
+
+  async function screenOutput(sensitive: boolean): Promise<string> {
+    const gate = buildGuardrailGate({
+      langfuseCfg: null,
+      cfg: cfg(),
+      apiKey: "k",
+      flow: flow(),
+      makeModel: quotingChat,
+      sensitiveRead: () => sensitive,
+    });
+    const capture = captureProcessLog();
+    try {
+      expect((await gate("output", `Seu resultado: ${QUOTED}`)).kind).toBe(
+        "unavailable",
+      );
+    } finally {
+      capture.stop();
+    }
+    return capture.lines.join("");
+  }
+
+  test("logs the rejection without its text", async () => {
+    const log = await screenOutput(true);
+    expect(log).toContain('"status":400');
+    expect(log).not.toContain(QUOTED);
+    expect(log).not.toContain(MARK);
+  });
+
+  test("a turn that read nothing sensitive logs the provider's text", async () => {
+    const log = await screenOutput(false);
+    expect(log).toContain(MARK);
   });
 });

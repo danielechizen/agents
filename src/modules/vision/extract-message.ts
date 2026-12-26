@@ -9,7 +9,14 @@
 
 import type { PrismaClient } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
-import { stashMediaAnnotation } from "@/modules/chatwoot/annotations";
+import {
+  mediaAnnotationFor,
+  stashMediaAnnotation,
+} from "@/modules/chatwoot/annotations";
+import {
+  ChatwootApiError,
+  isTransientAttachmentFailure,
+} from "@/modules/chatwoot/client";
 import {
   onChatwootHost,
   oneByBlob,
@@ -126,6 +133,7 @@ export async function extractMessageVisuals(params: {
   stillAllowed?: () => Promise<boolean>;
   // The caller's deadline: past it, no later batch and no further provider attempt starts.
   signal?: AbortSignal;
+  downloadRetryUntil?: ExtractInboundParams["downloadRetryUntil"];
   usageNode?: ExtractInboundParams["usageNode"];
 }): Promise<MessageVisuals | null> {
   const { visuals: todos, tenantId, instanceId, messageId } = params;
@@ -161,6 +169,7 @@ export async function extractMessageVisuals(params: {
       // O agregado é stashado uma vez depois do laço; ver a nota lá embaixo.
       stashAnnotation: false,
       signal: params.signal,
+      downloadRetryUntil: params.downloadRetryUntil,
       usageNode: params.usageNode,
     };
     return visual.id === null
@@ -174,6 +183,7 @@ export async function extractMessageVisuals(params: {
     !hasUnextractedVisual([visual])
       ? Promise.resolve({
           nome: visual.name,
+          id: visual.id,
           r: visual.imageDescription
             ? ({ kind: "image", text: visual.imageDescription } as const)
             : ({
@@ -199,9 +209,26 @@ export async function extractMessageVisuals(params: {
               params.convLabel ?? String(params.conversationId),
               err instanceof Error ? err.message : String(err),
             );
-            return { unread: "failed" } as const;
+            // An email body image was stored before its message existed: its 404 does not heal.
+            // A download cut short with no answer from the storage (a timeout, an abort) says nothing
+            // new about the file, so a file a 404 left on its way stays on its way. A provider's
+            // failure on a downloaded file is answered as unread, never thrown, and ends the wait.
+            const stillOnItsWay =
+              visual.id !== null &&
+              (isTransientAttachmentFailure(err) ||
+                (!(err instanceof ChatwootApiError) &&
+                  mediaAnnotationFor(
+                    tenantId,
+                    instanceId,
+                    messageId,
+                  )?.unreadFiles?.some(
+                    (f) => f.id === visual.id && f.retryable,
+                  ) === true));
+            return stillOnItsWay
+              ? ({ unread: "failed", retryable: true } as const)
+              : ({ unread: "failed" } as const);
           })
-          .then((r) => ({ nome: visual.name, r }));
+          .then((r) => ({ nome: visual.name, id: visual.id, r }));
 
   // EM PARALELO, porque o orçamento por arquivo é de 20s para imagem e 60s para documento: cinco
   // deles em série é um turno que ninguém espera, cinco de uma vez custam um.
@@ -267,14 +294,20 @@ export async function extractMessageVisuals(params: {
   const unreadFiles: UnreadFile[] = [];
   // Ornamento do corpo do e-mail, ou imagem que não é deste Chatwoot: não foi enviada pelo
   // cliente, então não é lida, não rotula as outras e não entra na contagem de não lidos.
-  const doCliente = extraidos.flatMap(({ nome, r }) =>
-    r === BODY_IMAGE_IGNORED ? [] : [{ nome, r }],
+  const doCliente = extraidos.flatMap(({ nome, id, r }) =>
+    r === BODY_IMAGE_IGNORED ? [] : [{ nome, id, r }],
   );
-  for (const { nome, r } of doCliente) {
+  for (const { nome, id, r } of doCliente) {
     // Arquivo que não deu para ler NÃO é arquivo que não foi enviado. Contado junto com os que
     // passaram do teto porque o movimento do modelo é o mesmo: nomear o que falta e pedir de novo.
     if (isUnread(r)) {
-      unreadFiles.push({ name: nome, cause: r.unread });
+      unreadFiles.push({
+        name: nome,
+        cause: r.unread,
+        ...(r.retryable
+          ? { retryable: true as const, ...(id != null ? { id } : {}) }
+          : {}),
+      });
       continue;
     }
     (r.kind === "image" ? imagens : documentos).push(

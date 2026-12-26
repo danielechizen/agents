@@ -2302,9 +2302,8 @@ describe.skipIf(!dbUp)("agent export/import with components", () => {
       (g) => g?.source === "HTTP" && g.tool === "lookup_order",
     );
     if (grant?.source === "HTTP") grant.tool = "skip_reply";
-    // `skip_reply_2` already exists on the destination: it is REUSED, warned, the way any
-    // same-name component is, so a second import of the same bundle lands on the same row and the
-    // bundle's tool is not stored under a third name.
+    // `skip_reply_2` already exists on the destination and is some other tool: the bundled one is
+    // not stored onto it, and a second import of the same bundle lands on the row the first wrote.
     const existing = await suDb.toolDefinition.create({
       data: {
         tenantId: dstTenant,
@@ -2315,38 +2314,46 @@ describe.skipIf(!dbUp)("agent export/import with components", () => {
         allowedHosts: ["api.example.com"],
       },
     });
-    const { agent, warnings } = await importAgent(dstCtx(), bundle, appDb);
+    const first = await importAgent(dstCtx(), structuredClone(bundle), appDb);
+    const second = await importAgent(dstCtx(), structuredClone(bundle), appDb);
+    expect(
+      await suDb.toolDefinition.findUnique({
+        where: { id: existing.id },
+        select: { name: true, label: true },
+      }),
+    ).toEqual({ name: "skip_reply_2", label: "Já existia" });
     const row = await suDb.toolDefinition.findFirst({
-      where: { tenantId: dstTenant, name: "skip_reply_2" },
+      where: { tenantId: dstTenant, name: "skip_reply_3" },
     });
-    expect(row?.id).toBe(existing.id);
-    expect(row?.label).toBe("Já existia");
+    expect(row).not.toBeNull();
     expect(
       await suDb.toolDefinition.count({
         where: {
           tenantId: dstTenant,
-          name: { in: ["skip_reply", "skip_reply_3"] },
+          name: { in: ["skip_reply", "skip_reply_4"] },
         },
       }),
     ).toBe(0);
     expect(
-      warnings.some(
+      first.warnings.some(
         (w) =>
           w.code === "httpToolRenamed" &&
           w.params?.name === "skip_reply" &&
-          w.params?.renamed === "skip_reply_2",
+          w.params?.renamed === "skip_reply_3",
       ),
     ).toBe(true);
     expect(
-      warnings.some(
-        (w) => w.code === "httpToolReused" && w.params?.name === "skip_reply_2",
+      second.warnings.some(
+        (w) => w.code === "httpToolReused" && w.params?.name === "skip_reply_3",
       ),
     ).toBe(true);
-    const grants = await suDb.agentToolSelection.findMany({
-      where: { agentId: BigInt(agent.id), source: "HTTP" },
-      select: { toolDefinitionId: true },
-    });
-    expect(grants.map((g) => g.toolDefinitionId)).toEqual([row?.id ?? null]);
+    for (const { agent } of [first, second]) {
+      const grants = await suDb.agentToolSelection.findMany({
+        where: { agentId: BigInt(agent.id), source: "HTTP" },
+        select: { toolDefinitionId: true },
+      });
+      expect(grants.map((g) => g.toolDefinitionId)).toEqual([row?.id ?? null]);
+    }
   });
 
   // A bundle can carry the suffix itself (`calculator` and `calculator_2` side by side). Choosing the
@@ -2497,6 +2504,31 @@ describe.skipIf(!dbUp)("agent export/import with components", () => {
     grant.tool = "buscar_pedido";
     bundle.agent.tools.push({ ...grant, tool: "buscar pedido" });
     bundle.agent.tools.push({ ...grant, tool: "buscar  pedido" });
+    // A turn review rule naming each of the three, which declare when they acted: each rule entry
+    // goes to the row its own tool was stored as, by the bundle's exact spelling.
+    for (const h of bundle.components.httpTools)
+      if (h.name.startsWith("buscar")) h.actedWhen = { path: "id" };
+    const settings = bundle.agent.settings as Record<string, unknown>;
+    settings.guardrails = {
+      ...((settings.guardrails as Record<string, unknown> | undefined) ?? {}),
+      enabled: true,
+      turnReview: {
+        enabled: true,
+        judge: false,
+        rules: [
+          {
+            name: "pedido",
+            pattern: "pedido",
+            note: "n",
+            unlessTools: [
+              "http-tool:buscar_pedido",
+              "http-tool:buscar pedido",
+              "http-tool:buscar  pedido",
+            ],
+          },
+        ],
+      },
+    };
     const { agent, warnings } = await importAgent(dstCtx(), bundle, appDb);
     const rows = await suDb.toolDefinition.findMany({
       where: { tenantId: dstTenant, name: { startsWith: "buscar_pedido" } },
@@ -2532,6 +2564,17 @@ describe.skipIf(!dbUp)("agent export/import with components", () => {
     expect(new Set(grants.map((g) => g.toolDefinitionId))).toEqual(
       new Set(rows.map((r) => r.id)),
     );
+    const stored = await suDb.agent.findUniqueOrThrow({
+      where: { id: BigInt(agent.id) },
+      select: { settings: true },
+    });
+    expect(
+      (
+        stored.settings as {
+          guardrails: { turnReview: { rules: { unlessTools: string[] }[] } };
+        }
+      ).guardrails.turnReview.rules[0]?.unlessTools,
+    ).toEqual(rows.map((r) => `http:${r.id}`));
   });
 
   // Only the templates that will actually be imported reserve their `send_<slug>` name. A template
@@ -2992,7 +3035,7 @@ describe.skipIf(!dbUp)("agent export/import with components", () => {
     ]);
   });
 
-  // The namespace the import writes into is four kinds, not two: a document template publishes
+  // The namespace the import writes into is five kinds, not two: a document template publishes
   // `send_<slug>` and is assembled BEFORE either tool table, so a bundled tool landing on that name
   // is the one the assembly drops, and the grant survives pointing at a row the model never sees.
   test("a bundled code tool named after a document's tool moves out of its way", async () => {
@@ -3048,6 +3091,36 @@ describe.skipIf(!dbUp)("agent export/import with components", () => {
     await suDb.documentTemplate.deleteMany({
       where: { tenantId: dstTenant, slug: "laudo_tecnico" },
     });
+  });
+
+  // A data table answers under `query_<slug>` and holds the two write names of its slug as well.
+  test("a bundled code tool named after a data table's tool moves out of its way", async () => {
+    const exp = await exportAgent(srcCtx(), srcAgentId, appDb, {
+      includeComponents: true,
+    });
+    const bundle = structuredClone(exp);
+    const code = bundle.components?.codeTools?.find(
+      (c) => c.name === "validar_cpf",
+    );
+    const grant = bundle.agent.tools.find(
+      (g) => g?.source === "CODE" && g.tool === "validar_cpf",
+    );
+    if (!code || grant?.source !== "CODE") {
+      throw new Error("bundle missing validar_cpf");
+    }
+    code.name = "insert_estoque";
+    code.label = "Insert estoque";
+    grant.tool = "insert_estoque";
+    await suDb.dataTable.create({
+      data: { tenantId: dstTenant, name: "Estoque", slug: "estoque" },
+    });
+    await importAgent(dstCtx(), bundle, appDb);
+    const row = await suDb.codeToolDefinition.findFirst({
+      where: { tenantId: dstTenant, name: { startsWith: "insert_estoque" } },
+      select: { name: true },
+    });
+    expect(row?.name).toBe("insert_estoque_2");
+    await suDb.dataTable.deleteMany({ where: { tenantId: dstTenant } });
   });
 
   // Two more names the bundle can carry that the model already answers with something else: a RAG

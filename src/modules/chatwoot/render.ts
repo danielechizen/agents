@@ -1,5 +1,7 @@
+import type { LatePart } from "@/graph/markers";
 import { clipText } from "@/lib/text";
 import type { UnreadCause, UnreadFile } from "@/modules/vision/unread";
+import type { AdReferral } from "./ad-referral";
 // Renders ONE inbound customer message into the text the agent sees, mirroring the n8n "Extrair
 // mensagem" node: audio becomes its transcription in <mensagem-de-audio> (or a "não audível" marker
 // when it is empty or failed), an image or other file a marker, text itself, and a quoted message is
@@ -18,6 +20,9 @@ export interface RenderableLocation {
 export interface RenderableMessage {
   text: string;
   transcribedText?: string | null;
+  // The voice note's file or its transcription did not arrive before the reply stopped waiting.
+  transcriptionUnavailable?: boolean;
+  transcriptionLate?: boolean;
   // Vision extraction written back by the eager pass (or absent when vision is off/failed/unsupported).
   imageDescription?: string | null;
   extractedText?: string | null;
@@ -44,6 +49,9 @@ export interface RenderableMessage {
   // cannot live here (the flush path builds this from a REST row with no channel on it), and asking it
   // only on the direct path would make the two paths disagree.
   emailSubject?: string | null;
+  // The Click-to-WhatsApp ad or post the contact came from, from the message's own
+  // `content_attributes.referral`. Null/absent on every message that followed no ad click.
+  adReferral?: AdReferral | null;
 }
 
 // Free-form text from a stranger, made safe to sit inside one of the markers above: whitespace
@@ -64,10 +72,12 @@ export function defangMarkerText(raw: string | null | undefined): string {
 // The same job as renderInboundMessage for the OTHER direction: one message a human agent sent,
 // turned into the text the agent's memory keeps of it. A separate function rather than a flag,
 // because every marker there is written from the CUSTOMER's side: an attendant's photo would render
-// as an instruction to ask the colleague to resend it. The eager media pass never runs on an outgoing
-// message, so there is nothing to extract; what matters is that an attachment-only reply is not
-// dropped, or a PDF with no caption leaves the memory recording that the team said nothing.
-export function renderAttendantMessage(m: {
+// as an instruction to ask the colleague to resend it. The attachment is always named, so an
+// attachment-only reply is not dropped (a PDF with no caption would leave the memory recording that the
+// team said nothing), and what the inbox's reader read of it rides beside the marker
+// (docs/stt.md, "Who reads a message's media"): a quote the attendant sent as a PDF is a value the
+// agent may be asked about later.
+export interface AttendantRenderable {
   text: string;
   attachmentTypes: string[];
   // The words an audio reply spoke. An outgoing voice note carries an EMPTY `content` (the WhatsApp
@@ -76,16 +86,96 @@ export function renderAttendantMessage(m: {
   // arrives on the attachment's `transcribed_text` (the fork stores it; upstream drops it, and there
   // the runtime's in-process overlay fills it for the turns that follow).
   transcribedText?: string | null;
-}): string {
-  const type = m.attachmentTypes[0];
-  const spoken =
-    type === "audio" ? cleanTranscription(m.transcribedText ?? "") : "";
-  const text = (m.text ?? "").trim() || spoken;
-  if (!type) return text;
+  // What vision read of the attendant's images and documents, from the same places.
+  imageDescription?: string | null;
+  extractedText?: string | null;
+  // Files the reader could not read (over the cap, or failed), named as a fact.
+  attachmentsUnread?: number | null;
+}
+
+export function renderAttendantMessage(m: AttendantRenderable): string {
+  const types = m.attachmentTypes;
+  // The spoken words of a voice note, wherever it sits among the files.
+  const spoken = types.includes("audio")
+    ? cleanTranscription(m.transcribedText ?? "")
+    : "";
+  const written = (m.text ?? "").trim();
+  // The words go in the same block the customer's voice note gets, beside the marker as a file's
+  // reading does: loose, they read as typed text and the marker as an audio nobody heard.
+  const text = written === spoken ? "" : written;
+  const imageDescription = (m.imageDescription ?? "").trim();
+  const extractedText = (m.extractedText ?? "").trim();
   // Named even when there IS a caption: the caption alone loses the fact that a file went with it,
-  // and "segue o orçamento" with no record of an attachment reads as a promise never kept.
-  const marker = `<atendente enviou um arquivo do tipo '${type}'>`;
-  return text ? `${text}\n${marker}` : marker;
+  // and "segue o orçamento" with no record of an attachment reads as a promise never kept. One mark
+  // per distinct type, and what was read of the files whether or not the row named their types.
+  return [
+    text,
+    ...[...new Set(types)].map(
+      (type) => `<atendente enviou um arquivo do tipo '${type}'>`,
+    ),
+    spoken ? `<mensagem-de-audio>${spoken}</mensagem-de-audio>` : "",
+    imageDescription ? `<imagem>${imageDescription}</imagem>` : "",
+    extractedText ? `<documento>${extractedText}</documento>` : "",
+    (m.attachmentsUnread ?? 0) > 0
+      ? `<anexos-nao-lidos quantidade="${m.attachmentsUnread}">não foi possível ler</anexos-nao-lidos>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+// What of this message a later delivery could still bring (`pending`), and the blocks this delivery
+// carries for each late part it has, written exactly as `renderInboundMessage` writes them, so the
+// block is a substring of the rendering. A voice note waits on its own transcript after the cleaner
+// (a caption does not stand in for it, as in `turnHadTheWords`), an image on its description and a
+// file on its extracted text.
+export function lateParts(m: RenderableMessage): {
+  pending: LatePart[];
+  blocks: Partial<Record<LatePart, string>>;
+} {
+  const pending: LatePart[] = [];
+  const blocks: Partial<Record<LatePart, string>> = {};
+  if (m.isReaction) return { pending, blocks };
+  const types = new Set(m.attachmentTypes);
+  if (types.has("audio")) {
+    const words = cleanTranscription(m.transcribedText ?? "");
+    if (words) blocks.audio = `<mensagem-de-audio>${words}</mensagem-de-audio>`;
+    else pending.push("audio");
+  }
+  // Both blocks as one part, in the renderer's order and separator, so it is one substring of
+  // the rendering. Pending while any file is unread, which an extraction of a sibling does not end.
+  const description = (m.imageDescription ?? "").trim();
+  const extracted = (m.extractedText ?? "").trim();
+  const read = [
+    description ? `<imagem>${description}</imagem>` : "",
+    extracted ? `<documento>${extracted}</documento>` : "",
+  ].filter(Boolean);
+  const hasFiles =
+    types.has("image") || types.has("file") || (m.bodyImages ?? 0) > 0;
+  const unread =
+    (m.attachmentsUnread ?? 0) > 0 || (m.unreadFiles?.length ?? 0) > 0;
+  if (hasFiles && (read.length === 0 || unread)) pending.push("files");
+  if (read.length > 0) blocks.files = read.join("\n");
+  return { pending, blocks };
+}
+
+// The part of a files block (`lateParts`) the thread does not hold yet. The vision pass writes one
+// labelled extraction per file, joined by a blank line inside each tag, so a file whose extraction
+// already appears in `heldText` is left out and only the files read since remain. Null when none.
+export function filesNotYetHeld(
+  block: string,
+  heldText: string,
+): string | null {
+  const out: string[] = [];
+  for (const tag of ["imagem", "documento"]) {
+    const inner = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(block)?.[1];
+    if (inner === undefined) continue;
+    const fresh = inner
+      .split("\n\n")
+      .filter((chunk) => chunk.trim() && !heldText.includes(chunk.trim()));
+    if (fresh.length > 0) out.push(`<${tag}>${fresh.join("\n\n")}</${tag}>`);
+  }
+  return out.length > 0 ? out.join("\n") : null;
 }
 
 const AMARA = /amara\.org/i;
@@ -98,8 +188,35 @@ export function cleanTranscription(s: string): string {
 
 const QUOTE_MAX = 200;
 
+// What a quoted message is shown as, ahead of the words that answer it: `<em resposta a: "…">`, the
+// quoted text on one line and clipped. Shared by the customer's quotes (below) and the agent's own
+// (`graph/quote.ts`), so the model reads both the same way. Null when the quoted text is empty.
+export function quoteMarker(quoted: string): string | null {
+  const snippet = quoteSnippet(quoted);
+  return snippet ? `<em resposta a: "${snippet}">` : null;
+}
+
+// The quoted text as the marker carries it: one line, clipped.
+export function quoteSnippet(quoted: string): string {
+  return clipText(quoted.replace(/\s+/g, " ").trim(), QUOTE_MAX);
+}
+
+// A reply that opens with the marker above, as a model that read it in its history writes it. The
+// customer never reads the marker: a quote reaches them as the channel's own quote.
+const LEADING_QUOTE_MARKER = /^\s*<em resposta a: ".*?">[ \t]*(?:\r?\n)?/;
+
+export function withoutLeadingQuoteMarker(text: string): string {
+  return text.replace(LEADING_QUOTE_MARKER, "");
+}
+
 // O PREFIXO É CONTRATO: `unwrapFileMarker` (../playground/sessions.ts) reconhece este marcador por
 // `startsWith`; ver a nota no ramo de imagem de `renderInboundMessage`.
+// A voice note whose file or transcription did not arrive before the reply stopped waiting. It says
+// what happened and nothing about the audio itself, which may be perfectly audible. No "ainda": the
+// marker stays in the thread and is read again on later turns.
+export const AUDIO_SEM_TRANSCRICAO_A_TEMPO =
+  "mensagem de áudio recebida, mas a transcrição não ficou pronta a tempo";
+
 const CORPO_SEM_CONTEUDO =
   "<e-mail sem texto; as imagens do corpo não trouxeram conteúdo legível>";
 const IMAGEM_ILEGIVEL =
@@ -174,6 +291,39 @@ function anexosNaoLidos(
 // title never gets here (location is null) and falls through to the generic marker. The title is
 // provider/user text inside a quoted pseudo-attribute: a double quote in it would read as closing
 // the attribute early; swap for single quotes (no full XML escaping, per this file's convention).
+const AD_TITLE_MAX = 200;
+const AD_BODY_MAX = 500;
+const AD_ID_MAX = 100;
+const AD_LINK_MAX = 500;
+
+// One value of the ad marker as a quoted pseudo-attribute: defanged like the subject, a double quote
+// swapped for a single one like the location title, and cut with an ellipsis so a partial text does
+// not read as the whole ad. The marker is read again on every later turn, and an ad's text can run to
+// thousands of characters.
+function adAttribute(name: string, value: string | null, max: number): string {
+  const clean = defangMarkerText(value).replace(/"/g, "'");
+  if (!clean) return "";
+  const shown =
+    clean.length > max ? `${clipText(clean, max).trimEnd()}…` : clean;
+  return ` ${name}="${shown}"`;
+}
+
+// The ad or post a contact came from, named as a fact with nothing to ask for, so the responder and
+// the observer read the same line. The click id is left out: it tells the model nothing. A link too
+// long to name whole is left out too, since a cut link opens another page.
+function adReferralMarker(ad: AdReferral): string {
+  const link =
+    ad.sourceUrl && ad.sourceUrl.length <= AD_LINK_MAX ? ad.sourceUrl : null;
+  const origem = ad.sourceType === "post" ? "uma publicação" : "um anúncio";
+  return `<cliente chegou por ${origem}${adAttribute("titulo", ad.title, AD_TITLE_MAX)}${adAttribute("texto", ad.body, AD_BODY_MAX)}${adAttribute("id", ad.sourceId, AD_ID_MAX)}${adAttribute("link", link, AD_LINK_MAX)}>`;
+}
+
+// The text Chatwoot writes into an ad click that arrived with no words, so the message is not blank:
+// the ad's headline, or its text when it has no headline.
+function adFillerText(ad: AdReferral): string {
+  return (ad.title ?? "").trim() || (ad.body ?? "").trim();
+}
+
 function locationMarker(
   location: NonNullable<RenderableMessage["location"]>,
 ): string {
@@ -196,7 +346,13 @@ export function renderInboundMessage(
 ): string {
   const observer = ctx.audience === "observer";
   const types = new Set(m.attachmentTypes);
-  const text = (m.text ?? "").trim();
+  const ad = m.adReferral ? adReferralMarker(m.adReferral) : "";
+  const typed = (m.text ?? "").trim();
+  // An ad click that carried no words arrives with the ad's own headline as its content. Those are
+  // the ad's words, already in the marker: rendered as the body they would read as the contact
+  // asking the ad's question.
+  const text =
+    m.adReferral && typed === adFillerText(m.adReferral) ? "" : typed;
   const withText = (marker: string) => (text ? `${text}\n${marker}` : marker);
 
   // The subject is collapsed, never clipped: folded across lines it would stop being the FIRST
@@ -216,15 +372,15 @@ export function renderInboundMessage(
       m.inReplyTo != null && ctx.resolveQuoted
         ? ctx.resolveQuoted(m.inReplyTo)
         : null;
-    const para = quoted
-      ? ` para: "${clipText(quoted.replace(/\s+/g, " ").trim(), QUOTE_MAX)}"`
-      : "";
+    const para = quoted ? ` para: "${quoteSnippet(quoted)}"` : "";
     // The subject rides along here too. It cannot happen on a mailbox (nobody reacts to an email),
     // but `hasAnswerableContent` admits a message for its subject alone, and a renderer that dropped
     // it on this one branch would be the predicate and the renderer disagreeing again, on a shape the
     // type allows. The fence walks it.
     const reaction = `<reação do cliente emoji="${emoji}"${para}>`;
-    return subject ? `<assunto>${subject}</assunto>\n${reaction}` : reaction;
+    return [subject ? `<assunto>${subject}</assunto>` : "", ad, reaction]
+      .filter(Boolean)
+      .join("\n");
   }
   const imageDescription = (m.imageDescription ?? "").trim();
   const extractedText = (m.extractedText ?? "").trim();
@@ -245,11 +401,16 @@ export function renderInboundMessage(
   let pediuReenvio = false;
   if (types.has("audio")) {
     const tr = cleanTranscription(m.transcribedText ?? text);
+    const late = m.transcriptionUnavailable === true || m.transcriptionLate;
     const audio = tr
       ? `<mensagem-de-audio>${tr}</mensagem-de-audio>`
-      : observer
-        ? "<mensagem de áudio não audível>"
-        : "<mensagem de áudio não audível; peça que o cliente reenvie por texto>";
+      : late
+        ? observer
+          ? `<${AUDIO_SEM_TRANSCRICAO_A_TEMPO}>`
+          : `<${AUDIO_SEM_TRANSCRICAO_A_TEMPO}; peça que o cliente reenvie por texto>`
+        : observer
+          ? "<mensagem de áudio não audível>"
+          : "<mensagem de áudio não audível; peça que o cliente reenvie por texto>";
     // NOTE: the audio does not decide the body alone: what vision read and a pin sent with it ride
     // beside it, as they would without the audio ("olha o print" needs the print). Not through
     // `withText`, since the customer's text already stood in for the transcription above.
@@ -295,9 +456,10 @@ export function renderInboundMessage(
       : "";
     body = `<usuário enviou um arquivo do tipo '${ty}'${named}; não foi possível extrair o conteúdo>`;
     pediuReenvio = true;
-  } else if (subject) {
+  } else if (subject || ad) {
     // The subject is the whole message. An email whose body is empty or a client footer is NOT a
-    // blank message, and the branch below would have dropped the turn with the request in it.
+    // blank message, and the branch below would have dropped the turn with the request in it. The
+    // same holds for an ad click that carried no words: the ad is what the contact answered.
     body = "";
   } else if (m.bodyImages) {
     // NOTE: an email whose only content is an image in its body. Unread ones are named below.
@@ -321,11 +483,11 @@ export function renderInboundMessage(
 
   if (m.inReplyTo != null && ctx.resolveQuoted) {
     const quoted = ctx.resolveQuoted(m.inReplyTo);
-    if (quoted) {
-      const snippet = clipText(quoted.replace(/\s+/g, " ").trim(), QUOTE_MAX);
-      if (snippet) body = `<em resposta a: "${snippet}">\n${body}`;
-    }
+    const marker = quoted ? quoteMarker(quoted) : null;
+    if (marker) body = body ? `${marker}\n${body}` : marker;
   }
+  // Above the quote, which is context for the body: the ad is where the whole message came from.
+  if (ad) body = body ? `${ad}\n${body}` : ad;
   // OUTERMOST, and after the quote marker for that reason: the quote is context for the body, the
   // subject is the envelope both sit in, and an email client shows it above everything else.
   if (subject) {

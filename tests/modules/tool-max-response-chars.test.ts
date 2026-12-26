@@ -48,6 +48,7 @@ function def(over: Partial<HttpToolDef> = {}): HttpToolDef {
     credentialRef: null,
     credentialKind: null,
     credentialParamName: null,
+    credentialTokenPrefix: null,
     credentialBaseUrl: null,
     ackMessage: null,
     ...over,
@@ -225,6 +226,7 @@ describe("the turn's builder", () => {
       const [tool] = buildHttpTools(
         [
           {
+            id: 1n,
             name: "evento",
             description: null,
             method: "GET",
@@ -235,12 +237,14 @@ describe("the turn's builder", () => {
             expectedStatuses: [],
             maxResponseChars: 20_000,
             silenceTruncationAlert: false,
+            sensitive: false,
             appointment: null,
             conversationRefIntegrationId: null,
             outputSchema: { mode: "template", template: TEMPLATE },
             credentialRef: null,
             credentialKind: null,
             credentialParamName: null,
+            credentialTokenPrefix: null,
             credentialBaseUrl: null,
             ackEnabled: false,
             ackMessage: null,

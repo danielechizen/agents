@@ -9,6 +9,7 @@ import {
   readModelFallbackConfig,
 } from "@/graph/fallback-settings";
 import { modelConfigSchema } from "@/graph/model-config";
+import { modelEndpointVerdict } from "@/graph/model-endpoint";
 import { resolveModelOverride } from "@/graph/model-override";
 import {
   choiceCheckOverridden,
@@ -21,6 +22,13 @@ import {
   type Schedule,
   scheduleCanClose,
 } from "@/modules/business-hours/hours";
+import {
+  followUpModelOverridden,
+  followUpModelSectionId,
+  readFollowUpModelConfig,
+} from "@/modules/followups/model-settings";
+import { readFollowUpConfig } from "@/modules/followups/settings";
+import { readSnoozedFollowUpConfig } from "@/modules/followups/snoozed-settings";
 import { readMemoryConfig } from "@/modules/memory/settings";
 import { readMonitoringConfig } from "@/modules/observe/settings";
 import { readOtherInboxesConfig } from "@/modules/other-inboxes/settings";
@@ -39,6 +47,9 @@ export interface VaultRefFacts {
   // Whether the stored value is the shape `kind` declares (secretValueFitsKind, computed server-side
   // so no secret crosses the wire). True for a pending entry, which has no value yet.
   valueFitsKind: boolean;
+  // False when the current ENCRYPTION_KEY cannot decrypt the stored value: the runtime treats the
+  // entry as absent until its secret is entered again. Absent reads as readable.
+  readable?: boolean;
 }
 
 // Live configuration-health checks for the agent editor (item 1): detect features that are turned on
@@ -72,11 +83,21 @@ export type ConfigIssueKey =
   | "suggestionReviewModel"
   // The customer_choice judge's own model is set and cannot run: every choice-guarded call is refused.
   | "choiceCheckModel"
+  // The follow-up turns' own model is set and cannot run: no step of either ladder is sent.
+  | "followUpModel"
   | "modelFallback"
   | "vision"
   | "decisions"
+  // Not a credential either: a rule that runs a tool the agent is not granted, so it never acts
+  // (`not_granted` on every decision). A rename can leave one there, which nothing else says.
+  | "decisionsRuleNotGranted"
   | "guardrails"
+  // The guardrails chat model needs an endpoint it does not have, or has one that is not http(s).
+  | "guardrailsNoEndpoint"
+  | "guardrailsBadEndpoint"
   | "guardrailsFailing"
+  | "turnReview"
+  | "groundingKey"
   | "contactAuth"
   // Not a missing credential: two switches that cancel each other out. The unlock flow needs the
   // conversation to still be the bot's when the code arrives, and the handoff gives it away on the
@@ -95,7 +116,12 @@ export type ConfigIssueKey =
   // agent, which reads a schedule Chatwoot cannot see, serves the customer through it.
   | "outOfHoursBoth"
   | "outOfHoursChatwoot"
-  | "textCap";
+  | "textCap"
+  // The tenant's Langfuse credential, and the credential of an MCP connection granted to this agent,
+  // when the current ENCRYPTION_KEY cannot decrypt them. Raised for that state only: tracing is
+  // optional, and an MCP connection's other states are its own editor's to report.
+  | "langfuse"
+  | "mcpCredential";
 
 export interface ConfigIssue {
   key: ConfigIssueKey;
@@ -128,6 +154,12 @@ export interface ConfigIssue {
   // travels outbound. The fix is a different credential, not filling this one in, so it deep-links to
   // the field like a missing credential does rather than to the vault fill modal.
   wrongKind?: boolean;
+  // When true, the credential exists and is filled, and the current ENCRYPTION_KEY cannot decrypt it
+  // (a key rotation that skipped it). The fix is to enter its secret again, so like `pending` it
+  // carries `vaultId` and deep-links to that entry's form rather than to the field.
+  undecryptable?: boolean;
+  // For "mcpCredential": the connection whose credential cannot be read, by its name.
+  mcpConnectionName?: string;
   // For "knowledge" issues: the base that has imported-but-unindexed documents (and its name), so the
   // editor can open that base's documents modal.
   knowledgeBaseId?: string;
@@ -145,6 +177,8 @@ export interface ConfigIssue {
   // name CHATWOOT gives them. Named rather than counted because the fix is on the other product's
   // screen, and "two of your inboxes" does not tell anyone which two to open.
   inboxNames?: string[];
+  // For "decisionsRuleNotGranted": the tools the rules run that the agent is not granted, by name.
+  tools?: string[];
 }
 
 // Whether the warning row can offer an action. Everything else in this list has a fix the editor can
@@ -175,6 +209,9 @@ function textCapIssues(
 }
 
 export interface ConfigHealthInput {
+  // The tools the agent is granted AS SAVED, by the name a rule calls them (what the decisions
+  // engine checks). Absent when the caller has not read the grants, and then no rule is judged.
+  decisionsGrantedTools?: ReadonlySet<string> | null;
   // The agent's settings AS STORED. The question here is about the row, not about the pending edit:
   // a field the operator is typing into already shows its own counter, and a warning that reacted to
   // keystrokes would flicker while they type.
@@ -218,6 +255,8 @@ export interface ConfigHealthInput {
   savedSuggestionReviewCredentialBaseURL?: string | null;
   // The same, for the saved choice judge credential.
   savedChoiceCheckCredentialBaseURL?: string | null;
+  // The same, for the saved follow-up model credential.
+  savedFollowUpModelCredentialBaseURL?: string | null;
   savedModelFallbackCredentialBaseURL?: string | null;
   sttEnabled: boolean;
   sttCredentialRef: string;
@@ -266,6 +305,20 @@ export interface ConfigHealthInput {
   // message is delivered as if it had been screened and approved.
   guardrailsEnabled?: boolean;
   guardrailsCredentialRef?: string;
+  // No configured check runs on a model (`guardrailsUseModel`), so no key is asked for.
+  guardrailsKeyUnused?: boolean;
+  // The turn reviewer's own credential, set only when it is not the screening one: turn review on
+  // while Decisions screens, since the reviewer always runs on the chat model's key.
+  turnReviewCredentialRef?: string;
+  // The same key, when it is the factual-grounding reviewer that runs on it under Decisions.
+  groundingChatCredentialRef?: string;
+  // The guardrails chat model, when a configured check runs on it, with the endpoint it dials
+  // (its credential's, which outranks the typed one). Built by `guardrailsHealthInput`.
+  guardrailsChatModel?: {
+    provider: string;
+    credentialRef: string;
+    baseURL: string;
+  };
   // What the screen actually DID, read back from the execution log (modules/guardrails/health.ts):
   // how many analyses could not run in the recent window, and when the last one was. Configuration
   // alone cannot see this half. A model id the vendor retired, a parameter it rejects on every call
@@ -296,6 +349,12 @@ export interface ConfigHealthInput {
   // Indexing a knowledge base needs it; when it is missing or pending, the KB "needs indexing" prompts
   // roll up into one "embedding" issue that points at the real fix.
   embeddingCredentialRef?: string;
+  // The tenant's Langfuse credential ref while tracing is on, "" or absent otherwise. Judged for one
+  // state only, a value the current key cannot decrypt (the `langfuse` issue).
+  langfuseCredentialRef?: string;
+  // The MCP connections this agent is granted tools of, enabled, with their credential refs ("" for
+  // none). Judged like the Langfuse ref: only an undecryptable credential raises `mcpCredential`.
+  mcpConnections?: { name: string; credentialRef: string }[];
   // WhatsApp→web-chat redirect: enabled but missing one of the two required inboxes → it cannot run.
   redirectEnabled?: boolean;
   redirectEntryInboxId?: string;
@@ -318,7 +377,8 @@ type CredVerdict =
   | { kind: "missing" }
   | { kind: "pending"; vaultId: string }
   | { kind: "unresolved" }
-  | { kind: "wrongKind" };
+  | { kind: "wrongKind" }
+  | { kind: "undecryptable"; vaultId: string };
 
 // What the vault has answered so far, as the three questions this module asks of a ref. Grouped
 // because they travel together and are read together: a ref is judged against all three or none, and
@@ -370,8 +430,30 @@ function credIssue(
     if (facts !== undefined && !credentialServes(facts, use)) {
       return { kind: "wrongKind" };
     }
+    // NOTE: A type that serves the field, and a value nobody can read: entering it again is the fix, which
+    // re-picking would also be, but the entry the operator chose is the one to point at.
+    if (facts?.readable === false) {
+      return {
+        kind: "undecryptable",
+        vaultId: canonical.slice(VAULT_REF_PREFIX.length),
+      };
+    }
   }
   return null;
+}
+
+// The vault id of an entry the current ENCRYPTION_KEY cannot decrypt, or null for any other ref
+// (unset, unknown, readable, or the vault not answered yet). A pending entry holds no value, so the
+// vault reports it readable.
+function undecryptableVaultId(
+  ref: string | undefined,
+  vault: VaultView,
+): string | null {
+  const canonical = canonicalVaultRef(ref ?? "");
+  if (canonical === null) return null;
+  return vault.facts?.get(canonical)?.readable === false
+    ? canonical.slice(VAULT_REF_PREFIX.length)
+    : null;
 }
 
 // Whether an endpoint the vault has not answered for yet could still arrive for this model override,
@@ -389,33 +471,14 @@ function endpointCouldStillArrive(
   return inherits && Boolean(agent.credentialRef);
 }
 
-// Whether the endpoint this model would DIAL is missing or undialable. Only `openai-compatible`
-// (required) and `openrouter` (optional) read `baseURL` in `createChatModel`. The schema accepts
-// `llama:8080`, and `isValidHttpUrl` accepts "" on purpose, so emptiness is judged here.
-function endpointVerdict(
-  provider: string,
-  baseURL: string,
-): "missing" | "invalid" | null {
-  const stated = baseURL.trim();
-  if (provider === "openai-compatible") {
-    if (!stated) return "missing";
-    return isValidHttpUrl(stated) ? null : "invalid";
-  }
-  if (provider === "openrouter") {
-    // Optional: no endpoint is the DEFAULT and is correct. One that was typed still has to work,
-    // because `cfg.baseURL || OPENROUTER_BASE_URL` hands the typed value straight to the client.
-    return stated && !isValidHttpUrl(stated) ? "invalid" : null;
-  }
-  return null;
-}
-
 // The warnings that still apply to a voice agent: it has no chat model and answers no
-// message, so only what its knowledge bases need and the prompt's size. Its ElevenLabs key is checked
+// message, so only what its knowledge bases and its MCP connections need and the prompt's size. Its ElevenLabs key is checked
 // with ElevenLabs on the editor's Voice card, where the answer can say what the key lacks.
 export const VOICE_AGENT_ISSUES: ReadonlySet<string> = new Set([
   "knowledge",
   "embedding",
   "textCap",
+  "mcpCredential",
 ]);
 
 export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
@@ -433,6 +496,8 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
       issues.push({ ...base, unresolved: true });
     } else if (res.kind === "wrongKind") {
       issues.push({ ...base, wrongKind: true });
+    } else if (res.kind === "undecryptable") {
+      issues.push({ ...base, undecryptable: true, vaultId: res.vaultId });
     } else {
       issues.push(base);
     }
@@ -458,7 +523,7 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
   ) {
     issues.push({ ...modelTarget });
   } else if (chatModelUsed) {
-    const endpoint = endpointVerdict(
+    const endpoint = modelEndpointVerdict(
       input.modelProvider,
       input.modelBaseURL ?? "",
     );
@@ -767,6 +832,66 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
       ),
     );
   }
+  // The follow-up turns' own model, judged like the choice judge, and only while a ladder that runs
+  // it is on: with both off (or on a monitoring agent, which never speaks), nothing calls it.
+  const followUpModel = readFollowUpModelConfig(input.settings);
+  const followUpLadderOn =
+    !input.agentMonitoring &&
+    (readFollowUpConfig(input.settings).enabled ||
+      readSnoozedFollowUpConfig(input.settings).enabled);
+  const followUpModelResolution =
+    followUpLadderOn && followUpModelOverridden(followUpModel)
+      ? resolveModelOverride(
+          followUpModel,
+          {
+            provider: input.savedModelProvider,
+            model: "",
+            baseURL: input.savedModelBaseURL ?? null,
+          },
+          {
+            ownCredentialBaseURL:
+              input.savedFollowUpModelCredentialBaseURL ?? null,
+            isUsableBaseURL: isValidHttpUrl,
+          },
+        )
+      : null;
+  const followUpModelIssue: ConfigIssue = {
+    key: "followUpModel",
+    tab: "behavior",
+    sectionId: followUpModelSectionId(input.settings),
+  };
+  const followUpModelEndpointOwed = endpointCouldStillArrive(
+    endpointsKnown,
+    {
+      provider: followUpModel.provider,
+      credentialRef: followUpModel.credentialRef,
+    },
+    {
+      provider: input.savedModelProvider,
+      credentialRef: input.savedModelCredentialRef,
+    },
+  );
+  if (
+    followUpModelResolution !== null &&
+    !followUpModelResolution.runnable &&
+    !(
+      followUpModelEndpointOwed &&
+      followUpModelResolution.reason === "endpoint_unusable"
+    )
+  ) {
+    issues.push(followUpModelIssue);
+  } else {
+    push(
+      followUpModelIssue,
+      credIssue(
+        followUpModelResolution !== null &&
+          Boolean(followUpModel.credentialRef),
+        followUpModel.credentialRef ?? "",
+        "apiKey",
+        vault,
+      ),
+    );
+  }
   // The fallback provider, judged like the summariser: one that cannot be built is the same as
   // none, found out on the day the primary fails. Its credential can be PENDING after an import or
   // UNRESOLVED after a delete. `hasModelFallback` is its on switch.
@@ -847,6 +972,38 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
       vault,
     ),
   );
+  // The rules of that same classifier, each against the grants: a rule whose tool the agent is not
+  // granted decides and never acts.
+  const storedRules: unknown = monitoring.decisions?.rules;
+  const decidingRules =
+    input.agentMonitoring &&
+    monitoring.engine === "decisions" &&
+    Array.isArray(storedRules)
+      ? (storedRules as unknown[])
+      : [];
+  const ungranted = input.decisionsGrantedTools
+    ? [
+        ...new Set(
+          decidingRules.flatMap((r) => {
+            const tool = (r as { action?: { tool?: unknown } } | null)?.action
+              ?.tool;
+            return typeof tool === "string" &&
+              tool !== "" &&
+              !input.decisionsGrantedTools?.has(tool)
+              ? [tool]
+              : [];
+          }),
+        ),
+      ]
+    : [];
+  if (ungranted.length > 0) {
+    issues.push({
+      key: "decisionsRuleNotGranted",
+      tab: "decisions",
+      sectionId: "decisions-rules",
+      tools: ungranted,
+    });
+  }
   // NOTE: gated on the ref being present, so "missing" can never fire for this feature: enabled
   // without a credential is a legitimate configuration here, unlike the blocks above.
   push(
@@ -919,7 +1076,7 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
     });
   }
   const guardrailsCred = credIssue(
-    Boolean(input.guardrailsEnabled),
+    Boolean(input.guardrailsEnabled) && !input.guardrailsKeyUnused,
     input.guardrailsCredentialRef ?? "",
     "apiKey",
     vault,
@@ -927,6 +1084,46 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
   push(
     { key: "guardrails", tab: "guardrails", sectionId: "gr-model" },
     guardrailsCred,
+  );
+  // The endpoint the chat model dials, by the rule the runtime resolves it with
+  // (`resolveGuardrailsChatModel`). Waits while the vault is unread and a credential is set: its
+  // endpoint wins over the typed one.
+  const chat = input.guardrailsChatModel;
+  if (input.guardrailsEnabled && chat) {
+    const endpoint = modelEndpointVerdict(chat.provider, chat.baseURL);
+    const owed = vault.known === null && Boolean(chat.credentialRef);
+    if (endpoint !== null && !owed) {
+      issues.push({
+        key:
+          endpoint === "invalid"
+            ? "guardrailsBadEndpoint"
+            : "guardrailsNoEndpoint",
+        tab: "guardrails",
+        sectionId: "gr-model",
+      });
+    }
+  }
+  // Each active model checked on its own: with Decisions screening, a good classification key says
+  // nothing about the chat key the turn reviewer runs on.
+  push(
+    { key: "turnReview", tab: "guardrails", sectionId: "gr-model" },
+    credIssue(
+      Boolean(input.guardrailsEnabled) &&
+        input.turnReviewCredentialRef !== undefined,
+      input.turnReviewCredentialRef ?? "",
+      "apiKey",
+      vault,
+    ),
+  );
+  push(
+    { key: "groundingKey", tab: "guardrails", sectionId: "gr-model" },
+    credIssue(
+      Boolean(input.guardrailsEnabled) &&
+        input.groundingChatCredentialRef !== undefined,
+      input.groundingChatCredentialRef ?? "",
+      "apiKey",
+      vault,
+    ),
   );
   // The credentialed guardrail that still could not run: same consequence (messages delivered
   // unscreened), a cause no ref check can reach. Suppressed while the credential verdict above is
@@ -977,6 +1174,31 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
           knowledgeBaseName: kb.name,
         });
       }
+    }
+  }
+  // Two credentials read on every turn that are not the agent's own fields: the tenant's tracing and
+  // each MCP connection the agent calls. The turn runs without them (tracing off, the connection's
+  // tools answering unavailable), so the panel is where the operator learns which entry to re-enter.
+  const langfuseVaultId = undecryptableVaultId(
+    input.langfuseCredentialRef,
+    vault,
+  );
+  if (langfuseVaultId !== null) {
+    issues.push({
+      key: "langfuse",
+      undecryptable: true,
+      vaultId: langfuseVaultId,
+    });
+  }
+  for (const conn of input.mcpConnections ?? []) {
+    const vaultId = undecryptableVaultId(conn.credentialRef, vault);
+    if (vaultId !== null) {
+      issues.push({
+        key: "mcpCredential",
+        undecryptable: true,
+        vaultId,
+        mcpConnectionName: conn.name,
+      });
     }
   }
   // Redirect is on but one of its two required inboxes is unset → the funnel is inert. Deep-link to the

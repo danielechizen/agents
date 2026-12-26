@@ -1,4 +1,8 @@
-import { type BaseMessage, RemoveMessage } from "@langchain/core/messages";
+import {
+  type BaseMessage,
+  HumanMessage,
+  RemoveMessage,
+} from "@langchain/core/messages";
 import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
@@ -9,13 +13,24 @@ import {
 } from "@/graph/checkpointer";
 import { owesHandbackNote } from "@/graph/handback";
 import { drainPendingIngest } from "@/graph/ingest-drain";
-import { memoryHeadMessage, stampedConversationId } from "@/graph/markers";
+import {
+  isProactiveRecord,
+  memoryHeadMessage,
+  proactiveRecordOpen,
+  stampedConversationId,
+} from "@/graph/markers";
 import { contentToText } from "@/graph/message-text";
 import { createChatModel } from "@/graph/models";
-import { buildCallbacks, loadAgentConfig } from "@/graph/prepare";
+import {
+  buildCallbacks,
+  loadAgentConfig,
+  sensitiveToolNamesOf,
+} from "@/graph/prepare";
 import { turnOwnsThread } from "@/graph/thread-claim";
 import { buildThreadStateGraph, THREAD_STATE_NODE } from "@/graph/thread-state";
+import { carriesSensitiveTool, markedSensitive } from "@/graph/tools/sensitive";
 import { withKeyedQueue } from "@/lib/locks";
+import { withSensitiveScope } from "@/lib/sensitive-scope";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { isMonitoring } from "@/modules/agents/mode";
 import { emitCapacityWait } from "@/modules/flowlog/capacity";
@@ -29,9 +44,11 @@ import {
 } from "@/modules/scheduler/worker";
 import {
   MEMORY_HEAD_MAX_ATTENDANCES,
+  RETAINED_SLOT_KEY,
   renderEmptyMemoryHead,
   renderMemoryHead,
   selectClosedPrefix,
+  summaryBoundaryId,
 } from "./cut";
 import { readMemoryConfig } from "./settings";
 import { summarizeAttendance } from "./summarize";
@@ -163,6 +180,8 @@ function parsePayload(raw: Record<string, unknown>): CompactPayload | null {
 export interface CompactionDeps {
   checkpointer?: BaseCheckpointSaver;
   makeModel?: typeof createChatModel;
+  // The clock a proactive message's answer window is read against.
+  now?: () => Date;
 }
 
 export async function runCompaction(
@@ -343,7 +362,7 @@ export async function runCompaction(
     }),
   );
   const owedIndex = owed
-    ? messages.findIndex((m) => m.id === owed.lastMessageId)
+    ? messages.findIndex((m) => summaryBoundaryId(m) === owed.lastMessageId)
     : -1;
   const headOffset = natural.head ? 1 : 0;
   const owedIsPending =
@@ -377,7 +396,20 @@ export async function runCompaction(
   // The last turn in the cut is the segment's identity: a reopened conversation's second cut
   // writes its OWN row, and a retry of the same cut costs nothing. Absent, it is guarantee 3 of 3
   // against compacting twice: an already compacted thread has an empty closed chunk and stops here.
-  const lastMessageId = cut.closed.at(-1)?.id;
+  // A proactive message's send record whose answer window is still open stays in the thread as it is,
+  // since the customer may answer it days from now, and it is summarized once, by the compaction that
+  // runs after its window closed.
+  const now = deps.now?.() ?? new Date();
+  const keptIds = new Set(
+    cut.closed
+      .filter((m) => m.id !== undefined && proactiveRecordOpen(m, now))
+      .map((m) => m.id as string),
+  );
+  const summarized = cut.closed.filter(
+    (m) => m.id === undefined || !keptIds.has(m.id),
+  );
+  const last = summarized.at(-1);
+  const lastMessageId = last && summaryBoundaryId(last);
   if (!lastMessageId) return { outcome: "done" };
   // Dated by the SEGMENT's conversation, not the job's clock (it can run months later) nor the
   // payload's conversation.
@@ -406,8 +438,32 @@ export async function runCompaction(
   const existing = await runScopedOn(base, sysCtx(tenantId), (db) =>
     db.attendanceSummary.findUnique({
       where: summaryKey,
-      select: { summary: true },
+      select: { summary: true, messageCount: true },
     }),
+  );
+  // A summary written by a pass whose rewrite did not land may have left out a record that was still
+  // open then and is closed now. Which one is not known, so every record of the stretch but the one the
+  // summary ends at stays, for the next compaction to summarize.
+  if (existing && cut.closed.length - existing.messageCount > keptIds.size)
+    for (const m of cut.closed)
+      if (
+        m.id !== undefined &&
+        isProactiveRecord(m) &&
+        summaryBoundaryId(m) !== lastMessageId
+      )
+        keptIds.add(m.id);
+  // How many messages the summary describes, which a pass that reuses it does not change.
+  const messageCount = existing?.messageCount ?? summarized.length;
+  // Whether the folded stretch, or the head it rewrites, holds a sensitive tool's call or result (its
+  // mark, or a name the agent flags now). The head stays out of the transcript, but a reply in the
+  // stretch can quote what a marked head held. The transcript flattens it into plain text the
+  // summarizer reads and may quote, which no longer carries the mark, so the trace is sent without
+  // content and the head that replaces the stretch carries the mark on (docs/logs.md, "Sensitive tools
+  // win over the switch").
+  const sensitiveNames = sensitiveToolNamesOf(cfg);
+  const stretchSensitive = carriesSensitiveTool(
+    [...(cut.head ? [cut.head] : []), ...cut.closed],
+    sensitiveNames,
   );
   let summary: string;
   if (existing) {
@@ -424,40 +480,47 @@ export async function runCompaction(
     if (!built.ok) return { outcome: "fail", error: built.error };
     const { model, mc } = built;
     // Outside every lock: holding one across a provider round-trip would block ingestion.
-    // Carries the turn's usage/trace handlers under its own node, since the call is billed.
-    const result = await summarizeAttendance(
-      model,
-      cut.closed,
-      buildCallbacks(cfg, {
-        tenantId,
-        threadId: graphThreadId,
-        node: "memory_compact",
-        // NOTE: the SEGMENT's conversation, matching the row and the flow event.
-        conversationId: segment?.id ?? null,
-        // NOTE: the model that actually ran, which is what the cost break-down reads.
-        billedModel: mc,
-        source: "inbox",
-        base,
-      }),
-      cfg.maxHistoryTokens,
-      {
-        primary: { provider: mc.provider, model: mc.model },
-        onPermitWait: (wait) =>
-          emitCapacityWait(
-            {
-              tenantId,
-              turnId: crypto.randomUUID(),
-              source: "inbox",
-              agentId,
-              threadId: graphThreadId,
-              conversationId: segment?.id ?? cfg.conversationDbId,
-              inboxId: cfg.inboxDbId,
-              base,
-            },
-            "model_semaphore",
-            wait,
-          ),
-      },
+    // Carries the turn's usage/trace handlers under its own node, since the call is billed. Inside a
+    // sensitive scope that answers for the stretch, so a rejection quoting the transcript reaches the
+    // process log without its text (src/lib/sensitive-scope.ts).
+    const result = await withSensitiveScope(
+      () => stretchSensitive,
+      () =>
+        summarizeAttendance(
+          model,
+          summarized,
+          buildCallbacks(cfg, {
+            tenantId,
+            threadId: graphThreadId,
+            node: "memory_compact",
+            // NOTE: the SEGMENT's conversation, matching the row and the flow event.
+            conversationId: segment?.id ?? null,
+            // NOTE: the model that actually ran, which is what the cost break-down reads.
+            billedModel: mc,
+            source: "inbox",
+            base,
+            ...(stretchSensitive ? { redactAll: true } : {}),
+          }),
+          cfg.maxHistoryTokens,
+          {
+            primary: { provider: mc.provider, model: mc.model },
+            onPermitWait: (wait) =>
+              emitCapacityWait(
+                {
+                  tenantId,
+                  turnId: crypto.randomUUID(),
+                  source: "inbox",
+                  agentId,
+                  threadId: graphThreadId,
+                  conversationId: segment?.id ?? cfg.conversationDbId,
+                  inboxId: cfg.inboxDbId,
+                  base,
+                },
+                "model_semaphore",
+                wait,
+              ),
+          },
+        ),
     );
     if (result.error) return { outcome: "fail", error: result.error };
     summary = result.summary;
@@ -486,10 +549,15 @@ export async function runCompaction(
             conversationId: segmentConversationId,
             lastMessageId,
             summary,
-            messageCount: cut.closed.length,
+            messageCount,
             attendanceAt: segmentAt,
+            sensitive: stretchSensitive,
           },
-          update: { summary, messageCount: cut.closed.length },
+          update: {
+            summary,
+            messageCount,
+            ...(stretchSensitive ? { sensitive: true } : {}),
+          },
         });
         return true;
       }),
@@ -537,7 +605,12 @@ export async function runCompaction(
             { id: "desc" },
           ],
           take: MEMORY_HEAD_MAX_ATTENDANCES,
-          select: { conversationId: true, summary: true, attendanceAt: true },
+          select: {
+            conversationId: true,
+            summary: true,
+            attendanceAt: true,
+            sensitive: true,
+          },
         }),
       )
     ).reverse();
@@ -545,37 +618,66 @@ export async function runCompaction(
     // hand-back decision reads its evidence, so an empty head is kept when that stamp needs a carrier
     // (see renderEmptyMemoryHead).
     const owedHandback = owesHandbackNote(consumed);
+    // The summaries may repeat a sensitive result the stretch or the older head held, so the head
+    // keeps the mark, across repeated compactions as the hand-back stamp does. `consumed` is that same
+    // head and stretch, checked by id against the thread just read.
+    // Asked again of the prefix just read: a turn may have marked it while the summarizer ran, which
+    // keeps every id, and a row the head renders carries the decision it was written under.
+    const headSensitive =
+      stretchSensitive ||
+      rows.some((r) => r.sensitive) ||
+      carriesSensitiveTool(current.slice(0, consumed.length), sensitiveNames);
+    const headFor = <M extends BaseMessage>(m: M): M =>
+      headSensitive ? markedSensitive(m) : m;
     const head =
       renderMemoryHead(rows, cfg.timezone) ??
       (owedHandback ? renderEmptyMemoryHead() : null);
     // Removes BY ID and never clears the channel: a graph TURN takes no lock and may append in
-    // this window. The head reuses the id of the FIRST message it replaces, which keeps it at the
-    // front (the reducer replaces same-id in place and appends unknown ids).
-    const survivorId = consumed[0]?.id;
-    const dropped = consumed.filter((m) => m.id !== survivorId);
+    // this window. What stays (the head, then the send records still open, in thread order) takes the
+    // ids of the FIRST messages it replaces, which keeps it at the front in that order (the reducer
+    // replaces same-id in place and appends unknown ids). The rest of the prefix is removed. With no
+    // head to keep (every summary came back empty) and nothing open, the whole prefix goes.
+    const slots = consumed.map((m) => m.id as string);
+    // From the thread as it is now: a refusal may have rewritten a kept record, under the same id, while
+    // the summarizer ran.
+    const kept = current.filter(
+      (m, i) => i < consumed.length && m.id !== undefined && keptIds.has(m.id),
+    );
+    const stays: BaseMessage[] = [];
+    if (head && slots[0] !== undefined)
+      stays.push(
+        headFor(
+          memoryHeadMessage(
+            contentToText(head.content),
+            slots[0],
+            // NOTE: asked of the consumed prefix: an older head carries its own stamp, so it
+            // propagates across repeated compactions.
+            owedHandback,
+          ),
+        ),
+      );
+    for (const m of kept) {
+      const slot = slots[stays.length];
+      if (slot === undefined) break;
+      stays.push(
+        slot === m.id && m.additional_kwargs?.[RETAINED_SLOT_KEY] === true
+          ? m
+          : new HumanMessage({
+              id: slot,
+              content: m.content,
+              additional_kwargs: {
+                ...m.additional_kwargs,
+                [RETAINED_SLOT_KEY]: true,
+              },
+            }),
+      );
+    }
     await graph.updateState(
       threadCfg,
       {
         messages: [
-          ...(head && survivorId
-            ? [
-                memoryHeadMessage(
-                  contentToText(head.content),
-                  survivorId,
-                  // NOTE: asked of the consumed prefix: an older head carries its own stamp, so it
-                  // propagates across repeated compactions.
-                  owedHandback,
-                ),
-              ]
-            : []),
-          ...dropped.map((m) => new RemoveMessage({ id: m.id as string })),
-          // NOTE: With no head to keep (every summary came back empty), the survivor has nothing
-          // to become, so it is removed like the rest.
-          ...(head
-            ? []
-            : survivorId
-              ? [new RemoveMessage({ id: survivorId })]
-              : []),
+          ...stays.filter((m, i) => !(kept.includes(m) && m.id === slots[i])),
+          ...slots.slice(stays.length).map((id) => new RemoveMessage({ id })),
         ],
       },
       THREAD_STATE_NODE,

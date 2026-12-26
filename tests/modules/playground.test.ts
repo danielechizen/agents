@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { BaseChatModel } from "@langchain/core/language_models/chat_models";
-import { AIMessage, type BaseMessage } from "@langchain/core/messages";
+import {
+  AIMessage,
+  type BaseMessage,
+  HumanMessage,
+  ToolMessage,
+} from "@langchain/core/messages";
 import type { ChatResult } from "@langchain/core/outputs";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { MemorySaver } from "@langchain/langgraph";
@@ -10,8 +15,9 @@ import { encryptJson } from "@/api/lib/crypto";
 import { stampedSentAt } from "@/graph/markers";
 import { loadAgentConfig } from "@/graph/prepare";
 import { FOLLOWUP_SKIP_SENTINEL, SKIP_REPLY_TOOL } from "@/graph/silence";
-import { buildThreadStateGraph } from "@/graph/thread-state";
+import { buildThreadStateGraph, THREAD_STATE_NODE } from "@/graph/thread-state";
 import { REPLY_AS_TEXT_TOOL } from "@/graph/tools/reply-as-text";
+import { markedSensitive } from "@/graph/tools/sensitive";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   listPlaygroundTools,
@@ -20,8 +26,10 @@ import {
   runPlaygroundTurn,
   toPlaygroundInvokeError,
 } from "@/modules/playground/service";
+import { newPlaygroundThreadId } from "@/modules/playground/thread";
 import { dbProbeFailed } from "@/tests/db-gate";
 import { flowLogRows } from "../utils/flowlog";
+import { captureProcessLog } from "../utils/process-log";
 import {
   ScriptedCaptureModel,
   UsageReportingModel,
@@ -343,6 +351,88 @@ describe.skipIf(!dbUp)("playground", () => {
       { node: "agent", source: "playground" },
       { node: "tts_normalize", source: "playground" },
     ]);
+  });
+
+  // A playground session whose thread already holds a sensitive tool's call and result. The reply
+  // quotes the result, and the speech rewrite's provider rejects it quoting it back, after the graph
+  // returned. The process log keeps the status and none of that text; the audio still goes out.
+  test("a speech rewrite rejected after a sensitive turn is logged without its text", async () => {
+    const QUOTED = "LAUDO-PLAYGROUND-8b2e";
+    const MARK = "NORMALIZADOR-RECUSOU-51c0";
+    const spoken: string[] = [];
+    const ttsFetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      if (typeof body.input === "string") spoken.push(body.input);
+      return new Response(new ArrayBuffer(16), {
+        status: 200,
+        headers: { "content-type": "audio/ogg" },
+      });
+    }) as unknown as typeof fetch;
+    const reply = `Seu laudo diz ${QUOTED}.`;
+    let call = 0;
+    const model = new (class extends UsageReportingModel {
+      override async _generate(messages: BaseMessage[]): Promise<ChatResult> {
+        call += 1;
+        if (call > 1)
+          throw Object.assign(
+            new Error(`${MARK}: ${JSON.stringify(messages)}`),
+            { status: 400 },
+          );
+        return super._generate(messages);
+      }
+    })([reply]);
+    const checkpointer = new MemorySaver();
+    const threadId = newPlaygroundThreadId(tenantId, agentAudio);
+    const graph = buildThreadStateGraph(checkpointer);
+    for (const m of [
+      new HumanMessage("pode ver meu laudo?"),
+      markedSensitive(
+        new AIMessage({
+          content: "",
+          tool_calls: [{ name: "consultar_laudo", args: {}, id: "l1" }],
+        }),
+      ),
+      markedSensitive(
+        new ToolMessage({
+          content: QUOTED,
+          tool_call_id: "l1",
+          name: "consultar_laudo",
+        }),
+      ),
+      new AIMessage("Achei."),
+    ]) {
+      await graph.updateState(
+        { configurable: { thread_id: threadId } },
+        { messages: [m] },
+        THREAD_STATE_NODE,
+      );
+    }
+    const capture = captureProcessLog();
+    let r: Awaited<ReturnType<typeof runPlaygroundTurn>>;
+    try {
+      r = await runPlaygroundTurn({
+        ctx: ctx(tenantId),
+        agentId: agentAudio,
+        message: "e então?",
+        threadId,
+        forceAudio: true,
+        base: appDb,
+        deps: {
+          makeModel: () => model as unknown as BaseChatModel,
+          checkpointer,
+          ttsFetch,
+        },
+      });
+    } finally {
+      capture.stop();
+    }
+    expect(r.reply).toBe(reply);
+    expect(call).toBe(2);
+    expect(spoken).toEqual([reply]);
+    const text = capture.lines.join("");
+    expect(text).toContain('"status":400');
+    expect(text).not.toContain(QUOTED);
+    expect(text).not.toContain(MARK);
   });
 
   // NOTE: the operator hears what the customer hears, so the URL stays out of the speech here too,
@@ -1104,6 +1194,81 @@ describe.skipIf(!dbUp)("playground", () => {
     expect(loaded?.systemPrompt).toContain("23:00");
     expect(loaded?.systemPrompt).toContain("10/03/2026");
   });
+
+  // The inbox ends an observation once its writes leave nothing to call, and goes on while one is
+  // left. A playground that always answered showed the operator a turn the inbox never runs.
+  for (const [mode, natives, calls] of [
+    ["monitoring", ["set_conversation_priority"], 1],
+    ["monitoring", ["set_conversation_priority", "private_note"], 2],
+    // Not offered to an observer, so not something left to call.
+    ["monitoring", ["set_conversation_priority", "react_to_message"], 1],
+    ["production", ["set_conversation_priority"], 2],
+  ] as const) {
+    test(`a ${mode} agent with ${natives.join(" and ")} calls the model ${calls} time(s)`, async () => {
+      const { id } = await suDb.agent.create({
+        data: {
+          tenantId,
+          name: "Observer",
+          systemPrompt: "x",
+          mode,
+          modelConfig: {
+            provider: "openai",
+            model: "gpt-4o-mini",
+            credentialRef: llmRef,
+          },
+        },
+      });
+      await suDb.agentToolSelection.create({
+        data: {
+          tenantId,
+          agentId: id,
+          source: "NATIVE",
+          enabledTools: [...natives],
+          knowledgeBaseIds: [],
+        },
+      });
+      const model = new ScriptedCaptureModel([
+        { call: "set_conversation_priority", args: { priority: "urgent" } },
+        { reply: "pronto" },
+      ]);
+      const r = await runPlaygroundTurn({
+        ctx: ctx(tenantId),
+        agentId: id,
+        message: "cobraram duas vezes",
+        base: appDb,
+        deps: {
+          makeModel: () => model as unknown as BaseChatModel,
+          checkpointer: new MemorySaver(),
+        },
+      });
+      expect(model.seen).toHaveLength(calls);
+      expect(r.reply).toBe(calls === 1 ? "" : "pronto");
+      const listed = await listPlaygroundTools({
+        ctx: ctx(tenantId),
+        agentId: id,
+        base: appDb,
+      });
+      expect(listed.map((t) => t.name).sort()).toEqual(
+        [...(model.boundToolNames ?? [])].sort(),
+      );
+      if (mode === "production") return;
+      // The simulated follow-up is written for a customer, whatever the agent's mode.
+      const followup = await runPlaygroundFollowup({
+        ctx: ctx(tenantId),
+        agentId: id,
+        base: appDb,
+        deps: {
+          makeModel: () =>
+            new ScriptedCaptureModel([
+              { call: "set_conversation_priority", args: { priority: "high" } },
+              { reply: "Oi, tudo certo?" },
+            ]) as unknown as BaseChatModel,
+          checkpointer: new MemorySaver(),
+        },
+      });
+      expect(followup.reply).toBe("Oi, tudo certo?");
+    });
+  }
 });
 
 describe("runPlaygroundAudioTurn guards", () => {

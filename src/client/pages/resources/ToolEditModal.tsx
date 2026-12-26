@@ -4,7 +4,9 @@ import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { AlertTriangle, Braces, Plus, Trash2 } from "lucide-react";
 import {
+  createContext,
   type ReactNode,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -14,6 +16,8 @@ import {
 import { useTranslation } from "react-i18next";
 import {
   Button,
+  ConfirmDialog,
+  type ConfirmPayload,
   CredentialPicker,
   FormField,
   HelpPopover,
@@ -34,9 +38,13 @@ import {
 import { CodeMirrorField } from "@/client/components/CodeMirrorField";
 import { Tooltip } from "@/client/components/Tooltip";
 import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
+import { useProactiveInUse } from "@/client/hooks/useProactiveInUse";
 import { api } from "@/client/lib/api";
 import { firstJsonProblem, reindentJson } from "@/client/lib/sampleJson";
-import { dialableBaseUrl } from "@/client/lib/secretTypes";
+import {
+  dialableBaseUrl,
+  secretTypeHasOperatorFields,
+} from "@/client/lib/secretTypes";
 import { templateExtensions } from "@/client/lib/templateEditor";
 import {
   recallToolSample,
@@ -60,8 +68,13 @@ import {
   CONTEXT_VAR_NAMES,
   HTTP_TOOL_ONLY_VAR_NAMES,
   normalizeToolShapes,
-  renderedVariableNames,
+  sentVariableNames,
 } from "@/modules/tool-definitions/normalize";
+import {
+  isProactiveFieldName,
+  isProactiveName,
+  proactiveToken,
+} from "@/modules/tool-definitions/proactive-placeholder";
 import {
   clipToModelLimit,
   effectiveMaxResponseChars,
@@ -84,6 +97,7 @@ import {
   unmatchedTemplateDelimiter,
   unusableTemplateTokens,
 } from "@/modules/tool-definitions/response-template";
+import { PLACEHOLDER_NAME_SOURCE } from "@/modules/tool-definitions/secret-placeholder";
 import {
   type AiFieldRow,
   AiFieldsPanel,
@@ -125,8 +139,8 @@ function loneTokenName(value: string): string | null {
 }
 
 // Non-anchored token pattern matching the runtime (graph/tools/http.ts PLACEHOLDER): {{name}} with an
-// alphanumeric/underscore name. Drives the inline {{token}} highlighting in the URL/query/headers/body.
-const TOOL_TOKEN_SOURCE = "\\{\\{\\s*([a-zA-Z0-9_]+)\\s*\\}\\}";
+// alphanumeric/underscore name, `secret.<field>` or `proactive.<field>`. Drives the inline {{token}} highlighting in the URL/query/headers/body.
+const TOOL_TOKEN_SOURCE = `\\{\\{\\s*(${PLACEHOLDER_NAME_SOURCE})\\s*\\}\\}`;
 
 // Context variable names the runtime interpolates (shared with the normalization module so
 // the lists cannot drift; nativeVarItems is held to the same names by test). A {{token}} is "known" (highlighted as a
@@ -150,6 +164,7 @@ export function sendsConversationRef(
     headers?: unknown;
     body?: unknown;
     inputSchema?: unknown;
+    method?: unknown;
   } | null,
 ): boolean {
   if (!payload) return false;
@@ -160,7 +175,9 @@ export function sendsConversationRef(
     body: payload.body,
     inputSchema: payload.inputSchema,
   });
-  return renderedVariableNames(shapes).has("conversation_ref");
+  return sentVariableNames({ ...shapes, method: payload.method }).has(
+    "conversation_ref",
+  );
 }
 
 // Whether the server would refuse this template, in the server's own words, or null when it would
@@ -234,6 +251,7 @@ export function templatePreviewFor(args: {
 // Exported and pure so the agreement is a test.
 export function contextNamesReferencedBy(
   payload: {
+    method?: unknown;
     urlTemplate?: unknown;
     query?: unknown;
     headers?: unknown;
@@ -252,61 +270,38 @@ export function contextNamesReferencedBy(
         }
       : {},
   );
-  const found = new Set<string>();
-  const scan = (node: unknown): void => {
-    if (typeof node !== "string") return;
-    for (const m of node.matchAll(new RegExp(TOOL_TOKEN_SOURCE, "g"))) {
-      const name = m[1] as string;
-      if (NATIVE_VAR_NAMES.has(name)) found.add(name);
-    }
-  };
-  // NOTE: only the strings the runtime interpolates, paired site for site with
-  // `graph/tools/http.ts` (a test checks the pairing). A generic deep walk would also find tokens
-  // in a field's DESCRIPTION and in NESTED header or query values, which `buildHttpTool` never
-  // interpolates, and ask the operator for a value nothing uses.
-  scan(shapes.urlTemplate);
-  for (const bag of [shapes.headers, shapes.query]) {
-    if (!bag || typeof bag !== "object" || Array.isArray(bag)) continue;
-    // Top level only, and `String(v)` because that is what the runtime does with a non-string.
-    for (const v of Object.values(bag)) scan(typeof v === "string" ? v : null);
-  }
-  const body = shapes.body;
-  if (body && typeof body === "object" && !Array.isArray(body)) {
-    const bag = body as Record<string, unknown>;
-    if (bag.mode === "raw") scan(bag.raw);
-    if (bag.mode === "kv" && Array.isArray(bag.rows)) {
-      for (const row of bag.rows) {
-        if (row && typeof row === "object") {
-          scan((row as Record<string, unknown>).value);
-        }
-      }
-    }
-  }
-  // A legacy FIXED field's value is a template the runtime resolves (`fixedValues`); every other
-  // key of a field declaration — type, description, enum — is metadata it never reads as one.
-  const schema = shapes.inputSchema;
-  if (schema && typeof schema === "object" && !Array.isArray(schema)) {
-    for (const field of Object.values(schema as Record<string, unknown>)) {
-      if (field && typeof field === "object" && !Array.isArray(field)) {
-        const f = field as Record<string, unknown>;
-        if (f.source === "fixed") scan(f.value);
-      }
-    }
-  }
-  return [...found];
+  // The runtime's own scan, method included, so the dialog asks for what the run requires.
+  return [...sentVariableNames({ ...shapes, method: payload?.method })].filter(
+    (name) => NATIVE_VAR_NAMES.has(name) || isProactiveName(name),
+  );
 }
+// `secretNames` is what the selected credential answers to: `secret` for a single-value one, one
+// `secret.<field>` per field of a `multi_field` one, nothing without a credential.
 function isKnownToolToken(
   name: string,
   params: string[],
-  includeSecret: boolean,
+  secretNames: readonly string[],
   contextOnly = false,
 ): boolean {
   if (contextOnly) return NATIVE_VAR_NAMES.has(name);
   return (
     params.includes(name) ||
     KNOWN_VAR_NAMES.has(name) ||
-    (includeSecret && name === "secret")
+    isProactiveName(name) ||
+    secretNames.includes(name)
   );
+}
+
+// The placeholder names a credential answers to in the editor (see isKnownToolToken).
+export function credentialSecretNames(
+  credentialRef: string,
+  entry: { kind?: string | null; fieldNames?: string[] | null } | null,
+): string[] {
+  if (!credentialRef) return [];
+  if (entry && secretTypeHasOperatorFields(entry.kind)) {
+    return (entry.fieldNames ?? []).map((f) => `secret.${f}`);
+  }
+  return ["secret"];
 }
 
 export function objToKv(obj: Record<string, unknown>): KvRow[] {
@@ -347,6 +342,7 @@ function emptyForm() {
     // NOTE: the tool's ceiling on what the model receives, as typed; empty is the default.
     maxResponseChars: "",
     silenceTruncationAlert: false,
+    sensitive: false,
     ackEnabled: false,
     ackMessage: "",
     // NOTE: the response template, edited as the plain markdown the operator writes; the
@@ -364,6 +360,11 @@ function emptyForm() {
     apptSummaryPath: "",
     apptOffsets: "",
     apptAskConfirm: false,
+    // NOTE: whether the response says the call acted, for a turn review rule (`actedWhen`): the
+    // switch, the path and the expected value. An empty value asks only that the path be there.
+    actedOn: false,
+    actedPath: "",
+    actedEquals: "",
     // NOTE: the sample is never submitted or stored server-side. This tab remembers it
     // (`client/lib/toolSample`) BY THE SAVE, so pasting one is an unsaved change and the discard
     // dialog on close is correct; otherwise a sample said to survive a reopen is lost on close.
@@ -404,9 +405,11 @@ const NOT_RESPONSE_AFFECTING = new Set([
   "expectedStatuses",
   "maxResponseChars",
   "silenceTruncationAlert",
+  "sensitive",
   "ackEnabled",
   "ackMessage",
   "appointment",
+  "actedWhen",
 ]);
 
 export function requestShapeOf(payload: unknown): string {
@@ -581,6 +584,7 @@ export function payloadOf(form: ToolForm) {
     expectedStatuses: parseExpectedStatuses(form.expectedStatuses),
     maxResponseChars: parseMaxResponseChars(form.maxResponseChars),
     silenceTruncationAlert: form.silenceTruncationAlert,
+    sensitive: form.sensitive,
     ackEnabled: form.ackEnabled,
     ackMessage: form.ackEnabled ? form.ackMessage.trim() || null : null,
     // A written template wins; an empty field falls back to whatever else the column held, which is
@@ -592,7 +596,43 @@ export function payloadOf(form: ToolForm) {
     // because this function is the one place the body is built, and the refusal reader below keys
     // off exactly these fields.
     appointment: appointmentPayload(form),
+    actedWhen: actedWhenPayload(form),
   };
+}
+
+// The declaration as the API takes it: null with the switch off, otherwise the path and the expected
+// value, each left out when empty (no path is how a tool that declares an appointment says its id is
+// enough, and a condition it carries besides is kept).
+export function actedWhenPayload(form: {
+  actedOn: boolean;
+  actedPath: string;
+  actedEquals: string;
+  apptAction: "" | "book" | "cancel";
+}): { path?: string; equals?: string } | null {
+  if (!form.actedOn) return null;
+  const path = form.actedPath.trim();
+  // The expected value is compared as written, spaces included, so it is sent as typed.
+  const equals = form.actedEquals;
+  return {
+    ...(path ? { path } : {}),
+    ...(path && equals !== "" ? { equals } : {}),
+  };
+}
+
+// An edit sends the declaration only when this editor changed it: the rest of the body is the whole
+// tool as edited, but a declaration switched on, or a condition rewritten, in another tab since this
+// one opened would otherwise be switched off or rolled back here without the warning that names the
+// rules it excuses (`switchActed`).
+export function withoutUnchangedActedWhen<P extends { actedWhen?: unknown }>(
+  payload: P,
+  opened: string | null,
+): P {
+  if (opened === null) return payload;
+  const before = actedWhenPayload(JSON.parse(opened) as ToolForm);
+  if (JSON.stringify(before) !== JSON.stringify(payload.actedWhen))
+    return payload;
+  const { actedWhen: _unchanged, ...rest } = payload;
+  return rest as P;
 }
 
 // The server's own names for what this modal renders, which are the keys of the body above. `name`
@@ -720,10 +760,12 @@ export function formFromTool(tool: Tool) {
     maxResponseChars:
       tool.maxResponseChars == null ? "" : String(tool.maxResponseChars),
     silenceTruncationAlert: tool.silenceTruncationAlert,
+    sensitive: tool.sensitive,
     ackEnabled: tool.ackEnabled,
     ackMessage: tool.ackMessage ?? "",
     ...outputSchemaForm(tool.outputSchema),
     ...appointmentForm(tool.appointment),
+    ...actedWhenForm(tool.actedWhen),
     ...sampleForm(tool),
   };
 }
@@ -784,6 +826,17 @@ function appointmentForm(raw: unknown) {
       ? a.reminderOffsetsHours.join(", ")
       : "",
     apptAskConfirm: a.askConfirmationOnLast === true,
+  };
+}
+
+// The stored declaration, back into the switch and its two fields.
+function actedWhenForm(raw: unknown) {
+  const a =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  return {
+    actedOn: a !== null,
+    actedPath: typeof a?.path === "string" ? a.path : "",
+    actedEquals: typeof a?.equals === "string" ? a.equals : "",
   };
 }
 
@@ -1281,15 +1334,79 @@ function VarItem({
       className="text-text-secondary data-[highlighted]:bg-bg-hover data-[highlighted]:text-text-primary flex flex-col gap-0.5 rounded-md px-2 py-1.5 text-sm transition-colors outline-none"
       onSelect={() => onInsert(token)}
     >
-      <span className="flex items-center gap-2">
-        <code className="text-accent font-mono text-xs">{token}</code>
-        <span className="truncate">{label}</span>
+      <span className="flex flex-wrap items-baseline gap-x-2">
+        <code className="text-accent min-w-0 font-mono text-xs break-words">
+          {token}
+        </code>
+        <span className="min-w-0 break-words">{label}</span>
       </span>
       {description && (
         <span className="text-text-muted text-xs">{description}</span>
       )}
     </DropdownMenuPrimitive.Item>
   );
+}
+
+// `{{proactive.<field>}}` for a field typed here: the names are the external system's own, so there is
+// no list to pick from. The keys stay in the box, or the menu would take them as a search.
+function ProactiveVarInsert({
+  onInsert,
+}: {
+  onInsert: (token: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [field, setField] = useState("");
+  const name = field.trim();
+  const valid = isProactiveFieldName(name);
+  const insert = () => {
+    if (valid) onInsert(proactiveToken(name));
+  };
+  return (
+    <div className="flex flex-col gap-1.5 px-2 py-1.5">
+      <span className="text-text-muted text-xs">
+        {t(
+          "tools.varsProactiveDesc",
+          "A value your system sent with the latest message the customer can still answer. Without one, the tool does not run.",
+        )}
+      </span>
+      <div className="flex items-center gap-1.5">
+        <Input
+          value={field}
+          onChange={(e) => setField(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") return;
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              insert();
+            }
+          }}
+          aria-label={t("tools.varsProactiveField", "Field name")}
+          placeholder={t("tools.varsProactiveField", "Field name")}
+          wrapperClassName="min-w-0 flex-1"
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          disabled={!valid}
+          onClick={insert}
+        >
+          {t("tools.varsProactiveInsert", "Insert")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// Whether the pickers under it offer a proactive message's data: in use in the workspace, or read by the
+// tool on the screen already (docs/ui.md).
+const ProactivePieceContext = createContext(false);
+
+// Any text of the form with the token counts: a field the request leaves out only shows the section.
+const PROACTIVE_TOKEN = /\{\{\s*proactive\./;
+function readsProactiveData(form: ToolForm): boolean {
+  return PROACTIVE_TOKEN.test(JSON.stringify(form));
 }
 
 // "Insert variable" picker that drops a {{token}} into the field at the caret. The declared AI fields
@@ -1301,24 +1418,26 @@ function VarItem({
 // the turn and nothing else (an MCP connection's headers).
 function VariablePicker({
   params,
-  includeSecret,
+  secretNames = [],
   onInsert,
   compact,
   contextOnly,
 }: {
   params?: string[];
-  includeSecret?: boolean;
+  secretNames?: readonly string[];
   onInsert: (token: string) => void;
   compact?: boolean;
   contextOnly?: boolean;
 }) {
   const { t } = useTranslation();
+  const offersProactive = useContext(ProactivePieceContext);
+  const [open, setOpen] = useState(false);
   const paramList = (params ?? []).filter(Boolean);
   const vars = nativeVarItems(t).filter(
     (v) => !contextOnly || NATIVE_VAR_NAMES.has(v.name),
   );
   return (
-    <DropdownMenuPrimitive.Root>
+    <DropdownMenuPrimitive.Root open={open} onOpenChange={setOpen}>
       <DropdownMenuPrimitive.Trigger asChild>
         {compact ? (
           <button
@@ -1371,20 +1490,49 @@ function VariablePicker({
               onInsert={onInsert}
             />
           ))}
-          {includeSecret && (
+          {!contextOnly && offersProactive && (
+            <>
+              <PickerSectionLabel divider>
+                {t("tools.varsProactive", "Proactive message data")}
+              </PickerSectionLabel>
+              <ProactiveVarInsert
+                onInsert={(token) => {
+                  setOpen(false);
+                  onInsert(token);
+                }}
+              />
+            </>
+          )}
+          {secretNames.length > 0 && (
             <>
               <PickerSectionLabel divider>
                 {t("tools.varsCredential", "Credential")}
               </PickerSectionLabel>
-              <VarItem
-                token="{{secret}}"
-                label={t("tools.varsSecret", "Selected credential")}
-                description={t(
-                  "tools.varsSecretDesc",
-                  "Inserts the credential where auto-injection doesn't reach.",
-                )}
-                onInsert={onInsert}
-              />
+              {secretNames.map((name) =>
+                name === "secret" ? (
+                  <VarItem
+                    key={name}
+                    token="{{secret}}"
+                    label={t("tools.varsSecret", "Selected credential")}
+                    description={t(
+                      "tools.varsSecretDesc",
+                      "Inserts the credential where auto-injection doesn't reach.",
+                    )}
+                    onInsert={onInsert}
+                  />
+                ) : (
+                  <VarItem
+                    key={name}
+                    token={`{{${name}}}`}
+                    label={name.slice("secret.".length)}
+                    description={t(
+                      "tools.varsSecretField",
+                      "A field of the selected credential.",
+                    )}
+                    onInsert={onInsert}
+                  />
+                ),
+              )}
             </>
           )}
         </DropdownMenuPrimitive.Content>
@@ -1409,9 +1557,12 @@ export function ToolEditModal({
   const { t } = useTranslation();
   const ackId = useId();
   const silenceClipId = useId();
+  const sensitiveId = useId();
   const apptAskConfirmId = useId();
+  const actedId = useId();
   const { showToast } = useToast();
   const [form, setForm] = useState(emptyForm());
+  const proactiveInUse = useProactiveInUse(modal);
   // The generic webhook integrations a tool can hand `{{conversation_ref}}` for, read on
   // open. Null until loaded; an empty list is an answer, and the picker says so.
   const [genericIntegrations, setGenericIntegrations] = useState<
@@ -1465,6 +1616,10 @@ export function ToolEditModal({
   const [apptPicker, setApptPicker] = useState<
     "id" | "start" | "summary" | null
   >(null);
+  const [actedPicker, setActedPicker] = useState(false);
+  // Asked before the switch goes off on a saved tool whose name a turn review rule carries: the rule
+  // stays, and this tool stops excusing it.
+  const actedOffConfirm = useModalController<ConfirmPayload>();
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   // Where the caret was when the picker was opened. Read THEN and not on every keystroke: the
   // offer only has to be right for the click that follows it, and clicking the picker's button
@@ -1481,6 +1636,23 @@ export function ToolEditModal({
   const [formError, setFormError] = useState<string | null>(null);
   const [selectedCredential, setSelectedCredential] =
     useState<VaultEntry | null>(null);
+  // What the selected credential answers to in a template: {{secret}}, or {{secret.<field>}} per
+  // field of a multi-field credential. Offered by every Insert variable menu next to the URL,
+  // query, headers and body, and listed under the credential picker.
+  const secretNames = credentialSecretNames(
+    form.credentialRef,
+    selectedCredential,
+  );
+  // `fieldNames: null` on a multi-field entry is a value the server could not decrypt, which is not
+  // the same as a pending entry with no fields yet (`[]`): every call with it fails.
+  const secretFieldList =
+    secretNames.map((n) => `{{${n}}}`).join(", ") ||
+    (selectedCredential?.fieldNames === null
+      ? t(
+          "tools.credentialFieldsUnreadable",
+          "unreadable: the stored value cannot be decrypted, so every call fails until it is filled again",
+        )
+      : t("tools.credentialNoFieldsYet", "none yet"));
   const baselineRef = useRef<string | null>(null);
   // The `updatedAt` of the row this dialog opened, so a save that sends nothing can still say
   // which definition its sample describes. Null on a create, and while the edit fetch is in flight.
@@ -1606,6 +1778,7 @@ export function ToolEditModal({
     return () => {
       sessionRef.current = null;
       testModal.close();
+      actedOffConfirm.close();
     };
   });
 
@@ -1655,6 +1828,48 @@ export function ToolEditModal({
     }
   }
 
+  async function switchActed(on: boolean) {
+    if (on || !editId) {
+      setForm((f) => ({ ...f, actedOn: on }));
+      return;
+    }
+    // The opening this lookup belongs to: an answer arriving after the editor closed, or moved on to
+    // another tool, must not switch that one off.
+    const session = sessionRef.current;
+    const data = await api.api.v1
+      .tools({ id: editId })
+      .references.get()
+      .then((r) => r.data)
+      .catch(() => null);
+    if (sessionRef.current !== session) return;
+    // A lookup that failed is not "no rule names it": the switch goes off only once the operator
+    // says so knowing the rules were not checked.
+    const agents = data ? (data.references.turnRuleAgents ?? []) : null;
+    if (agents !== null && agents.length === 0) {
+      setForm((f) => ({ ...f, actedOn: false }));
+      return;
+    }
+    actedOffConfirm.open({
+      title: t("tools.actedOffTitle", "Turn off for turn review?"),
+      message:
+        agents === null
+          ? t(
+              "tools.ruleRefsUnknown",
+              "Could not check which turn review rules name this tool. A rule that names it stays, and this tool will no longer excuse it.",
+            )
+          : t(
+              "tools.actedOffWarning",
+              "Turn review rules of these agents name this tool: {{agents}}. The rules stay, and this tool will no longer excuse them.",
+              { agents: agents.map((a) => a.name).join(", ") },
+            ),
+      confirmLabel:
+        agents === null
+          ? t("tools.actedOffAnyway", "Turn off anyway")
+          : t("tools.actedOffConfirm", "Turn off"),
+      onConfirm: () => setForm((f) => ({ ...f, actedOn: false })),
+    });
+  }
+
   async function save() {
     // The opening this save belongs to. A slow save can still be dismissed (Esc, outside, X — only
     // Cancel is disabled while saving), and the continuation below would then close the dialog the
@@ -1688,7 +1903,9 @@ export function ToolEditModal({
       const saved = untouched
         ? null
         : await (editId
-            ? api.api.v1.tools({ id: editId }).patch(payload)
+            ? api.api.v1
+                .tools({ id: editId })
+                .patch(withoutUnchangedActedWhen(payload, baselineRef.current))
             : api.api.v1.tools.post(payload));
       if (saved && (saved.error || !saved.data)) {
         if (sessionRef.current === session) setFormError(held(saved.error));
@@ -1895,6 +2112,12 @@ export function ToolEditModal({
     readProviderSlug(form.apptProvider) === null;
   const apptOffsetsInvalid =
     form.apptAction === "book" && readOffsetsField(form.apptOffsets) === null;
+  // The same answer the server gives (`actedWhenProblem`): on, the switch needs a path unless the
+  // tool declares an appointment, and a path has the appointment paths' grammar.
+  const actedPathTyped = form.actedPath.trim();
+  const actedPathMissing = form.actedOn && !apptOn && actedPathTyped === "";
+  const actedPathInvalid =
+    form.actedOn && actedPathTyped !== "" && !isUsablePath(actedPathTyped);
   // The ack tone example is required when the holding message is enabled: the runtime gate keys off a
   // non-empty ackMessage, so saving it blank would silently turn the feature off.
   const ackInvalid = form.ackEnabled && !form.ackMessage.trim();
@@ -1913,6 +2136,8 @@ export function ToolEditModal({
     !apptSummaryPathInvalid &&
     !apptProviderInvalid &&
     !apptOffsetsInvalid &&
+    !actedPathMissing &&
+    !actedPathInvalid &&
     templateDeclProblem === null &&
     !ackInvalid &&
     !maxResponseCharsInvalid;
@@ -1923,7 +2148,9 @@ export function ToolEditModal({
     JSON.stringify(form) !== baselineRef.current;
 
   return (
-    <>
+    <ProactivePieceContext.Provider
+      value={proactiveInUse || readsProactiveData(form)}
+    >
       <Modal
         modal={modal}
         size="lg"
@@ -2100,7 +2327,7 @@ export function ToolEditModal({
                     value={form.urlTemplate}
                     onChange={(v) => setForm({ ...form, urlTemplate: v })}
                     isKnownToken={(n) =>
-                      isKnownToolToken(n, aiFieldNames, !!form.credentialRef)
+                      isKnownToolToken(n, aiFieldNames, secretNames)
                     }
                     patternSource={TOOL_TOKEN_SOURCE}
                     invalid={relativeWithoutBase}
@@ -2115,7 +2342,7 @@ export function ToolEditModal({
                   <VariablePicker
                     compact
                     params={aiFieldNames}
-                    includeSecret={!!form.credentialRef}
+                    secretNames={secretNames}
                     onInsert={(tok) =>
                       insertToken(urlRef.current, form.urlTemplate, tok, (v) =>
                         setForm({ ...form, urlTemplate: v }),
@@ -2165,10 +2392,16 @@ export function ToolEditModal({
                         "Will be injected automatically as the {{name}} query parameter.",
                         { name: selectedCredential.paramName },
                       )
-                    : t(
-                        "tools.credentialHint",
-                        "Injected into every request's auth, per the credential's type.",
-                      )
+                    : secretTypeHasOperatorFields(selectedCredential?.kind)
+                      ? t(
+                          "tools.credentialHintFields",
+                          "Sent only where a template names a field. Fields: {{fields}}. Insert one from Insert variable next to the headers, URL, query or body.",
+                          { fields: secretFieldList },
+                        )
+                      : t(
+                          "tools.credentialHint",
+                          "Injected into every request's auth, per the credential's type.",
+                        )
               }
             >
               <CredentialPicker
@@ -2251,7 +2484,7 @@ export function ToolEditModal({
                 onChange={(queryRows) => setForm({ ...form, queryRows })}
                 params={aiFieldNames}
                 aiFields={form.aiFields}
-                includeSecret={!!form.credentialRef}
+                secretNames={secretNames}
                 keyPlaceholder={t("tools.queryKey", "Param")}
                 addLabel={t("tools.addQueryParam", "Add param")}
               />
@@ -2285,7 +2518,7 @@ export function ToolEditModal({
                     value={form.headersRaw}
                     onChange={(v) => setForm({ ...form, headersRaw: v })}
                     isKnownToken={(n) =>
-                      isKnownToolToken(n, aiFieldNames, !!form.credentialRef)
+                      isKnownToolToken(n, aiFieldNames, secretNames)
                     }
                     patternSource={TOOL_TOKEN_SOURCE}
                     multiline
@@ -2296,7 +2529,7 @@ export function ToolEditModal({
                   />
                   <VariablePicker
                     params={aiFieldNames}
-                    includeSecret={!!form.credentialRef}
+                    secretNames={secretNames}
                     onInsert={(tok) =>
                       insertToken(
                         headersRawRef.current,
@@ -2313,7 +2546,7 @@ export function ToolEditModal({
                   onChange={(headerRows) => setForm({ ...form, headerRows })}
                   params={aiFieldNames}
                   aiFields={form.aiFields}
-                  includeSecret={!!form.credentialRef}
+                  secretNames={secretNames}
                   keyPlaceholder={t("tools.headerKey", "Header")}
                   addLabel={t("tools.addHeader", "Add header")}
                 />
@@ -2360,7 +2593,7 @@ export function ToolEditModal({
                       value={form.bodyRaw}
                       onChange={(v) => setForm({ ...form, bodyRaw: v })}
                       isKnownToken={(n) =>
-                        isKnownToolToken(n, aiFieldNames, !!form.credentialRef)
+                        isKnownToolToken(n, aiFieldNames, secretNames)
                       }
                       patternSource={TOOL_TOKEN_SOURCE}
                       multiline
@@ -2371,7 +2604,7 @@ export function ToolEditModal({
                     />
                     <VariablePicker
                       params={aiFieldNames}
-                      includeSecret={!!form.credentialRef}
+                      secretNames={secretNames}
                       onInsert={(tok) =>
                         insertToken(bodyRef.current, form.bodyRaw, tok, (v) =>
                           setForm({ ...form, bodyRaw: v }),
@@ -2385,7 +2618,7 @@ export function ToolEditModal({
                     onChange={(bodyRows) => setForm({ ...form, bodyRows })}
                     params={aiFieldNames}
                     aiFields={form.aiFields}
-                    includeSecret={!!form.credentialRef}
+                    secretNames={secretNames}
                     keyPlaceholder={t("tools.bodyKey", "Field")}
                     addLabel={t("tools.addBodyField", "Add field")}
                   />
@@ -2800,6 +3033,35 @@ export function ToolEditModal({
                   }
                 />
               </div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor={sensitiveId}
+                    data-clickable="true"
+                    className="text-text-primary text-sm"
+                  >
+                    {t(
+                      "tools.sensitive",
+                      "Sensitive data: don't record arguments or result",
+                    )}
+                  </label>
+                  <HelpPopover
+                    content={t(
+                      "tools.sensitiveHelp",
+                      "Turn this on when the tool sends or receives personal data that must not be stored, like a customer's full name and date of birth.\n\nThe logs keep the call (name, status, duration and size) without its arguments or result, even with tool values logging on. In Langfuse, the call and the replies that read its result are sent redacted, even with content sending on.\n\nThe agent still receives the result as usual.",
+                    )}
+                    label={t(
+                      "tools.sensitive",
+                      "Sensitive data: don't record arguments or result",
+                    )}
+                  />
+                </div>
+                <Switch
+                  id={sensitiveId}
+                  checked={form.sensitive}
+                  onCheckedChange={(v) => setForm({ ...form, sensitive: v })}
+                />
+              </div>
             </div>
 
             <div className="border-border flex flex-col gap-3 rounded-md border p-3">
@@ -3067,6 +3329,108 @@ export function ToolEditModal({
             </div>
 
             <div className="border-border flex flex-col gap-3 rounded-md border p-3">
+              <p className="text-text-primary text-sm font-medium">
+                {t("tools.turnReview", "Turn review")}
+              </p>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor={actedId}
+                    data-clickable="true"
+                    className="text-text-primary text-sm"
+                  >
+                    {t(
+                      "tools.actedWhen",
+                      "This tool can excuse turn review rules",
+                    )}
+                  </label>
+                  <HelpPopover
+                    content={t(
+                      "tools.actedWhenHelp",
+                      "The call counts as done when it comes back with a 2xx status outside the 'no result' statuses and the response meets the condition.",
+                    )}
+                    label={t(
+                      "tools.actedWhen",
+                      "This tool can excuse turn review rules",
+                    )}
+                  />
+                </div>
+                <Switch
+                  id={actedId}
+                  checked={form.actedOn}
+                  onCheckedChange={(v) => void switchActed(v)}
+                />
+              </div>
+              {form.actedOn && apptOn && (
+                <p className="text-text-secondary text-xs">
+                  {t(
+                    "tools.actedWhenAppointment",
+                    "This tool already counts as done when the response carries the appointment's id.",
+                  )}
+                </p>
+              )}
+              {form.actedOn && (!apptOn || actedPathTyped !== "") && (
+                <>
+                  <FormField
+                    label={t("tools.actedWhenPath", "Path in the response")}
+                  >
+                    <Input
+                      value={form.actedPath}
+                      onChange={(e) =>
+                        setForm({ ...form, actedPath: e.target.value })
+                      }
+                      placeholder="data.status"
+                      error={actedPathMissing || actedPathInvalid}
+                      errorMessage={
+                        actedPathInvalid
+                          ? t(
+                              "tools.appointmentPathInvalid",
+                              "Dot-separated keys, with a number for a list position: data.items.0.id",
+                            )
+                          : actedPathMissing
+                            ? t(
+                                "tools.actedWhenPathRequired",
+                                "Choose the path in the response that shows the call was done.",
+                              )
+                            : undefined
+                      }
+                    />
+                  </FormField>
+                  <PathPicker
+                    leaves={sampleParse.templates}
+                    open={actedPicker}
+                    onToggle={() => setActedPicker(!actedPicker)}
+                    onPick={(path) => {
+                      setForm({ ...form, actedPath: path });
+                      setActedPicker(false);
+                    }}
+                    openLabel={t(
+                      "tools.appointmentPick",
+                      "Pick from the sample",
+                    )}
+                    closeLabel={t("tools.appointmentPickClose", "Close")}
+                  />
+                  <FormField
+                    label={t("tools.actedWhenEquals", "Expected value")}
+                    description={t(
+                      "tools.actedWhenEqualsHint",
+                      "Empty: the path only has to be in the response.",
+                    )}
+                  >
+                    <Input
+                      value={form.actedEquals}
+                      onChange={(e) =>
+                        setForm({ ...form, actedEquals: e.target.value })
+                      }
+                      placeholder="confirmed"
+                      disabled={actedPathTyped === ""}
+                    />
+                  </FormField>
+                </>
+              )}
+            </div>
+
+            <div className="border-border flex flex-col gap-3 rounded-md border p-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-1.5">
                   <label
@@ -3127,6 +3491,7 @@ export function ToolEditModal({
           </div>
         )}
       </Modal>
+      <ConfirmDialog modal={actedOffConfirm} />
       <ToolTestModal
         modal={testModal}
         onResponse={(raw, status) => {
@@ -3139,7 +3504,7 @@ export function ToolEditModal({
           setSample(tidy?.ok ? tidy.text : raw, status);
         }}
       />
-    </>
+    </ProactivePieceContext.Provider>
   );
 }
 
@@ -3153,7 +3518,7 @@ function KvRowItem({
   onValue,
   onRemove,
   params,
-  includeSecret,
+  secretNames,
   aiFields,
   keyPlaceholder,
   contextOnly,
@@ -3163,7 +3528,7 @@ function KvRowItem({
   onValue: (v: string) => void;
   onRemove: () => void;
   params: string[];
-  includeSecret: boolean;
+  secretNames: readonly string[];
   aiFields: AiFieldRow[];
   keyPlaceholder: string;
   contextOnly?: boolean;
@@ -3188,7 +3553,7 @@ function KvRowItem({
           value={row.value}
           onChange={onValue}
           isKnownToken={(n) =>
-            isKnownToolToken(n, params, includeSecret, contextOnly)
+            isKnownToolToken(n, params, secretNames, contextOnly)
           }
           patternSource={TOOL_TOKEN_SOURCE}
           placeholder={t("tools.kvValue", "Value")}
@@ -3198,7 +3563,7 @@ function KvRowItem({
         <VariablePicker
           compact
           params={params}
-          includeSecret={includeSecret}
+          secretNames={secretNames}
           contextOnly={contextOnly}
           onInsert={(tok) => insertToken(ref.current, row.value, tok, onValue)}
         />
@@ -3228,7 +3593,7 @@ export function KvEditor({
   rows,
   onChange,
   params,
-  includeSecret,
+  secretNames,
   aiFields,
   keyPlaceholder,
   addLabel,
@@ -3237,7 +3602,7 @@ export function KvEditor({
   rows: KvRow[];
   onChange: (rows: KvRow[]) => void;
   params: string[];
-  includeSecret: boolean;
+  secretNames: readonly string[];
   aiFields: AiFieldRow[];
   keyPlaceholder: string;
   addLabel: string;
@@ -3250,7 +3615,7 @@ export function KvEditor({
           key={row._id}
           row={row}
           params={params}
-          includeSecret={includeSecret}
+          secretNames={secretNames}
           aiFields={aiFields}
           keyPlaceholder={keyPlaceholder}
           contextOnly={contextOnly}

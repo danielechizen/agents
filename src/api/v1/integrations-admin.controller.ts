@@ -2,6 +2,7 @@ import { Elysia, t } from "elysia";
 import { doc, errors } from "@/api/lib/openapi";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
+import { CONTENT_RETENTION_DAYS_RANGE } from "@/lib/content-retention";
 import { requireDbId } from "@/lib/db-id";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
@@ -75,6 +76,22 @@ function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (ctx.tenantId === null) throw new TenantTargetRequiredError();
   return ctx;
 }
+
+// translate('errors.contentRetentionDaysRange', 'The content retention must be a whole number of days from {{min}} to {{max}}.')
+const contentRetentionDays = t.Optional(
+  t.Union(
+    [
+      t.Integer({
+        minimum: CONTENT_RETENTION_DAYS_RANGE.min,
+        maximum: CONTENT_RETENTION_DAYS_RANGE.max,
+      }),
+      t.Null(),
+    ],
+    {
+      description: `For how many days the content of what this integration received is kept (${CONTENT_RETENTION_DAYS_RANGE.min} to ${CONTENT_RETENTION_DAYS_RANGE.max}). Past it the payload and what a proactive message left behind are cleared, which cannot be undone; the event itself stays, so a replay still answers \`duplicate\`. Null, the default, keeps it for good.`,
+    },
+  ),
+);
 
 const authStrategy = t.Union(
   [t.Literal("NONE"), t.Literal("STATIC_HEADER"), t.Literal("HMAC_SHA256")],
@@ -164,6 +181,7 @@ export const integrationsAdminController = new Elysia({
       const spreadsheets = await listCredentialSpreadsheets(
         ctx,
         query.credentialRef,
+        query.search,
       );
       return { instance: instanceIdentity, spreadsheets };
     },
@@ -171,13 +189,20 @@ export const integrationsAdminController = new Elysia({
       requireRole: "TENANT_ADMIN",
       detail: doc(
         "List Google spreadsheets for a credential",
-        "Lists the spreadsheets a connected google_oauth credential can see through Drive (needs a Drive read scope), so the operator can pick the one the Sheets integration works on. Read-only against Google.",
+        "Lists the spreadsheets a connected google_oauth credential can see through Drive (needs a Drive read scope), most recently modified first, up to 200, optionally only those whose name matches `search`, so the operator can pick the one the Sheets integration works on. Read-only against Google.",
       ),
       query: t.Object({
         credentialRef: t.String({
           description:
             "Vault reference (vault:<id>) of a connected google_oauth credential.",
         }),
+        search: t.Optional(
+          t.String({
+            maxLength: 200,
+            description:
+              "Text to look for in the spreadsheet names. Google matches it from the start of each word.",
+          }),
+        ),
       }),
       response: errors(400, 401, 403, 404, 422),
     },
@@ -272,6 +297,7 @@ export const integrationsAdminController = new Elysia({
         inboundAuthStrategy?: "NONE" | "STATIC_HEADER" | "HMAC_SHA256";
         inboundSecretRef?: string | null;
         enabled?: boolean;
+        contentRetentionDays?: number | null;
       };
       const created = await createIntegrationInstance(ctx, b);
       return {
@@ -320,6 +346,7 @@ export const integrationsAdminController = new Elysia({
             description: "Whether the integration instance is active.",
           }),
         ),
+        contentRetentionDays,
       }),
       response: errors(400, 401, 403, 404, 422),
     },
@@ -338,6 +365,7 @@ export const integrationsAdminController = new Elysia({
           credentialRef?: string | null;
           inboundAuthStrategy?: "NONE" | "STATIC_HEADER" | "HMAC_SHA256";
           inboundSecretRef?: string | null;
+          contentRetentionDays?: number | null;
         },
       ),
     }),
@@ -366,6 +394,7 @@ export const integrationsAdminController = new Elysia({
             description: "Whether the integration instance is active.",
           }),
         ),
+        contentRetentionDays,
         config: t.Optional(
           t.Record(t.String(), t.Unknown(), {
             description: "New provider-specific configuration map.",
@@ -440,7 +469,7 @@ export const integrationsAdminController = new Elysia({
       requireRole: "TENANT_ADMIN",
       detail: doc(
         "Test inbound reception",
-        `Runs a pasted sample notification (raw body, optional headers and query string) through this instance's inbound path and returns each stage: signature (header read, signed message, verdict in the receptor's reason vocabulary), mapping, the lookup tool when the instance has one, correlation, and what would be recorded. \`dryRun\` (default true) writes nothing; false delivers the event as a real notification would. Never returns the secret. At most ${TEST_RECEPTION_PER_MINUTE} a minute per workspace.`,
+        "Runs a pasted sample notification through this instance's inbound path and returns each stage: the signature check, the mapping, the lookup tool when the instance has one, the correlation and what would be recorded. The secret is never returned.",
       ),
       params: t.Object({
         id: t.String({
@@ -472,10 +501,16 @@ export const integrationsAdminController = new Elysia({
           }),
         ),
         dryRun: t.Optional(
-          t.Boolean({ description: "Default true: nothing is written." }),
+          t.Boolean({
+            description:
+              "Default true: nothing is written. False delivers the event as a real notification would.",
+          }),
         ),
       }),
-      response: errors(400, 401, 403, 404, 409, 422, 429),
+      response: errors(400, 401, 403, 404, 409, 422, [
+        429,
+        `More than ${TEST_RECEPTION_PER_MINUTE} tests a minute in the workspace, or the caller's global rate limit is spent.`,
+      ]),
     },
   )
   .delete(

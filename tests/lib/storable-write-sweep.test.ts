@@ -311,6 +311,10 @@ const ERROR_COLUMN_LINES: Record<string, [number, ErrorSite | string]> = {
   "src/modules/playground/service.ts": [1, "flow-event"],
   // An upload row's own failure in the console, which never reaches a column.
   "src/client/pages/resources/useKnowledgeManager.tsx": [1, "unrelated"],
+  // The read shape of a credential's token: a code, a status and an identifier, never an error's text.
+  "src/modules/vault/access-token.ts": [1, "read"],
+  // The line that decides a row an unconfirmed send left DEAD: a fixed sentence.
+  "src/modules/chatwoot/delivery-sweep.ts": [1, "flow-event"],
   // The reconcile sweep's headline: a fixed sentence and a count, through writeFlowEvent.
   "src/modules/chatwoot/reconcile-sweep.ts": [1, "flow-event"],
   // The line a recovery writes when it ends with the delivery still DEAD: a fixed sentence.
@@ -321,8 +325,9 @@ const ERROR_COLUMN_LINES: Record<string, [number, ErrorSite | string]> = {
   "src/modules/conversation-notes/turn-errors.ts": [1, "flow-event"],
   "src/modules/conversations/error.ts": [3, "guarded + cleared"],
   "src/modules/conversations/service.ts": [13, "read"],
-  // The line a dead debounce flush writes: a fixed sentence and a count, never the job's error.
-  "src/modules/debounce/handler.ts": [1, "flow-event"],
+  // The line a dead debounce flush writes, and the one a flush whose send it could not confirm writes
+  // for its burst: fixed sentences and a count, never the job's error.
+  "src/modules/debounce/handler.ts": [2, "flow-event"],
   // Both roads to DEAD write through one `finalizeDead`.
   "src/modules/flowlog/alert-worker.ts": [3, "guarded + cleared"],
   // The instance alert worker's three writes: `sendAlert`'s error, already through `alertErrMsg`.
@@ -337,17 +342,17 @@ const ERROR_COLUMN_LINES: Record<string, [number, ErrorSite | string]> = {
   "src/modules/service-window/note-alert.ts": [1, "flow-event"],
   "src/modules/flowlog/read.ts": [4, "read"],
   "src/modules/flowlog/service.ts": [2, "guarded"],
-  "src/modules/flowlog/webhook.ts": [1, "flow-event"],
+  "src/modules/flowlog/webhook.ts": [2, "flow-event"],
   "src/modules/guardrails/gate.ts": [3, "flow-event"],
   // The guardrail's own transfer, when the status change is refused.
   "src/modules/guardrails/handoff.ts": [1, "flow-event"],
   "src/modules/guardrails/health.ts": [4, "read"],
   "src/modules/memory/compact.ts": [1, "flow-event"],
-  "src/modules/observe/job.ts": [1, "flow-event"],
+  "src/modules/observe/job.ts": [2, "flow-event"],
   "src/modules/other-inboxes/context.ts": [1, "flow-event"],
   // The follow-up sweep's re-arm reads the column to tell the scheduler's failure backoff from a row
   // that stood down: a select and the type it is handed as.
-  "src/modules/scheduler/service.ts": [6, "guarded + cleared + read"],
+  "src/modules/scheduler/service.ts": [5, "guarded + cleared + read"],
   // The model a captured call could not be priced for, named in a flow event.
   "src/modules/pricing/unpriced-alert.ts": [1, "flow-event"],
   "src/modules/proactive-limit/service.ts": [2, "flow-event"],

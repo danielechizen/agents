@@ -2,17 +2,19 @@ import type { PrismaClient } from "@/../generated/prisma/client";
 import { retryWhileTransactionNeverStarted } from "@/lib/pool-retry";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { readVaultRefId } from "@/modules/vault/service";
+import { ensureAccessToken } from "./access-token";
 import { ensureFreshGoogleAccessToken } from "./google-oauth";
 import { ensureFreshMcpAccessToken } from "./mcp-oauth";
-import { tryResolveVaultEntry } from "./service";
+import { secretTypeGrant, secretTypeHasOperatorFields } from "./secret-types";
+import { storedOperatorFields, tryResolveVaultEntry } from "./service";
 
 // Resolves a credential ref into what an outbound request injects. One resolver for every caller
 // that sends a vault secret to a third party (HTTP tools, MCP connections, the contact authorization
 // check), so they all agree on the two things that are easy to get wrong: a PENDING or missing entry
 // resolves to nothing rather than to a placeholder, and the managed-OAuth kinds (`google_oauth`,
-// `mcp_oauth`) hand out a FRESH access token instead of the stored JSON blob. The refresh paths do
-// their own scoped reads/writes plus a network call OUTSIDE any caller tx, so this must never be
-// invoked inside one.
+// `mcp_oauth`) and the kinds with a grant hand out a FRESH access token instead of the stored JSON
+// blob. The refresh paths do their own scoped reads/writes plus a network call OUTSIDE any caller tx,
+// so this must never be invoked inside one.
 
 export interface InjectableCredential {
   // The string to send: the stored secret, or the refreshed access token for a managed-OAuth kind.
@@ -23,6 +25,11 @@ export interface InjectableCredential {
   paramName: string | null;
   // The operator base, when this kind stores one (Leaf Admin's ERP root). null when it does not.
   baseUrl: string | null;
+  // What the entry writes before its token (resolveSecretInjection). Absent = the kind's own rule.
+  tokenPrefix?: string | null;
+  // Present on a kind that obtains its own token: a token other than the one an API just answered
+  // 401 to (renewing-fetch.ts).
+  renew?: (rejected: string) => Promise<string | null>;
 }
 
 function sysCtx(tenantId: bigint): TenantContext {
@@ -59,6 +66,21 @@ export async function resolveInjectableCredentialEntry(
       baseUrl: entry.baseUrl,
     };
   }
+  if (secretTypeGrant(entry.kind)) {
+    const id = readVaultRefId(ref);
+    if (id === null) return null;
+    const value = await ensureAccessToken(sysCtx(tenantId), id, base);
+    if (value === null) return null;
+    return {
+      value,
+      kind: entry.kind,
+      paramName: entry.paramName,
+      baseUrl: entry.baseUrl,
+      tokenPrefix: entry.tokenPrefix,
+      renew: (rejected) =>
+        ensureAccessToken(sysCtx(tenantId), id, base, { rejected }),
+    };
+  }
   return typeof entry.secret === "string"
     ? {
         value: entry.secret,
@@ -78,4 +100,37 @@ export async function resolveInjectableCredential(
 ): Promise<string | null> {
   const entry = await resolveInjectableCredentialEntry(base, tenantId, ref);
   return entry?.value ?? null;
+}
+
+// A token other than `rejected`, for a caller that resolved only the value and got a 401 with it. Null
+// when the entry is not of a kind that obtains its own token, so no caller has to ask which it is.
+export async function renewInjectableCredential(
+  base: PrismaClient,
+  tenantId: bigint,
+  ref: string,
+  rejected: string,
+): Promise<string | null> {
+  const id = readVaultRefId(ref);
+  return id === null
+    ? null
+    : ensureAccessToken(sysCtx(tenantId), id, base, { rejected });
+}
+
+// The fields of a `multi_field` credential, for an HTTP tool's `{{secret.<field>}}`. Null when the
+// entry is missing, pending, of another kind, or holds anything but string fields: a field that
+// resolves nothing is reported by the tool, so a malformed value must not pass as an empty one.
+export async function resolveCredentialFields(
+  base: PrismaClient,
+  tenantId: bigint,
+  ref: string,
+): Promise<Record<string, string> | null> {
+  const entry = await retryWhileTransactionNeverStarted(
+    () =>
+      runScopedOn(base, sysCtx(tenantId), (db) =>
+        tryResolveVaultEntry(db, ref),
+      ),
+    { label: "vault credential read" },
+  );
+  if (!entry || !secretTypeHasOperatorFields(entry.kind)) return null;
+  return storedOperatorFields(entry.secret);
 }

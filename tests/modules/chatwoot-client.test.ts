@@ -4,6 +4,7 @@ import {
   ChatwootApiError,
   ChatwootMissingTokenError,
   createChatwootClient,
+  isTransientAttachmentFailure,
 } from "@/modules/chatwoot/client";
 import { CHATWOOT_AUTH_HEADER } from "@/modules/chatwoot/constants";
 
@@ -70,6 +71,53 @@ describe("ChatwootClient", () => {
       `${base}?after=3`,
     ]);
     expect(calls[2]?.headers["api-access-token"]).toBe("ADMIN_TOK");
+  });
+
+  test("listContactConversations reads the number a conversation is of off its last message", async () => {
+    const message = (source_id: string) => ({
+      conversation: { contact_inbox: { source_id } },
+    });
+    const { fetchImpl } = stub(200, {
+      payload: [
+        { id: 1, inbox_id: 2, messages: [{}, message("5521999990000")] },
+        { id: 2, inbox_id: 2, messages: [] },
+        { id: 3, inbox_id: 2, messages: [{ conversation: null }] },
+        { id: 4, inbox_id: 2 },
+      ],
+    });
+    const client = await createChatwootClient(baseConfig, {
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    const refs = await client.listContactConversations(77);
+    expect(refs.map((r) => r.sourceId)).toEqual([
+      "5521999990000",
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  test("listContactSourceIds answers the contact's pairings on the inbox asked for, and refuses an answer without them", async () => {
+    const ask = async (payload: unknown) => {
+      const { fetchImpl } = stub(200, { payload });
+      const client = await createChatwootClient(baseConfig, {
+        fetchImpl,
+        assertSafe: passthroughSafe,
+      });
+      return client.listContactSourceIds(77, 2);
+    };
+    expect(
+      await ask({
+        id: 77,
+        contact_inboxes: [
+          { source_id: "5521999990000", inbox: { id: 2 } },
+          { source_id: "5521988887777", inbox: { id: 2 } },
+          { source_id: "5521977776666", inbox: { id: 3 } },
+        ],
+      }),
+    ).toEqual(["5521999990000", "5521988887777"]);
+    await expect(ask({ id: 77 })).rejects.toThrow("contact_inboxes");
   });
 
   // The filter compares `last_activity_at` with a whole date, so the bound is the day BEFORE the
@@ -686,6 +734,20 @@ describe("ChatwootClient", () => {
       expect(s.slept).toEqual([250, 750]);
     });
 
+    test("reports each 404 it will ask again before the backoff", async () => {
+      const s = downloadStub([404, 404, 200]);
+      const client = await clientFor(s.fetchImpl);
+      const events: string[] = [];
+      await client.downloadAttachment(URL_, {
+        retryOnMissing: true,
+        sleep: async (ms) => {
+          events.push(`sleep ${ms}`);
+        },
+        onMissing: () => events.push("missing"),
+      });
+      expect(events).toEqual(["missing", "sleep 250", "missing", "sleep 750"]);
+    });
+
     test("does not retry by default (interactive media proxy fails fast)", async () => {
       const s = downloadStub([404, 200]);
       const client = await clientFor(s.fetchImpl);
@@ -707,15 +769,130 @@ describe("ChatwootClient", () => {
     });
 
     test("gives up after the bounded backoff", async () => {
-      const s = downloadStub([404, 404, 404, 404, 404]);
+      const s = downloadStub([404, 404, 404, 404, 404, 404]);
       const client = await clientFor(s.fetchImpl);
       const err = await client
         .downloadAttachment(URL_, { retryOnMissing: true, sleep: s.sleep })
         .catch((e) => e);
       expect((err as ChatwootApiError).status).toBe(404);
-      expect(s.count()).toBe(4);
-      expect(s.slept).toEqual([250, 750, 1500]);
+      expect(s.count()).toBe(5);
+      expect(s.slept).toEqual([250, 750, 1500, 3000]);
     });
+
+    // A file on external object storage lands after the disk-sized window.
+    test("returns a file that lands only on the last step of the window", async () => {
+      const s = downloadStub([404, 404, 404, 404, 200]);
+      const client = await clientFor(s.fetchImpl);
+      const out = await client.downloadAttachment(URL_, {
+        retryOnMissing: true,
+        sleep: s.sleep,
+      });
+      expect(out.bytes.byteLength).toBe(3);
+      expect(s.slept).toEqual([250, 750, 1500, 3000]);
+    });
+
+    // The reply's media wait has a ceiling: a retry admitted just before it stops there.
+    test("stops asking again once the next backoff would pass the caller's deadline", async () => {
+      const s = downloadStub([404, 404, 404, 200]);
+      const client = await clientFor(s.fetchImpl);
+      let clock = 0;
+      const err = await client
+        .downloadAttachment(URL_, {
+          retryOnMissing: true,
+          retryUntil: 900,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+            await s.sleep(ms);
+          },
+        })
+        .catch((e) => e);
+      expect((err as ChatwootApiError).status).toBe(404);
+      expect(s.count()).toBe(2);
+      expect(s.slept).toEqual([250]);
+    });
+
+    test("a backoff that wakes past the caller's deadline does not ask again", async () => {
+      const s = downloadStub([404, 200]);
+      const client = await clientFor(s.fetchImpl);
+      let clock = 0;
+      const err = await client
+        .downloadAttachment(URL_, {
+          retryOnMissing: true,
+          retryUntil: 900,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms + 2_000;
+            await s.sleep(ms);
+          },
+        })
+        .catch((e) => e);
+      expect((err as ChatwootApiError).status).toBe(404);
+      expect(s.count()).toBe(1);
+    });
+
+    test("past the caller's deadline the file is asked for once and not again", async () => {
+      const s = downloadStub([404, 200]);
+      const client = await clientFor(s.fetchImpl);
+      const err = await client
+        .downloadAttachment(URL_, {
+          retryOnMissing: true,
+          retryUntil: 100,
+          now: () => 500,
+          sleep: s.sleep,
+        })
+        .catch((e) => e);
+      expect((err as ChatwootApiError).status).toBe(404);
+      expect(s.count()).toBe(1);
+      expect(s.slept).toEqual([]);
+    });
+
+    test("a request in flight is cut at the caller's deadline", async () => {
+      const hanging = ((_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason),
+          );
+        })) as unknown as typeof fetch;
+      const client = await clientFor(hanging);
+      const started = Date.now();
+      const err = await client
+        .downloadAttachment(URL_, {
+          retryOnMissing: true,
+          retryUntil: started + 60,
+        })
+        .catch((e) => e);
+      expect(err).not.toBeInstanceOf(ChatwootApiError);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    });
+  });
+
+  describe("isTransientAttachmentFailure", () => {
+    const cases: Array<[string, unknown, boolean]> = [
+      [
+        "404 on the attachment",
+        new ChatwootApiError(404, "GET attachment"),
+        true,
+      ],
+      ["408", new ChatwootApiError(408, "GET attachment"), true],
+      ["429", new ChatwootApiError(429, "GET attachment"), true],
+      ["500", new ChatwootApiError(500, "GET attachment"), true],
+      ["503", new ChatwootApiError(503, "GET attachment"), true],
+      ["400 (bad url)", new ChatwootApiError(400, "GET attachment"), false],
+      ["401", new ChatwootApiError(401, "GET attachment"), false],
+      ["403", new ChatwootApiError(403, "GET attachment"), false],
+      ["413 (too large)", new ChatwootApiError(413, "GET attachment"), false],
+      [
+        "404 on another endpoint",
+        new ChatwootApiError(404, "GET /conversations/1"),
+        false,
+      ],
+      ["a plain error", new Error("boom"), false],
+    ];
+    for (const [name, err, expected] of cases)
+      test(name, () => {
+        expect(isTransientAttachmentFailure(err)).toBe(expected);
+      });
   });
 
   test("throws ChatwootApiError (without body) on a non-auth non-2xx", async () => {
@@ -1348,6 +1525,58 @@ describe("ChatwootClient", () => {
         message_type: "outgoing",
         content_attributes: { fazer_ai_platform_sent: true },
       },
+    ]);
+  });
+
+  test("Agent Bot writes send bot_config only when given, and a rename leaves it out", async () => {
+    const { fetchImpl, calls } = stub(200, {});
+    const client = await createChatwootClient(baseConfig, {
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    await client.createAgentBot({
+      name: "Vendas",
+      outgoingUrl: "https://agents/hook",
+      botConfig: { console_url: "https://console.example.com" },
+    });
+    await client.createAgentBot({ name: "Vendas", outgoingUrl: "https://a/h" });
+    await client.updateAgentBot(9, {
+      botConfig: { a: 1, console_url: "https://console.example.com" },
+    });
+    await client.updateAgentBot(9, { name: "Suporte" });
+    expect(calls.map((c) => c.body)).toEqual([
+      {
+        name: "Vendas",
+        description: "fazer.ai agents",
+        outgoing_url: "https://agents/hook",
+        bot_config: { console_url: "https://console.example.com" },
+      },
+      {
+        name: "Vendas",
+        description: "fazer.ai agents",
+        outgoing_url: "https://a/h",
+      },
+      { bot_config: { a: 1, console_url: "https://console.example.com" } },
+      { name: "Suporte" },
+    ]);
+  });
+
+  test("listAgentBots states bot_config only when Chatwoot answered an object there", async () => {
+    const { fetchImpl } = stub(200, [
+      { id: 1, name: "A", outgoing_url: "https://a", bot_config: { x: 1 } },
+      { id: 2, name: "B", bot_config: null },
+      { id: 3, name: "C", bot_config: [] },
+      { id: 4, name: "D" },
+    ]);
+    const client = await createChatwootClient(baseConfig, {
+      fetchImpl,
+      assertSafe: passthroughSafe,
+    });
+    expect(await client.listAgentBots()).toEqual([
+      { id: 1, name: "A", outgoingUrl: "https://a", botConfig: { x: 1 } },
+      { id: 2, name: "B" },
+      { id: 3, name: "C" },
+      { id: 4, name: "D" },
     ]);
   });
 });

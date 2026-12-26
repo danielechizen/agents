@@ -5,6 +5,7 @@ import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import { withKeyedQueue } from "@/lib/locks";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { filesNotYetHeld } from "@/modules/chatwoot/render";
 import { writeFlowEvent } from "@/modules/flowlog/service";
 import {
   attendanceHasStarted,
@@ -14,14 +15,20 @@ import {
 } from "./attendance-boundary";
 import { getCheckpointer } from "./checkpointer";
 import {
+  heldParts,
   INGEST_ID_WINDOW,
   ingestVerdict,
   rememberIngested,
+  textNaming,
 } from "./ingest-dedup";
 import {
   conversationDividerMessage,
   conversationStamp,
   humanAgentMessage,
+  type LatePart,
+  pendingPartsStamp,
+  proactiveRecordMessage,
+  refusedProactiveRecord,
   sentAtStamp,
 } from "./markers";
 import { resetLandedAfter, threadResetBoundary } from "./reset-episode";
@@ -32,6 +39,7 @@ import {
   turnOwnsThread,
 } from "./thread-claim";
 import { buildThreadStateGraph, THREAD_STATE_NODE } from "./thread-state";
+import { markedSensitive } from "./tools/sensitive";
 
 // Continuous ingestion: fold a message into the agent's graph memory thread WITHOUT running a model,
 // through graph.updateState and the reducer the real turn uses, so the agent keeps context for the
@@ -50,7 +58,43 @@ function sysCtx(tenantId: bigint): TenantContext {
   return { tenantId, userId: null, role: "TENANT_ADMIN" };
 }
 
-export type IngestRole = "customer" | "human_agent";
+// `proactive_record` is the send record of a proactive message (../modules/proactive-messages/
+// record.ts): our words about a template the business system had sent, keyed by the template's own
+// Chatwoot message id, which is an outgoing message, so it shares the agent direction's dedupe set.
+export type IngestRole = "customer" | "human_agent" | "proactive_record";
+
+// Which remembered-id set a role's message lives in: the agent direction holds every outgoing message.
+export function isAgentDirection(role: IngestRole): boolean {
+  return role !== "customer";
+}
+
+// The dispatch a send record answers for, and when a reply stops counting as an answer to it. `tap`
+// marks the record of a customer's tap on one of its options (../modules/proactive-messages/tap.ts),
+// keyed by the tapped message's id: that id also names the customer's own message, so the record takes
+// a thread id of its own (`ingestThreadMessageId`) and a queue key of its own.
+export interface ProactiveRecordMeta {
+  dispatchId: string;
+  answerUntil: Date | null;
+  tap?: boolean;
+  // The channel refused the message after its record was queued: this text takes the record's place,
+  // in the queue or in the thread.
+  refused?: boolean;
+  // The record tells a sensitive tool's run: it carries the sensitive mark (SENSITIVE_KWARG), as the
+  // answer to a sensitive call does, so tracing and logs treat every turn replaying it alike.
+  sensitive?: boolean;
+}
+
+// The id an ingested message takes in the thread. Derived from the Chatwoot message, so a retry
+// replaces it in place. A tap record is never `ingest:<id>`, which every reader takes for the
+// customer's message of that id.
+export function ingestThreadMessageId(
+  messageId: number,
+  record?: ProactiveRecordMeta,
+): string {
+  return record?.tap === true
+    ? `proactive-tap:${messageId}`
+    : `ingest:${messageId}`;
+}
 
 // What goes into the channel for one ingested message: two writers times two boundary outcomes,
 // pure for the same reason as ./attendance-boundary.ts (the wrong cell is a permanent memory with the
@@ -69,15 +113,41 @@ export function ingestedMessages(
   // When Chatwoot recorded it. Kept even for a late message that claims no attendance: the date is
   // about the message, not about where the thread is.
   sentAt?: Date | null,
+  // The late parts a customer message still lacks, stamped on the message that carries its text.
+  pending: readonly LatePart[] = [],
+  // The dispatch of a `proactive_record`. Required for that role, ignored for the others.
+  record?: ProactiveRecordMeta,
 ): BaseMessage[] {
   // Ids derived from the Chatwoot message make a retry safe: the checkpointer append and our
   // row write are not atomic, and the reducer replaces a same-id message in place, so a retried job
   // rewrites instead of appending again. The divider written with its message needs its own id.
-  const id = messageId === undefined ? undefined : `ingest:${messageId}`;
+  const id =
+    messageId === undefined
+      ? undefined
+      : ingestThreadMessageId(
+          messageId,
+          role === "proactive_record" ? record : undefined,
+        );
   const dividerId = id === undefined ? undefined : `${id}:divider`;
   // A divider names the attendance it opens, so it cannot be written by a message that is not
   // claiming one.
   const divides = writeDivider && conversationId !== null;
+  if (role === "proactive_record") {
+    const made = proactiveRecordMessage(
+      conversationId,
+      text,
+      record ?? { dispatchId: "", answerUntil: null },
+      id,
+      sentAt,
+    );
+    const entry = record?.sensitive === true ? markedSensitive(made) : made;
+    return divides
+      ? [
+          conversationDividerMessage(conversationId, undefined, dividerId),
+          entry,
+        ]
+      : [entry];
+  }
   if (role === "human_agent") {
     const reply = humanAgentMessage(conversationId, text, id, sentAt);
     return divides
@@ -87,19 +157,28 @@ export function ingestedMessages(
         ]
       : [reply];
   }
+  const partial =
+    messageId === undefined ? {} : pendingPartsStamp({ [messageId]: pending });
+  if (divides) {
+    const divider = conversationDividerMessage(
+      conversationId,
+      text,
+      id,
+      sentAt,
+    );
+    divider.additional_kwargs = { ...divider.additional_kwargs, ...partial };
+    return [divider];
+  }
   return [
-    divides
-      ? conversationDividerMessage(conversationId, text, id, sentAt)
-      : new HumanMessage({
-          ...(id ? { id } : {}),
-          content: text,
-          additional_kwargs: {
-            ...(conversationId === null
-              ? {}
-              : conversationStamp(conversationId)),
-            ...sentAtStamp(sentAt),
-          },
-        }),
+    new HumanMessage({
+      ...(id ? { id } : {}),
+      content: text,
+      additional_kwargs: {
+        ...(conversationId === null ? {} : conversationStamp(conversationId)),
+        ...sentAtStamp(sentAt),
+        ...partial,
+      },
+    }),
   ];
 }
 
@@ -118,6 +197,8 @@ export interface IngestMessageParams {
   text: string;
   // Who said it. Decides attribution in the channel and, through it, in the permanent memory.
   role: IngestRole;
+  // The dispatch a `proactive_record` answers for.
+  record?: ProactiveRecordMeta;
   // When Chatwoot recorded the message, shown to the model in front of it. Absent leaves it undated,
   // never dated "now".
   sentAt?: Date | null;
@@ -138,6 +219,16 @@ export interface IngestMessageParams {
   // never queued. A callback because the answer lives in the scheduler and this module knows nothing
   // about jobs (same separation as ./ingest-drain.ts).
   stillWanted?: () => Promise<boolean>;
+  // A customer message's late parts (`lateParts` in ../modules/chatwoot/render.ts): what a later
+  // delivery could still bring, and the blocks this one carries. Absent reads as whole, as a message
+  // armed before the parts existed does.
+  lateParts?: {
+    pending: readonly LatePart[];
+    blocks: Partial<Record<LatePart, string>>;
+  };
+  // Write only what completes a message the thread already names, never the message itself. Set
+  // for a redelivery whose reply another turn claimed.
+  completesOnly?: boolean;
 }
 
 export async function ingestMessageIntoThread(
@@ -187,14 +278,23 @@ export async function ingestMessageIntoThread(
           },
         }),
       );
-      const seenAlready =
-        params.role === "human_agent"
-          ? (preRow?.recentAgentMessageIds ?? [])
-          : (preRow?.recentSyncedMessageIds ?? []);
+      const seenAlready = isAgentDirection(params.role)
+        ? (preRow?.recentAgentMessageIds ?? [])
+        : (preRow?.recentSyncedMessageIds ?? []);
+      // The late blocks this delivery carries, which may complete a message the window remembers.
+      const blocks =
+        params.role === "customer" ? (params.lateParts?.blocks ?? {}) : {};
+      const refusal =
+        params.role === "proactive_record" && params.record?.refused === true;
       // NOTE: `duplicate` ONLY; `ancient` falls through to the claim. A duplicate is work already done,
       // while an `ancient` is an append that will NOT land and must be reported, from the answer taken
-      // under the claim, since this read can be stale.
-      if (ingestVerdict(seenAlready, messageId) === "duplicate") {
+      // under the claim, since this read can be stale. A delivery carrying a late block goes on, since
+      // only the channel can tell whether it completes the message.
+      if (
+        ingestVerdict(seenAlready, messageId) === "duplicate" &&
+        Object.keys(blocks).length === 0 &&
+        !refusal
+      ) {
         return { outcome: "skipped" as const, closedConversationId: null };
       }
 
@@ -264,11 +364,81 @@ export async function ingestMessageIntoThread(
 
       // The same question, now on the row this call is entitled to trust. Another append may
       // have folded this very id in while this one waited for the claim.
-      const recent =
-        params.role === "human_agent"
-          ? (row?.recentAgentMessageIds ?? [])
-          : (row?.recentSyncedMessageIds ?? []);
-      const verdict = ingestVerdict(recent, messageId);
+      const recent = isAgentDirection(params.role)
+        ? (row?.recentAgentMessageIds ?? [])
+        : (row?.recentSyncedMessageIds ?? []);
+      const channel =
+        (
+          (
+            await graph.getState({
+              configurable: { thread_id: graphThreadId },
+            })
+          ).values as { messages?: BaseMessage[] } | undefined
+        )?.messages ?? [];
+      // The record as the thread holds it, whatever id it has now. One a summary took is not there, and
+      // the verdict below writes nothing in its place.
+      if (refusal) {
+        const dispatchId = params.record?.dispatchId ?? "";
+        const corrected = channel.flatMap(
+          (m) => refusedProactiveRecord(m, dispatchId, params.text) ?? [],
+        );
+        if (corrected.length > 0)
+          await graph.updateState(
+            { configurable: { thread_id: graphThreadId } },
+            { messages: corrected },
+            THREAD_STATE_NODE,
+          );
+      }
+      // A retry repairing its own half-done attempt must not rewrite the message: the append and
+      // the row write are not atomic, and on attempt 2 the claim sees this conversation's stamp, so
+      // `writeDivider` is false and the derived id would REPLACE the divider-bearing message with a
+      // plain one. So an id already in the channel skips the append; only the row write is owed. Asked
+      // of the CHANNEL, not the scheduler's attempt count: a duplicate delivery re-arming a CLAIMED row
+      // leaves attempts at zero on a run that is in fact repairing.
+      const alreadyAppended = channel.some(
+        (m) =>
+          m.id ===
+          ingestThreadMessageId(
+            messageId,
+            params.role === "proactive_record" ? params.record : undefined,
+          ),
+      );
+      // What the thread already holds of a customer message, from every thread message naming it (a
+      // turn's input or an append): only the late parts it still lacks, and that this delivery
+      // carries, are written, as a completion of their own. A message held whole, or held in part with
+      // nothing new here, is not written again, unless it is this append's own retry.
+      const held =
+        params.role === "customer"
+          ? heldParts(channel, messageId)
+          : { mentioned: false, pending: [] as LatePart[] };
+      const stillPending = params.lateParts?.pending ?? [];
+      const additions: Partial<Record<LatePart, string>> = {};
+      if (held.pending.includes("audio") && blocks.audio !== undefined)
+        additions.audio = blocks.audio;
+      // Files come one by one: only those the thread does not hold yet are written, whether or
+      // not a sibling is still unread on this delivery.
+      const newFiles =
+        held.pending.includes("files") && blocks.files !== undefined
+          ? filesNotYetHeld(blocks.files, textNaming(channel, messageId))
+          : null;
+      if (newFiles !== null) additions.files = newFiles;
+      const completes = held.pending.filter((p) => additions[p] !== undefined);
+      const completion = completes.length > 0;
+      const completionText = completes.map((p) => additions[p]).join("\n");
+      if (
+        held.mentioned &&
+        !completion &&
+        !(alreadyAppended && !recent.includes(messageId))
+      ) {
+        return { outcome: "skipped" as const, closedConversationId: null };
+      }
+      // NOTE: A message another turn's reply claimed is in the thread, or out of it on purpose (the
+      // input screening keeps a stopped message out, the compaction summarizes an attendance away):
+      // only a completion is owed, never the message again.
+      if (!held.mentioned && params.completesOnly === true) {
+        return { outcome: "skipped" as const, closedConversationId: null };
+      }
+      const verdict = held.mentioned ? "new" : ingestVerdict(recent, messageId);
       if (verdict !== "new") {
         // NOTE: an `ancient` is reported from here, where the answer is authoritative: past the
         // window's floor the append is refused SUCCESSFULLY, the job completes and its row is
@@ -278,7 +448,7 @@ export async function ingestMessageIntoThread(
         // queued here are the ones no turn covers, so neither the loss list nor the delivery ledger
         // (PROCESSED once the arm succeeded) shows them. A migrated window starts saturated, so early
         // re-deliveries can read `ancient`: if that is noise, rate-limit, never drop a direction.
-        if (verdict === "ancient") {
+        if (verdict === "ancient" && !refusal) {
           const conv = await runScopedOn(base, sysCtx(tenantId), (db) =>
             db.conversation.findUnique({
               where: {
@@ -326,10 +496,13 @@ export async function ingestMessageIntoThread(
       // id either writer folded in): the marks go in as a pair, since reading only one direction's
       // lets a delayed customer message close the live conversation an attendant just opened. The rule
       // lives in ./attendance-boundary.ts.
-      const movesFrontier = movesAttendanceFrontier(
-        [row?.lastSyncedMessageId, row?.lastAgentMessageId],
-        messageId,
-      );
+      // NOTE: A completion adds to a message the thread already holds, so it claims nothing either.
+      const movesFrontier =
+        !completion &&
+        movesAttendanceFrontier(
+          [row?.lastSyncedMessageId, row?.lastAgentMessageId],
+          messageId,
+        );
 
       // Which attendance this message belongs to, one decision shared with the reactive turn and
       // the nudge (./attendance-boundary.ts). Human-agent messages count as a start: an agent who opens
@@ -373,26 +546,33 @@ export async function ingestMessageIntoThread(
             attendanceAlreadyStarted: alreadyStarted,
           });
 
-      // A retry repairing its own half-done attempt must not rewrite the message: the append and
-      // the row write are not atomic, and on attempt 2 the claim sees this conversation's stamp, so
-      // `writeDivider` is false and the derived id would REPLACE the divider-bearing message with a
-      // plain one. So an id already in the channel skips the append; only the row write is owed. Asked
-      // of the CHANNEL, not the scheduler's attempt count: a duplicate delivery re-arming a CLAIMED row
-      // leaves attempts at zero on a run that is in fact repairing.
-      const alreadyAppended = (
-        (
-          (
-            await graph.getState({
-              configurable: { thread_id: graphThreadId },
-            })
-          ).values as { messages?: BaseMessage[] } | undefined
-        )?.messages ?? []
-      ).some((m) => m.id === `ingest:${messageId}`);
-
       // NOTE: every message carries the conversation it belongs to, which the compaction cut reads.
       // Markers go through their factories because nothing else can make a message COUNT as one: the
       // text alone never does, or a customer could type it (src/graph/markers.ts).
-      if (!alreadyAppended)
+      if (completion)
+        await graph.updateState(
+          { configurable: { thread_id: graphThreadId } },
+          {
+            messages: [
+              new HumanMessage({
+                // NOTE: Keyed by its content too: a later file completes the same message again, and
+                // a shared id would replace the earlier completion instead of adding to it.
+                id: `ingest:${messageId}:${completes.join("+")}:${Bun.hash(completionText).toString(36)}`,
+                content: completionText,
+                additional_kwargs: {
+                  ...sentAtStamp(params.sentAt),
+                  ...pendingPartsStamp({
+                    [messageId]: held.pending.filter(
+                      (p) => !completes.includes(p) || stillPending.includes(p),
+                    ),
+                  }),
+                },
+              }),
+            ],
+          },
+          THREAD_STATE_NODE,
+        );
+      else if (!alreadyAppended)
         await graph.updateState(
           { configurable: { thread_id: graphThreadId } },
           {
@@ -405,6 +585,10 @@ export async function ingestMessageIntoThread(
               claim.writeDivider,
               messageId,
               params.sentAt,
+              params.role === "customer"
+                ? (params.lateParts?.pending ?? [])
+                : [],
+              params.record,
             ),
           },
           THREAD_STATE_NODE,
@@ -436,21 +620,21 @@ export async function ingestMessageIntoThread(
                AND contact_inbox_id = ${contactInboxId}
              FOR UPDATE`
         )[0];
-        const fresh =
-          params.role === "human_agent"
-            ? locked?.recentAgentMessageIds
-            : locked?.recentSyncedMessageIds;
+        const fresh = isAgentDirection(params.role)
+          ? locked?.recentAgentMessageIds
+          : locked?.recentSyncedMessageIds;
         const freshMark =
-          (params.role === "human_agent"
+          (isAgentDirection(params.role)
             ? locked?.lastAgentMessageId
             : locked?.lastSyncedMessageId) ?? null;
         const mark =
           freshMark === null ? messageId : Math.max(freshMark, messageId);
-        const remembered = rememberIngested(fresh ?? [], messageId);
-        const advance =
-          params.role === "human_agent"
-            ? { lastAgentMessageId: mark, recentAgentMessageIds: remembered }
-            : { lastSyncedMessageId: mark, recentSyncedMessageIds: remembered };
+        const remembered = (fresh ?? []).includes(messageId)
+          ? (fresh ?? [])
+          : rememberIngested(fresh ?? [], messageId);
+        const advance = isAgentDirection(params.role)
+          ? { lastAgentMessageId: mark, recentAgentMessageIds: remembered }
+          : { lastSyncedMessageId: mark, recentSyncedMessageIds: remembered };
         await db.agentThread.upsert({
           where: key,
           create: {

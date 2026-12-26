@@ -1,18 +1,20 @@
 import { randomBytes } from "node:crypto";
 import { Elysia, t } from "elysia";
-import type { UserRole } from "@/../generated/prisma/client";
-import { doc, errors, OAuthErrorResponse } from "@/api/lib/openapi";
+import {
+  doc,
+  errors,
+  NO_TENANT_SELECTOR,
+  OAuthErrorResponse,
+  SESSION_ONLY,
+  successStatus,
+} from "@/api/lib/openapi";
 import basePrisma from "@/api/lib/prisma";
 import { requireSession } from "@/api/lib/step-up";
+import { clientKey } from "@/api/middlewares/rateLimit";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
 import { ConflictError, NotFoundError, UnauthorizedError } from "@/lib/errors";
-import {
-  asPrincipalOn,
-  roleAtLeast,
-  runScoped,
-  type TenantContext,
-} from "@/lib/tenancy";
+import { asPrincipalOn, runScoped, type TenantContext } from "@/lib/tenancy";
 import { roleIn } from "@/lib/tenancy/role-in";
 import { auditMutationOn } from "@/modules/audit/service";
 import {
@@ -32,24 +34,16 @@ import {
   type TokenResponse,
 } from "@/modules/mcp/oauth/grant";
 import { issuerUrl, mcpResourceId } from "@/modules/mcp/oauth/metadata";
-import { MCP_SCOPES, type McpScope } from "@/modules/mcp/oauth/tokens";
+import {
+  grantableScopes,
+  MCP_SCOPES,
+  type McpScope,
+} from "@/modules/mcp/oauth/tokens";
 
 // MCP OAuth 2.1 grant endpoints. /authorize is behind the APP session (the user is already logged
 // in) and issues a code only for scopes the principal may hold + a redirect_uri in the client's
 // EXACT allowlist (no open redirect). /token (public; PKCE is the public-client proof) exchanges a
 // code or rotates a refresh token. Clients are pre-registered (DCR is off by default).
-
-// A requested scope is granted only if the principal's role is high enough.
-function filterScopes(requested: string[], role: UserRole): McpScope[] {
-  const out: McpScope[] = [];
-  for (const s of requested) {
-    if (!(MCP_SCOPES as readonly string[]).includes(s)) continue;
-    if (s === "mcp:admin" && role !== "SUPER_ADMIN") continue;
-    if (s === "mcp:write" && !roleAtLeast(role, "TENANT_ADMIN")) continue;
-    out.push(s as McpScope);
-  }
-  return out;
-}
 
 // RFC 8707 §2.2: if the client sends a `resource` indicator, it must designate our canonical MCP
 // resource id (trailing-slash insensitive). Absent → tolerated and assumed canonical (older clients);
@@ -137,6 +131,7 @@ export const mcpOAuthController = new Elysia({
     },
     {
       detail: {
+        ...successStatus(201),
         ...doc(
           "Register an MCP OAuth client",
           "RFC 7591 Dynamic Client Registration for a public PKCE client. Enabled by default: registers the redirect URIs (strict allowlist) and intersects scopes with the supported set. With MCP_DCR_ENABLED=false it returns 404, with no signal the route exists.",
@@ -226,7 +221,7 @@ export const mcpOAuthController = new Elysia({
       }
 
       const requested = (query.scope ?? "").split(/\s+/).filter(Boolean);
-      const granted = filterScopes(requested, ctx.role);
+      const granted = grantableScopes(requested, ctx.role);
 
       // Decide whether the consent screen can be skipped: a first-party (trusted) client, or a
       // remembered approval that already covers every scope we would grant (escalation re-prompts).
@@ -285,19 +280,33 @@ export const mcpOAuthController = new Elysia({
       });
     },
     {
-      detail: doc(
-        "Authorization endpoint",
-        "OAuth 2.1 authorization endpoint, behind the app session. An anonymous visitor is 302-redirected to the login screen with this URL as the return destination (it is opened by a browser, so an API 401 would dead-end the flow); the client and redirect_uri are only validated after that, on the authenticated pass, so an anonymous request carrying a bogus client_id also lands on the login screen rather than a 400. Once authenticated, for the scopes the principal may hold and a redirect_uri in the client's exact allowlist, it either redirects to the consent screen (default) or, when the client is first-party or a sufficient prior approval exists, mints a single-use code and 302-redirects back with code + state + iss. An invalid client/redirect is rejected with 400 and is never redirected TO THE SUPPLIED redirect_uri, which is what prevents open redirects — the only pre-authentication redirect is the local /login one.",
-      ),
+      detail: {
+        ...doc(
+          "Authorization endpoint",
+          "OAuth 2.1 authorization endpoint, opened by a browser behind the app session: an anonymous visitor signs in first and comes back here. A signed-in visitor goes to the consent screen, or back to the client with a single-use code when the client is first-party or a prior approval covers it.",
+        ),
+        // The session, or no credential at all: the anonymous visit is the start of the flow and
+        // answers 302 to the login. An API key is refused (403), so Bearer is not offered.
+        security: [{ sessionCookie: [] }, {}],
+        // A browser navigation, which never sends x-tenant-id: the header is not offered.
+        ...NO_TENANT_SELECTOR,
+      },
       // NOTE: every success path here is a redirect (login, consent, or the client callback), so the
       // 302 is the operation's real contract and belongs in the spec — `errors()` alone would
       // document only the rejections. Body is empty; the destination travels in `Location`.
       response: {
         302: t.Void({
           description:
-            "Redirect to the login screen, the consent screen, or the client's registered callback (with code + state + iss). Destination in the `Location` header.",
+            "Redirect to the login screen, the only redirect before authentication, to the consent screen, or to the client's registered callback with code, state and iss. The destination is in the `Location` header.",
         }),
-        ...errors(400, 403, 422),
+        ...errors(
+          [
+            400,
+            "The request is not valid: an unknown client, a redirect_uri outside its list, a response type other than `code`, a missing or non-S256 PKCE challenge, or a `resource` that is not this server's. It is answered here and never redirected to the supplied redirect_uri.",
+          ],
+          403,
+          422,
+        ),
       },
       query: t.Object({
         client_id: t.String({
@@ -392,10 +401,14 @@ export const mcpOAuthController = new Elysia({
       };
     },
     {
-      detail: doc(
-        "Consent screen data",
-        "Returns the details of a pending authorization (client, redirect destination, scopes, tenant, account) for the SPA consent screen, plus a one-time CSRF token. 404 if the request is unknown, expired, already consumed, or owned by a different user.",
-      ),
+      detail: {
+        ...doc(
+          "Consent screen data",
+          "Returns the details of a pending authorization (client, redirect destination, scopes, tenant, account) for the SPA consent screen, plus a one-time CSRF token. 404 if the request is unknown, expired, already consumed, or owned by a different user.",
+        ),
+        ...SESSION_ONLY,
+        ...NO_TENANT_SELECTOR,
+      },
       requireAuth: true,
       response: errors(401, 403, 404),
       params: t.Object({
@@ -501,10 +514,14 @@ export const mcpOAuthController = new Elysia({
       return decided;
     },
     {
-      detail: doc(
-        "Record a consent decision",
-        "Approves or denies a pending authorization. Verifies the CSRF token and single-use-consumes the request; on approve, mints the authorization code from the stored record and remembers the approval (revocable). Returns { redirect } for the SPA to navigate to.",
-      ),
+      detail: {
+        ...doc(
+          "Record a consent decision",
+          "Approves or denies a pending authorization. Verifies the CSRF token and single-use-consumes the request; on approve, mints the authorization code from the stored record and remembers the approval (revocable). Returns { redirect } for the SPA to navigate to.",
+        ),
+        ...SESSION_ONLY,
+        ...NO_TENANT_SELECTOR,
+      },
       requireAuth: true,
       response: errors(400, 401, 403, 404, 409, 422),
       params: t.Object({
@@ -526,7 +543,7 @@ export const mcpOAuthController = new Elysia({
   )
   .post(
     "/token",
-    async ({ body, set }) => {
+    async ({ body, set, request, server }) => {
       // RFC 8707: reject a resource indicator that is not our canonical MCP resource id.
       if (!resourceOk(body.resource)) {
         set.status = 400;
@@ -554,6 +571,10 @@ export const mcpOAuthController = new Elysia({
         const r = await refreshAccessToken({
           refreshToken: body.refresh_token,
           clientId: body.client_id,
+          caller: {
+            ip: clientKey(request, server),
+            userAgent: request.headers.get("user-agent"),
+          },
         });
         return toTokenBody(r);
       }
@@ -564,7 +585,7 @@ export const mcpOAuthController = new Elysia({
       detail: {
         ...doc(
           "Token endpoint",
-          "OAuth 2.1 token endpoint (public; PKCE is the public-client proof). Exchanges an authorization code or rotates a refresh token (refresh rotation with family-wide reuse detection).",
+          "OAuth 2.1 token endpoint (public; PKCE is the public-client proof). Exchanges an authorization code or rotates a refresh token. A rotated refresh token presented again before its successor is used gets that same successor; one behind a used successor revokes the grant.",
         ),
         security: [],
       },

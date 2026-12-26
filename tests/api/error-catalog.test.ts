@@ -130,9 +130,6 @@ const CLIENT_IDENTICAL_BY_DESIGN: readonly string[] = [
   "dashboard.col.percentileMs",
   "dashboard.exportCsv",
   "dashboard.percent",
-  "dashboard.range.30d",
-  "dashboard.range.7d",
-  "dashboard.range.90d",
   "editor.capabilities.mcp",
   "editor.tab.experiments",
   "integrations.config.minutesOption",
@@ -803,6 +800,15 @@ describe("both languages answer, and answer differently", () => {
     "invalidDocumentValues",
     "invalidIdempotencyKey",
     "unstorableText",
+    // One class, one computed message, seven keys picked by the kind of problem
+    // (src/modules/agents/conditional-texts.ts).
+    "promptConditionAttribute",
+    "promptConditionExpression",
+    "promptConditionLimit",
+    "promptConditionSyntax",
+    "promptConditionTag",
+    "promptConditionUnavailable",
+    "promptConditionVariable",
     // A LITERAL NEITHER READER CAN SPAN: a template message holding a nested template
     // (src/modules/business-hours/service.ts writes `${x ? `${a}..${b}` : c}`), so the literal
     // reader's `[^`]*` stops at the inner backtick and the computed reader skips it for starting
@@ -914,7 +920,7 @@ describe("both languages answer, and answer differently", () => {
     expectWaiverLedger("ALLOWED_UNTRANSLATED", ALLOWED_UNTRANSLATED, 0);
     expectWaiverLedger("KEYLESS_BY_DESIGN", KEYLESS_BY_DESIGN, 1);
     // PER EDITION, asked of the CATALOG: the waived Pro-only keys leave the Free tree with
-    // their waivers. Not `IS_FREE` (reads "full" in a derived Free tree, the Dockerfile sets it),
+    // their waivers. Not `IS_FREE` (the flag of the run, "full" by default even in the Free tree),
     // not this file's `@full-only` markers (stripped in Pro too), not a hand-kept list (a second
     // ledger). The key read is a waived one, so renaming it turns the pin red in the full tree.
     const hasProOnlyKeys =
@@ -924,7 +930,7 @@ describe("both languages answer, and answer differently", () => {
       CLIENT_IDENTICAL_BY_DESIGN,
       // A brand name reads the same in both languages, like every `vault.secretType.*` waived above.
       // Plus the Dashboards feature's name, in the menu and on its page, in both editions.
-      hasProOnlyKeys ? 115 : 113,
+      hasProOnlyKeys ? 112 : 110,
     );
     // NOTE: the same in every edition, since the list is empty in every tree.
     expectWaiverLedger("SAY_LESS_GRANDFATHERED", SAY_LESS_GRANDFATHERED, 0);

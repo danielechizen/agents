@@ -12,6 +12,7 @@ import {
   startCheckpointRetention,
   stopCheckpointRetention,
 } from "@/graph/checkpoint-retention";
+import { installPromptConditionsLog } from "@/graph/prompt-conditions-log";
 import { assertConnectionBudget } from "@/lib/db-budget";
 import { checkRuntimeRoleAtBoot } from "@/lib/db-guard";
 import { checkSessionZoneAtBoot } from "@/lib/db-session-zone";
@@ -35,6 +36,7 @@ import {
   startDeadClaimSweep,
   stopDeadClaimSweep,
 } from "@/modules/chatwoot/delivery-sweep";
+import { syncAllBotConsoleUrls } from "@/modules/chatwoot/provisioning";
 import {
   ensureAllReconcileSweeps,
   registerReconcileSweepHandler,
@@ -43,6 +45,7 @@ import { registerDeliveryRecoveryHandler } from "@/modules/chatwoot/recover-deli
 import { registerHumanReplyRecoveryHandler } from "@/modules/chatwoot/recover-human-reply";
 import { registerTakeoverRecoveryHandler } from "@/modules/chatwoot/recover-takeover";
 import { enableRouteTokenRewarm } from "@/modules/chatwoot/webhook";
+import { registerHeldConversationsHandler } from "@/modules/conversations/held-job";
 import { registerDebounceHandler } from "@/modules/debounce/handler";
 import {
   startDebounceWorker,
@@ -85,6 +88,7 @@ import { registerSuggestionReviewHandler } from "@/modules/rag/suggestion-review
 import { startScheduler, stopScheduler } from "@/modules/scheduler/worker";
 import { ensureAllSpendPolls } from "@/modules/spend-ceiling/arm";
 import { registerSpendPollHandler } from "@/modules/spend-ceiling/poll";
+import { keepReservingNativeToolNames } from "@/modules/tool-definitions/reserve-native-names";
 import {
   ensureAllInboundSweeps,
   registerInboundSweepHandlers,
@@ -117,6 +121,21 @@ for (const { line, checked } of await assertConnectionBudget()) {
   else logger.warn("Connection budget %s (DB unavailable?); continuing", line);
 }
 
+// Before the port is bound, so no turn assembles a custom tool still under a native name
+// (src/modules/tool-definitions/reserve-native-names.ts). Each tenant is marked per name, so a boot
+// after the first finds nothing to do. A tenant left unsettled (a lock timeout, a database that did
+// not answer) is tried again in the background with a growing wait, and the boot goes on.
+const stopNativeReservation = await keepReservingNativeToolNames();
+
+// NOTE: The openapi plugin builds its document once, on the first request for it, from route schemas
+// that Elysia rewrites in place as it compiles each route's validators (it adds
+// `additionalProperties`). Asking for it before the port is bound makes the served document the same
+// whatever traffic comes first: the one `openapi.json` commits, which the generator reads the same way.
+if (config.env !== "production")
+  await app.handle(new Request("http://localhost/api/docs/json"));
+
+installPromptConditionsLog();
+
 let port = config.port;
 
 // NOTE: Everything that needs the bound server runs in the listen callback,
@@ -129,8 +148,8 @@ for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt++) {
   try {
     app.listen(port, (server) => {
       // Wire the realtime service's publisher to the underlying Bun server's
-      // `publish(topic, data)`. Realtime topic broadcasts (chat, presence,
-      // per-user push) flow through this; without it they silently no-op.
+      // `publish(topic, data)`. The per-tenant events flow through this;
+      // without it they silently no-op.
       setPublisher((topic, data) => server.publish(topic, data));
       logger.info(
         `${config.packageInfo.name}@${config.packageInfo.version} running on http://${server.hostname}:${server.port}`,
@@ -210,6 +229,7 @@ if (config.schedulerWorker.enabled) {
   registerRedirectFollowUpHandlers();
   registerMemoryHandlers();
   registerOtherInboxSummaryHandler();
+  registerHeldConversationsHandler();
   registerObserveHandler();
   registerSuggestionReviewHandler();
   registerDocumentApprovalExpiryHandler();
@@ -252,6 +272,11 @@ if (config.schedulerWorker.enabled) {
   // is found by reading Chatwoot, and a boot is when an outage has just ended.
   void runWithWorkLabel("boot", ensureAllReconcileSweeps).catch((error) =>
     logger.warn({ error }, "Failed to arm Chatwoot reconcile sweeps"),
+  );
+  // NOTE: Every Agent Bot gets the console's public address the Chatwoot contact panel links to.
+  // It is PUBLIC_URL, which only a restart changes.
+  void runWithWorkLabel("boot", syncAllBotConsoleUrls).catch((error) =>
+    logger.warn({ error }, "Failed to sync the console address to Agent Bots"),
   );
   // NOTE: Arm the per-tenant sweep for inbound deliveries stranded between the ack and the dispatch,
   // for every tenant with an inbound surface: a deploy strands them too.
@@ -337,6 +362,7 @@ installShutdownHandlers({
   stop: () => {
     stopOutboundWorker();
     stopScheduler();
+    stopNativeReservation();
     stopDebounceWorker();
     stopCompactionWorker();
     stopAlertWorker();

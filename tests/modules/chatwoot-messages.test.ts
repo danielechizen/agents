@@ -21,6 +21,7 @@ describe("parseChatwootMessages", () => {
       content: "a",
       createdAt: null,
       emailSubject: null,
+      adReferral: null,
       messageType: "incoming",
       platformSent: false,
       private: false,
@@ -42,6 +43,7 @@ describe("parseChatwootMessages", () => {
       cloudEcho: false,
       imported: false,
       senderId: null,
+      senderName: null,
     });
     expect(rows[1]?.messageType).toBe("outgoing");
   });

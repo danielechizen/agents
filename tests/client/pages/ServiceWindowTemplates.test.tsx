@@ -226,6 +226,43 @@ describe("ServiceWindowTemplates", () => {
     ).toBe(0);
   });
 
+  // The transfer outside the window is a situation of its own, picked from the same menu, and
+  // removing it does not bring the default back.
+  test("the transfer is offered as a situation, stored under its kind, and says it borrows nothing", async () => {
+    stubTemplates();
+    render(<Harness />);
+    openMenu(
+      await screen.findByRole("button", {
+        name: "Use another template in a situation",
+      }),
+    );
+    const item = (await screen.findAllByRole("menuitem")).find((i) =>
+      (i.textContent ?? "").startsWith("Transfer to the team"),
+    );
+    expect(item === undefined).toBe(false);
+    fireEvent.click(item as HTMLElement);
+    const card = await screen.findByTestId("situation-handoff");
+    expect(card.textContent ?? "").toContain(
+      "the default is never sent for a transfer",
+    );
+    const picker = within(card).getByRole("combobox", {
+      name: "Template name (HSM)",
+    }) as HTMLSelectElement;
+    fireEvent.change(picker, {
+      target: { value: "lembrete_agendamento\u0000pt_BR" },
+    });
+    await waitFor(() =>
+      expect(serviceWindowToStored(last).templates.handoff?.name).toBe(
+        "lembrete_agendamento",
+      ),
+    );
+    expect(
+      within(card).queryAllByRole("button", {
+        name: "Remove (the customer is no longer told)",
+      }).length,
+    ).toBe(1);
+  });
+
   test("a saved offset no booking tool arms anymore says so instead of vanishing", async () => {
     stubTemplates([24]);
     render(
@@ -249,6 +286,58 @@ describe("ServiceWindowTemplates", () => {
         "No booking tool of this agent sends a reminder 2h before today",
       ),
     );
+  });
+});
+
+describe("conditional blocks in a template's text", () => {
+  // The template path also serves the channel redirect, outside any agent turn, so a condition
+  // there reads only the clock. The editor says why where the operator types the text.
+  test("the fixed text and the manual params say only hoje and agora are read, and why", async () => {
+    stubTemplates();
+    render(
+      <Harness
+        initial={{
+          def: {
+            ...SERVICE_WINDOW_FORM_DEFAULTS.def,
+            name: "lembrete_agendamento",
+            language: "pt_BR",
+          },
+        }}
+      />,
+    );
+    const chips = await screen.findAllByRole("button", { name: /^\+ choose$/ });
+    fireEvent.click(chips[0] as HTMLElement);
+    const box = await screen.findByRole("dialog", { name: "What goes here" });
+    const hint = within(box).getByTestId("service-window-conditions-hint");
+    const text = hint.textContent ?? "";
+    expect(text).toContain("hoje");
+    expect(text).toContain("agora");
+    expect(text).toContain("channel redirect");
+    expect(within(box).getByLabelText("Or fixed text").tagName).toBe("INPUT");
+  });
+
+  test("the manual params field says it too", async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ templates: [], reminderOffsets: [] }), {
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+    render(
+      <Harness
+        initial={{
+          def: {
+            ...SERVICE_WINDOW_FORM_DEFAULTS.def,
+            name: "manual",
+            language: "pt_BR",
+          },
+        }}
+      />,
+    );
+    const hint = await screen.findByTestId("service-window-conditions-hint");
+    expect(hint.textContent ?? "").toContain("hoje");
+    // The hint rides in the field's description, so the textarea keeps its label and hears it.
+    const field = screen.getByLabelText("Body params");
+    expect(field.tagName).toBe("TEXTAREA");
+    expect(field.getAttribute("aria-describedby") ?? "").not.toBe("");
   });
 });
 

@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   ListChecks,
+  Megaphone,
   MessageSquare,
   Phone,
   RadioTower,
@@ -67,12 +68,23 @@ import {
   hasNoConsoleControl,
   sentFromPatch,
   snoozedFollowUpStepField,
+  turnRulePatternField,
 } from "@/client/lib/editorRefusal";
 import {
   firstRefusalAt,
   readRefusal,
   settlesRefusal,
 } from "@/client/lib/fieldRefusal";
+import {
+  agentStopPreview,
+  type HeldNotice,
+  type HeldPreview,
+  heldOnSaveText,
+  heldText,
+  releasedText,
+  releaseLabel,
+  stillHeldText,
+} from "@/client/lib/heldConversations";
 import { importWarningMessage } from "@/client/lib/importWarningMessage";
 import { serverNowDate } from "@/client/lib/serverClock";
 import { afterTrapRelease } from "@/client/lib/unsavedGuard";
@@ -116,6 +128,7 @@ import {
   readContactFieldsConfig,
 } from "@/modules/chatwoot/contact-fields";
 import { readConversationNotesConfig } from "@/modules/conversation-notes/settings";
+import { dataTableQueryToolName } from "@/modules/data-tables/slug";
 import {
   DECISION_ACTION_TOOLS,
   decisionsBlockFingerprint,
@@ -124,7 +137,7 @@ import { isFullDetailWindowOpen } from "@/modules/flowlog/settings";
 import {
   GUARDRAILS_DEFAULTS,
   type GuardrailsConfig,
-  guardrailCredentialRef,
+  guardrailsHealthInput,
 } from "@/modules/guardrails/settings";
 import { readMemoryConfig } from "@/modules/memory/settings";
 import type { MonitoringEngine } from "@/modules/observe/settings";
@@ -152,6 +165,11 @@ import {
   ChannelRedirectTab,
 } from "./ChannelRedirectTab";
 import { ChannelsTab } from "./ChannelsTab";
+import {
+  type ConversationPriorityState,
+  readConversationPriorityState,
+  serializeAllowedPriorities,
+} from "./ConversationPriorityFields";
 import {
   type CrossInboxCaseState,
   invalidCaseAttributeKey,
@@ -201,12 +219,22 @@ import {
   watcherTabKeys,
 } from "./editorTabs";
 import { followUpToForm, followUpToStored } from "./followUpFormState";
+import {
+  followUpModelToForm,
+  followUpModelToStored,
+} from "./followUpModelFormState";
 import { GeneralTab } from "./GeneralTab";
 import { GuardrailsTab } from "./GuardrailsTab";
 import {
+  guardrailsChatModelShown,
+  type LastWholeTurnRules,
+  noTurnRuleRefusals,
   playgroundGuardrailsUsable,
   readGuardrailsFormState,
+  storedWholeTurnRules,
+  type TurnRuleRefusals,
 } from "./guardrailsFormState";
+import { handoffDestinationsState, serializeHandoff } from "./handoffFormState";
 import { grantsToSave } from "./hiddenGrants";
 import { KnowledgeTab } from "./KnowledgeTab";
 import {
@@ -238,6 +266,7 @@ import {
   monitoringPatch,
   type ObservationState,
   observationToForm,
+  timingMissing,
   timingOf,
   withDecisionsOf,
   withDraftEngine,
@@ -247,6 +276,7 @@ import {
 } from "./observationFormState";
 import { PlaygroundFab } from "./PlaygroundFab";
 import { PlaygroundTab } from "./PlaygroundTab";
+import { ProactiveMessagesTab } from "./ProactiveMessagesTab";
 import { playgroundModelMissing } from "./playgroundReadiness";
 import { promptCacheToStored } from "./promptCacheFormState";
 import {
@@ -300,6 +330,7 @@ import { ToolsTab } from "./ToolsTab";
 import {
   guidanceDraftHidden,
   guidanceToSave,
+  kanbanBlockOf,
   type ToolGuidance,
 } from "./toolGuidance";
 import { readTtsFormState, ttsSettingsFrom } from "./ttsFormState";
@@ -372,6 +403,7 @@ type TabKey =
   | "behavior"
   | "guardrails"
   | "channelRedirect"
+  | "proactive"
   | "playground";
 
 // Ordered tab keys; also the source of truth for validating the URL `:tab` segment. Unknown segments
@@ -409,6 +441,7 @@ const TAB_KEYS: TabKey[] = [
   "behavior",
   "guardrails",
   "channelRedirect",
+  "proactive",
   "playground",
 ];
 
@@ -473,6 +506,7 @@ function mapGrants(grants: ToolSelectionView["grants"]): GrantState[] {
     integrationInstanceId: g.integrationInstanceId,
     documentTemplateId: g.documentTemplateId,
     codeToolDefinitionId: g.codeToolDefinitionId,
+    dataTableId: g.dataTableId,
     knowledgeBaseIds: [...g.knowledgeBaseIds],
     enabledTools: [...g.enabledTools],
   }));
@@ -492,12 +526,13 @@ function canonicalGrants(grants: GrantState[]): string {
       integrationInstanceId: g.integrationInstanceId ?? null,
       documentTemplateId: g.documentTemplateId ?? null,
       codeToolDefinitionId: g.codeToolDefinitionId ?? null,
+      dataTableId: g.dataTableId ?? null,
       knowledgeBaseIds: [...(g.knowledgeBaseIds ?? [])].sort(),
       enabledTools: [...(g.enabledTools ?? [])].sort(),
     }))
     .sort((a, b) =>
-      `${a.source}:${a.toolDefinitionId}:${a.mcpServerConnectionId}:${a.integrationInstanceId}:${a.documentTemplateId}:${a.codeToolDefinitionId}`.localeCompare(
-        `${b.source}:${b.toolDefinitionId}:${b.mcpServerConnectionId}:${b.integrationInstanceId}:${b.documentTemplateId}:${b.codeToolDefinitionId}`,
+      `${a.source}:${a.toolDefinitionId}:${a.mcpServerConnectionId}:${a.integrationInstanceId}:${a.documentTemplateId}:${a.codeToolDefinitionId}:${a.dataTableId}`.localeCompare(
+        `${b.source}:${b.toolDefinitionId}:${b.mcpServerConnectionId}:${b.integrationInstanceId}:${b.documentTemplateId}:${b.codeToolDefinitionId}:${b.dataTableId}`,
       ),
     );
   return JSON.stringify(norm);
@@ -509,29 +544,6 @@ function str(v: unknown): string {
 function num(v: unknown): string {
   return typeof v === "number" ? String(v) : "";
 }
-// Split the editor's "agent:<id>" | "team:<id>" | "" target back into the stored handoff shape. Only
-// "pinned" carries a concrete target; the other modes null both out. Mirrors readBehaviorState's
-// inverse (which packs targetAgentId/targetTeamId into `target`).
-function serializeHandoff(h: HandoffUiState): {
-  mode: string;
-  targetAgentId: number | null;
-  targetTeamId: number | null;
-  targetInstanceId: number | null;
-  instructions: string | null;
-} {
-  const [kind, idStr] = h.target.split(":");
-  const id = Number(idStr);
-  return {
-    mode: h.mode,
-    targetAgentId:
-      h.mode === "pinned" && kind === "agent" && id > 0 ? id : null,
-    targetTeamId: h.mode === "pinned" && kind === "team" && id > 0 ? id : null,
-    // NOTE: The account the target was picked from (account-scoped), so the runtime can validate it.
-    targetInstanceId: h.mode === "pinned" ? h.targetInstanceId : null,
-    instructions: h.instructions.trim() || null,
-  };
-}
-
 // Pure per-section readers: map a synced Agent into the editor's working state.
 // Shared by `applyAgent` (initial load / post-save) and the per-tab discard, so
 // reverting a section reproduces exactly what the last sync produced.
@@ -555,6 +567,7 @@ function guidanceOf(b: ReturnType<typeof readBehaviorState>): ToolGuidance {
   return {
     handoffInstructions: b.handoff.instructions,
     kanbanInstructions: b.kanbanInstructions,
+    kanbanRequireBasis: b.kanbanRequireBasis,
     customAttributeInstructions: b.customAttributeInstructions,
     labelInstructions: b.labelInstructions,
     updateKanbanTaskInstructions: b.updateKanbanTaskInstructions,
@@ -562,6 +575,7 @@ function guidanceOf(b: ReturnType<typeof readBehaviorState>): ToolGuidance {
     resolveConversation: b.resolveConversation,
     crossInboxCase: b.crossInboxCase,
     sendImage: b.sendImage,
+    conversationPriority: b.conversationPriority,
   };
 }
 
@@ -587,6 +601,7 @@ function readBehaviorState(a: Agent) {
   return {
     transferWithSummary: a.transferWithSummary,
     kanbanInstructions: str(ka.instructions),
+    kanbanRequireBasis: ka.requireBasis === true,
     customAttributeInstructions: str(tg.set_custom_attribute),
     labelInstructions: str(tg.set_labels),
     // NOTE: Stored as an ARRAY and edited as one line, so the field reads like the rule it is ("these are
@@ -680,6 +695,7 @@ function readBehaviorState(a: Agent) {
     serviceWindow: serviceWindowToForm(sw),
     followUp: followUpToForm(s),
     snoozedFollowUp: snoozedFollowUpToForm(s),
+    followUpModel: followUpModelToForm(s),
     handoff: {
       mode: str(ho.mode) || "route",
       target: num(ho.targetAgentId)
@@ -690,6 +706,7 @@ function readBehaviorState(a: Agent) {
       targetInstanceId:
         typeof ho.targetInstanceId === "number" ? ho.targetInstanceId : null,
       instructions: str(ho.instructions),
+      ...handoffDestinationsState(ho),
     },
     vision: visionToForm(s),
     limits: limitsToForm(s),
@@ -700,6 +717,7 @@ function readBehaviorState(a: Agent) {
     },
     contactFields: readContactFieldsConfig(s),
     sendImage: readSendImageState(s.sendImage),
+    conversationPriority: readConversationPriorityState(s),
     resolveConversation: readResolveConversationState(s.resolveConversation),
     crossInboxCase: readCrossInboxCaseState(s.crossInboxCase),
     otherInboxes: readOtherInboxesState(s),
@@ -769,7 +787,8 @@ function channelRedirectSnapshot(f: ChannelRedirectFormState): string {
 }
 
 // Static keys so the skeleton tabs don't key off the array index (one per editor tab:
-// general / channels / tools / knowledge / behavior / guardrails / channelRedirect / playground).
+// general / channels / tools / knowledge / behavior / guardrails / channelRedirect / proactive /
+// playground).
 const EDITOR_TAB_KEYS = [
   "tab-0",
   "tab-1",
@@ -779,6 +798,7 @@ const EDITOR_TAB_KEYS = [
   "tab-5",
   "tab-6",
   "tab-7",
+  "tab-8",
 ];
 
 // Bespoke loading placeholder mirroring the editor chrome (header row + tab bar)
@@ -855,6 +875,9 @@ const KEY_ISSUES: ReadonlySet<string> = new Set([
   "guardrails",
   "decisions",
 ]);
+
+// How often a move the operator asked for is looked at again.
+const HELD_RECHECK_MS = 10_000;
 
 export function AgentEditorPage() {
   const { id = "" } = useParams();
@@ -952,7 +975,7 @@ function AgentEditor() {
   // Which tab's first problem to go to after a Save that could not write; `n` makes a second press
   // go there again. Read after the render that lit the problems, so the marks are on the page.
   const [revealOn, setRevealOn] = useState<{
-    tab: "general" | "decisions";
+    tab: "general" | "decisions" | "behavior";
     n: number;
   } | null>(null);
 
@@ -1034,6 +1057,11 @@ function AgentEditor() {
   // through ./snoozedFollowUpFormState.
   const [snoozedFollowUp, setSnoozedFollowUp] = useState(() =>
     snoozedFollowUpToForm({}),
+  );
+  // The follow-up turns' own model, one value for both ladders. Mirrors agent.settings.followUpModel
+  // through ./followUpModelFormState.
+  const [followUpModel, setFollowUpModel] = useState(() =>
+    followUpModelToForm({}),
   );
   // Image/document extraction (vision). Mirrors agent.settings.vision (modules/vision).
   const [vision, setVision] = useState(() => visionToForm({}));
@@ -1118,6 +1146,7 @@ function AgentEditor() {
         : new Map(),
     [decides, observation, customTools],
   );
+  const timingUnchosen = decides && timingMissing(observation);
   // A Save on either tab of the setup is never a silent click and never off for it: pressed with
   // something missing, it writes nothing, turns the "to save" lines into errors and goes to the first
   // problem on the tab (saveAttempt.ts). `other` is whether it would write anything besides the setup.
@@ -1189,6 +1218,10 @@ function AgentEditor() {
   const [sendImage, setSendImage] = useState<SendImageState>({
     allowedHosts: "",
   });
+  // set_conversation_priority's note and the priorities it may set (toolGuidance and
+  // agent.settings.setConversationPriority), edited on the tool's card.
+  const [conversationPriority, setConversationPriority] =
+    useState<ConversationPriorityState>({ instructions: "", allowed: [] });
   // The labels resolve_conversation writes before it closes. Mirrors
   // agent.settings.resolveConversation (modules/agents/resolve-labels).
   const [resolveConversation, setResolveConversation] =
@@ -1231,9 +1264,29 @@ function AgentEditor() {
     );
   // Guardrails (input/output moderation). Own editor section (own Save + dirty tracking); the form
   // state is the config shape (agent.settings.guardrails).
+  // The last whole version of each turn review rule (GuardrailsTab), beside the draft it belongs to.
+  const guardrailsWholeRules = useRef<LastWholeTurnRules>([]);
+  // The version of each rule the server holds, to go back to when a save it refused is hidden.
+  const guardrailsStoredRules = useRef<LastWholeTurnRules>([]);
+  // The chat model's last http(s) endpoint (GuardrailsTab), beside the draft it belongs to.
+  const guardrailsGoodBaseUrl = useRef<string | null>(null);
+  // The chat model's endpoint as the server holds it (GuardrailsTab).
+  const guardrailsStoredBaseUrl = useRef<string | null>(null);
+  // The server's refusals of rule patterns, by row of the draft (GuardrailsTab).
+  const guardrailsRuleRefusals = useRef<TurnRuleRefusals>(noTurnRuleRefusals());
   const [guardrails, setGuardrails] = useState<GuardrailsConfig>(() =>
     structuredClone(GUARDRAILS_DEFAULTS),
   );
+  // The form as the server holds it, with every stored rule as its own last whole version.
+  const loadGuardrails = useCallback((settings: unknown) => {
+    const form = readGuardrailsFormState(settings);
+    guardrailsWholeRules.current = storedWholeTurnRules(form.turnReview.rules);
+    guardrailsStoredRules.current = guardrailsWholeRules.current;
+    guardrailsGoodBaseUrl.current = form.baseURL;
+    guardrailsStoredBaseUrl.current = form.baseURL;
+    guardrailsRuleRefusals.current = noTurnRuleRefusals();
+    setGuardrails(form);
+  }, []);
   // WhatsApp 24h service window (proactive sends). Mirrors modules/service-window.
   const [serviceWindow, setServiceWindow] = useState<ServiceWindowForm>(() =>
     structuredClone(SERVICE_WINDOW_FORM_DEFAULTS),
@@ -1244,10 +1297,13 @@ function AgentEditor() {
     target: "",
     targetInstanceId: null,
     instructions: "",
+    destinations: [],
+    destinationsInstanceId: null,
   });
   // Operator funnel guidance for kanban_move_card (Tools-tab config, like handoff). Synced only by
   // syncToolConfig (NOT applyAgent), so a Behavior save never wipes an unsaved edit here.
   const [kanbanInstructions, setKanbanInstructions] = useState("");
+  const [kanbanRequireBasis, setKanbanRequireBasis] = useState(false);
   // Operator usage guidance for set_custom_attribute + set_labels (Tools-tab config, like kanban).
   // Persisted in agent.settings.toolGuidance; synced only by syncToolConfig.
   const [customAttributeInstructions, setCustomAttributeInstructions] =
@@ -1321,6 +1377,13 @@ function AgentEditor() {
   // agent is bound to, as the Behavior tab currently has it (unsaved changes included, so the preview
   // answers for the schedule the operator is looking at). Not configured → null, which the runtime and
   // the gate both read as always on.
+  const conditionAttributes = useMemo(
+    () => ({
+      contact: attributeContext.contact,
+      conversation: attributeContext.conversation,
+    }),
+    [attributeContext.contact, attributeContext.conversation],
+  );
   const promptAvailability = useMemo(() => {
     const h = hours.find((x) => String(x.id) === businessHoursId);
     // NOTE: Built field by field rather than passed through: the sibling picker guards windows/exceptions
@@ -1375,14 +1438,21 @@ function AgentEditor() {
       observation.engine === "decisions" &&
       observation.decisions !== null,
     guardrailsEnabled: guardrails.enabled,
-    guardrailsChatModelShown:
-      guardrails.enabled && guardrails.classifier === "chat",
+    guardrailsChatModelShown: guardrailsChatModelShown(guardrails, {
+      parent: vaultBaseUrl(guardrails.credentialRef ?? ""),
+      own: vaultBaseUrl(guardrails.factualGrounding.credentialRef ?? ""),
+    }),
     guardrailsClassifierShown:
       guardrails.enabled && guardrails.classifier === "decisions",
     guardrailsGroundingModelShown:
       guardrails.enabled && guardrails.factualGrounding.enabled,
+    followUpModelShown:
+      agentMode !== "monitoring" &&
+      (followUp.enabled || snoozedFollowUp.enabled),
     followUpEnabled: followUp.enabled,
     followUpSteps: followUp.steps.length,
+    turnRules: guardrails.turnReview.rules.length,
+    turnRulesShown: guardrails.enabled && guardrails.turnReview.enabled,
     snoozedFollowUpEnabled:
       snoozedFollowUp.enabled && agentMode !== "monitoring",
     snoozedFollowUpSteps: snoozedWrittenSteps,
@@ -1478,6 +1548,7 @@ function AgentEditor() {
     "settings.memory.compaction.credentialRef": memory.credentialRef,
     "settings.knowledge.suggestionReview.credentialRef": review.credentialRef,
     "settings.choiceCheck.credentialRef": choiceCheck.credentialRef,
+    "settings.followUpModel.credentialRef": followUpModel.credentialRef,
     "settings.modelFallback.credentialRef": modelFallback.credentialRef,
     // NOTE: Through the writer: an untouched block goes out as stored, not as the form holds it.
     "settings.monitoring.decisions.credentialRef": decisionsBlockToStore(
@@ -1505,6 +1576,8 @@ function AgentEditor() {
     "tts.spokenNoticeText": tts.spokenNoticeText.trim() || null,
     "tts.textChoiceNote": tts.textChoiceNote.trim() || null,
     "guardrails.customPolicy": guardrails.customPolicy,
+    "guardrails.factualGrounding.scopeGuidance":
+      guardrails.factualGrounding.scopeGuidance,
     "guardrails.input.templateMessage": guardrails.input.templateMessage,
     "guardrails.output.templateMessage": guardrails.output.templateMessage,
     "guardrails.input.handoffMessage": guardrails.input.handoffMessage,
@@ -1519,12 +1592,20 @@ function AgentEditor() {
     "toolGuidance.set_custom_attribute": customAttributeInstructions.trim(),
     "toolGuidance.set_labels": labelInstructions.trim(),
     "toolGuidance.update_kanban_task": updateKanbanTaskInstructions.trim(),
+    "toolGuidance.set_conversation_priority":
+      conversationPriority.instructions.trim(),
     // NOTE: Through the writer itself: `followUpToStored` trims each note, and a second spelling of that
     // here is the drift this whole block is against.
     ...Object.fromEntries(
       followUpToStored(followUp).steps.map((step, i) => [
         followUpStepField(i),
         step.instructions,
+      ]),
+    ),
+    ...Object.fromEntries(
+      guardrails.turnReview.rules.map((rule, i) => [
+        turnRulePatternField(i),
+        rule.pattern,
       ]),
     ),
     // NOTE: Through the writer as well, for the same reason.
@@ -1583,7 +1664,13 @@ function AgentEditor() {
       const now = refusalRef.current[owner];
       const held = now.field;
       const target = held
-        ? editorTargetFor(held, { guardrailsEnabled: guardrails.enabled })
+        ? editorTargetFor(held, {
+            guardrailsEnabled: guardrails.enabled,
+            ladders: {
+              followUpEnabled: followUp.enabled,
+              snoozedFollowUpEnabled: snoozedFollowUp.enabled,
+            },
+          })
         : null;
       if (
         settlesRefusal({
@@ -1625,10 +1712,22 @@ function AgentEditor() {
     // list, so there is no single box to put the sentence in).
     const target = held
       ? placed
-        ? editorTargetFor(held, { guardrailsEnabled: guardrails.enabled })
+        ? editorTargetFor(held, {
+            guardrailsEnabled: guardrails.enabled,
+            ladders: {
+              followUpEnabled: followUp.enabled,
+              snoozedFollowUpEnabled: snoozedFollowUp.enabled,
+            },
+          })
         : null
       : named
-        ? editorTargetFor(named, { guardrailsEnabled: guardrails.enabled })
+        ? editorTargetFor(named, {
+            guardrailsEnabled: guardrails.enabled,
+            ladders: {
+              followUpEnabled: followUp.enabled,
+              snoozedFollowUpEnabled: snoozedFollowUp.enabled,
+            },
+          })
         : null;
     return [
       {
@@ -1712,6 +1811,7 @@ function AgentEditor() {
     );
     if (!keepGuidance) {
       setKanbanInstructions(b.kanbanInstructions);
+      setKanbanRequireBasis(b.kanbanRequireBasis);
       setCustomAttributeInstructions(b.customAttributeInstructions);
       setLabelInstructions(b.labelInstructions);
       setUpdateKanbanTaskInstructions(b.updateKanbanTaskInstructions);
@@ -1727,47 +1827,52 @@ function AgentEditor() {
       setCrossInboxCase(b.crossInboxCase);
       setSendImage(b.sendImage);
       setResolveConversation(b.resolveConversation);
+      setConversationPriority(b.conversationPriority);
     }
   }, []);
 
   // Full reset of the general + behavior form state from a synced agent. Used on load and discard-all
   // (NOT on a single-section save — that would clobber other tabs' unsaved edits).
-  const applyAgent = useCallback((a: Agent) => {
-    syncedAgentRef.current = a;
-    setName(a.name);
-    setSystemPrompt(a.systemPrompt);
-    setEnabled(a.enabled);
-    setAgentMode(normalizeAgentMode(a.mode));
-    setModel(readModelState(a));
-    const b = readBehaviorState(a);
-    setBusinessHoursId(b.businessHoursId);
-    setAwayEnabled(b.awayEnabled);
-    setAwayMessage(b.awayMessage);
-    setFollowUpHoursId(b.followUpHoursId);
-    setDebounce(b.debounce);
-    setStt(b.stt);
-    setContactAuth(b.contactAuth);
-    setTts(b.tts);
-    setCalls(b.calls);
-    setSplit(b.split);
-    setSignature(b.signature);
-    setServiceWindow(b.serviceWindow);
-    setFollowUp(b.followUp);
-    setSnoozedFollowUp(b.snoozedFollowUp);
-    setVision(b.vision);
-    setLimits(b.limits);
-    setObservability(b.observability);
-    setMemory(b.memory);
-    setObservation(b.observation);
-    setModelFallback(b.modelFallback);
-    setTakeover(b.takeover);
-    setConversationNotes(b.conversationNotes);
-    setOtherInboxes(b.otherInboxes);
-    setAttributeContext(b.attributeContext);
-    setContactFields(b.contactFields);
-    setChannelRedirect(readChannelRedirectState(a));
-    setGuardrails(readGuardrailsFormState(a.settings));
-  }, []);
+  const applyAgent = useCallback(
+    (a: Agent) => {
+      syncedAgentRef.current = a;
+      setName(a.name);
+      setSystemPrompt(a.systemPrompt);
+      setEnabled(a.enabled);
+      setAgentMode(normalizeAgentMode(a.mode));
+      setModel(readModelState(a));
+      const b = readBehaviorState(a);
+      setBusinessHoursId(b.businessHoursId);
+      setAwayEnabled(b.awayEnabled);
+      setAwayMessage(b.awayMessage);
+      setFollowUpHoursId(b.followUpHoursId);
+      setDebounce(b.debounce);
+      setStt(b.stt);
+      setContactAuth(b.contactAuth);
+      setTts(b.tts);
+      setCalls(b.calls);
+      setSplit(b.split);
+      setSignature(b.signature);
+      setServiceWindow(b.serviceWindow);
+      setFollowUp(b.followUp);
+      setSnoozedFollowUp(b.snoozedFollowUp);
+      setFollowUpModel(b.followUpModel);
+      setVision(b.vision);
+      setLimits(b.limits);
+      setObservability(b.observability);
+      setMemory(b.memory);
+      setObservation(b.observation);
+      setModelFallback(b.modelFallback);
+      setTakeover(b.takeover);
+      setConversationNotes(b.conversationNotes);
+      setOtherInboxes(b.otherInboxes);
+      setAttributeContext(b.attributeContext);
+      setContactFields(b.contactFields);
+      setChannelRedirect(readChannelRedirectState(a));
+      loadGuardrails(a.settings);
+    },
+    [loadGuardrails],
+  );
 
   // Reset ONLY the general section (identity + model) from a synced agent — the post-save sync for the
   // General tab, leaving every other tab's pending edits untouched.
@@ -1806,6 +1911,7 @@ function AgentEditor() {
     setServiceWindow(b.serviceWindow);
     setFollowUp(b.followUp);
     setSnoozedFollowUp(b.snoozedFollowUp);
+    setFollowUpModel(b.followUpModel);
     setVision(b.vision);
     setLimits(b.limits);
     setObservability(b.observability);
@@ -1837,10 +1943,13 @@ function AgentEditor() {
   }, []);
 
   // Reset ONLY the guardrails section from a synced agent — the post-save sync for the Guardrails tab.
-  const applyGuardrails = useCallback((a: Agent) => {
-    syncedAgentRef.current = a;
-    setGuardrails(readGuardrailsFormState(a.settings));
-  }, []);
+  const applyGuardrails = useCallback(
+    (a: Agent) => {
+      syncedAgentRef.current = a;
+      loadGuardrails(a.settings);
+    },
+    [loadGuardrails],
+  );
 
   const loadHours = useCallback(async () => {
     const { data } = await api.api.v1["business-hours"].get();
@@ -2062,6 +2171,7 @@ function AgentEditor() {
       serviceWindow: f.serviceWindow,
       followUp: f.followUp,
       snoozedFollowUp: f.snoozedFollowUp,
+      followUpModel: f.followUpModel,
       vision: f.vision,
       limits: f.limits,
       observability: {
@@ -2106,6 +2216,7 @@ function AgentEditor() {
       serviceWindow,
       followUp,
       snoozedFollowUp,
+      followUpModel,
       vision,
       limits,
       observability,
@@ -2188,6 +2299,7 @@ function AgentEditor() {
       followUp: followUpToStored(followUp),
       // NOTE: through the pair, for the same reason as `followUp`: this save REPLACES the block.
       snoozedFollowUp: snoozedFollowUpToStored(snoozedFollowUp),
+      followUpModel: followUpModelToStored(followUpModel),
       // NOTE: through the pair, for the same reason as `limits` below: this save REPLACES the block,
       // and the output limits have no control to keep them (./visionFormState).
       vision: visionToStored(vision),
@@ -2263,6 +2375,7 @@ function AgentEditor() {
   const formGuidance: ToolGuidance = {
     handoffInstructions: handoff.instructions,
     kanbanInstructions,
+    kanbanRequireBasis,
     customAttributeInstructions,
     labelInstructions,
     updateKanbanTaskInstructions,
@@ -2270,6 +2383,7 @@ function AgentEditor() {
     resolveConversation,
     crossInboxCase,
     sendImage,
+    conversationPriority,
   };
   const storedGuidance: ToolGuidance | null =
     decides && syncedForChat
@@ -2318,6 +2432,7 @@ function AgentEditor() {
     serviceWindow: typeof serviceWindow;
     followUp: typeof followUp;
     snoozedFollowUp: typeof snoozedFollowUp;
+    followUpModel: typeof followUpModel;
     vision: typeof vision;
     limits: typeof limits;
     attributeContext: typeof attributeContext;
@@ -2363,6 +2478,7 @@ function AgentEditor() {
     serviceWindow,
     followUp,
     snoozedFollowUp,
+    followUpModel,
     vision,
     limits,
     attributeContext,
@@ -2426,6 +2542,7 @@ function AgentEditor() {
       serviceWindow: b.serviceWindow,
       followUp: b.followUp,
       snoozedFollowUp: b.snoozedFollowUp,
+      followUpModel: b.followUpModel,
       vision: b.vision,
       limits: b.limits,
       attributeContext: b.attributeContext,
@@ -2524,6 +2641,7 @@ function AgentEditor() {
         transferWithSummary: guidance.transferWithSummary,
         handoff: { ...f.handoff, instructions: guidance.handoffInstructions },
         kanbanInstructions: guidance.kanbanInstructions,
+        kanbanRequireBasis: guidance.kanbanRequireBasis,
         customAttributeInstructions: guidance.customAttributeInstructions,
         labelInstructions: guidance.labelInstructions,
         protectedLabels: f.protectedLabels,
@@ -2537,6 +2655,12 @@ function AgentEditor() {
         crossInboxCase: guidance.crossInboxCase,
         sendImage: guidance.sendImage,
         resolveConversation: guidance.resolveConversation,
+        conversationPriority: {
+          instructions: guidance.conversationPriority.instructions,
+          allowed: serializeAllowedPriorities(
+            guidance.conversationPriority.allowed,
+          ),
+        },
       }),
       // NOTE: The grant set and the reviewer model, the two halves the Knowledge save writes.
       knowledge: JSON.stringify({
@@ -2683,17 +2807,25 @@ function AgentEditor() {
     pending: pendingRefs,
     facts: refFacts,
     pendingEntries,
+    unreadableEntries,
   } = useVaultRefs();
 
   // The tenant's embedding credential ref — a prerequisite for indexing knowledge bases. Loaded once so
   // config health can, when a base needs indexing, point at the real blocker (embedding unconfigured, or
   // its credential still pending) instead of a per-base "index me" that would just fail.
   const [embeddingCredentialRef, setEmbeddingCredentialRef] = useState("");
+  // The tenant's Langfuse credential while tracing is on: read every turn, so an entry the current
+  // key cannot decrypt is reported here too.
+  const [langfuseCredentialRef, setLangfuseCredentialRef] = useState("");
   useEffect(() => {
     let alive = true;
     api.api.v1["tenant-settings"].get().then(({ data }) => {
-      if (alive && data)
+      if (alive && data) {
         setEmbeddingCredentialRef(data.embedding.credentialRef ?? "");
+        setLangfuseCredentialRef(
+          data.langfuse.enabled ? (data.langfuse.credentialRef ?? "") : "",
+        );
+      }
     });
     return () => {
       alive = false;
@@ -2855,7 +2987,18 @@ function AgentEditor() {
   // t('editor.configIssuePending.modelFallback', 'The fallback-provider credential is referenced but not filled in yet, so the fallback cannot take a turn.')
   // t('editor.configIssue.vision', 'Image/document reading is on but has no API key set.')
   // t('editor.configIssue.decisions', 'This agent decides with questions and rules, but its classifier has no API key set, so it decides nothing.')
+  // t('editor.configIssueDecisionsRuleNotGranted', 'This agent is not allowed to use {{tools}}, so the rules that run it do not run. Allow it on the Tools tab, or point those rules at another tool.')
   // t('editor.configIssue.guardrails', 'Guardrails are on but have no API key set, so no check can run: messages go out unscreened, unless “When a check cannot run” is set to hold them.')
+  // t('editor.configIssue.guardrailsNoEndpoint', 'The guardrails chat model is OpenAI-compatible and has no base URL, so the checks that run on it cannot reach it and do not run.')
+  // t('editor.configIssue.guardrailsBadEndpoint', 'The guardrails chat model\'s base URL is not an http(s) address, so the checks that run on it cannot reach it and do not run.')
+  // t('editor.configIssue.turnReview', 'Turn review is on but the guardrails chat model it runs on has no API key set, so the reviewer checks no step (your rules still run): calls run and replies go out without its review, unless “When a check cannot run” is set to hold them.')
+  // t('editor.configIssuePending.turnReview', 'The guardrails chat model\'s credential, which turn review runs on, is referenced but not filled in yet, so the reviewer checks no step (your rules still run).')
+  // t('editor.configIssueUnresolved.turnReview', 'The guardrails chat model\'s credential, which turn review runs on, no longer exists, so the reviewer checks no step (your rules still run).')
+  // t('editor.configIssueWrongKind.turnReview', 'The guardrails chat model\'s credential, which turn review runs on, is a type that cannot be used as an API key, so the reviewer checks no step (your rules still run). Pick a credential that holds a single key.')
+  // t('editor.configIssue.groundingKey', 'Factual grounding is on and runs on the guardrails chat model, which has no API key set, so no reply is checked against the sources: replies go out unchecked, or go to the team instead when “When a check cannot run” is set to hold them.')
+  // t('editor.configIssuePending.groundingKey', 'The guardrails chat model\'s credential, which factual grounding runs on, is referenced but not filled in yet, so no reply is checked against the sources.')
+  // t('editor.configIssueUnresolved.groundingKey', 'The guardrails chat model\'s credential, which factual grounding runs on, no longer exists, so no reply is checked against the sources.')
+  // t('editor.configIssueWrongKind.groundingKey', 'The guardrails chat model\'s credential, which factual grounding runs on, is a type that cannot be used as an API key, so no reply is checked against the sources. Pick a credential that holds a single key.')
   // t('editor.configIssuePending.guardrails', 'The guardrails credential is referenced but not filled in yet, so no check can run: messages go out unscreened, unless “When a check cannot run” is set to hold them.')
   // t('editor.configIssueUnresolved.guardrails', 'The guardrails credential no longer exists, so no check can run: messages go out unscreened, unless “When a check cannot run” is set to hold them.')
   // t('editor.configIssueGuardrailsFailing', "Guardrails are on, but {{failures}} of the Checks could not run in the last {{hours}} hours (the most recent {{when}}). A check that could not run judged nothing: the message went on unchecked, or was held if “When a check cannot run” is set to hold. Check “Guardrails model”, “Base URL” and “API key”.")
@@ -2888,9 +3031,35 @@ function AgentEditor() {
   // t('editor.configIssuePending.choiceCheckModel', 'The choice-check credential is referenced but not filled in yet, so every tool that requires the customer\'s choice is refused.')
   // t('editor.configIssueUnresolved.choiceCheckModel', 'The choice-check credential no longer exists, so every tool that requires the customer\'s choice is refused.')
   // t('editor.configIssueWrongKind.choiceCheckModel', 'The choice-check credential is a type that cannot be used as an API key, so every tool that requires the customer\'s choice is refused. Pick a credential that holds a single key.')
+  // t('editor.configIssue.followUpModel', 'A separate model is set for the follow-ups but its configuration cannot run, so no follow-up is sent. Check its provider, model, key and endpoint.')
+  // t('editor.configIssuePending.followUpModel', 'The follow-up model credential is referenced but not filled in yet, so no follow-up is sent.')
+  // t('editor.configIssueUnresolved.followUpModel', 'The follow-up model credential no longer exists, so no follow-up is sent.')
+  // t('editor.configIssueWrongKind.followUpModel', 'The follow-up model credential is a type that cannot be used as an API key, so no follow-up is sent. Pick a credential that holds a single key.')
   // t('editor.configIssueUnresolved.vision', 'The image-reading credential no longer exists, so images and documents are not read.')
   // t('editor.configIssueUnresolved.decisions', 'The classifier\'s API key no longer exists, so this agent decides nothing.')
   // t('editor.configIssueUnresolved.embedding', 'A knowledge base needs indexing, but the embedding credential no longer exists.')
+  // NOTE: The entry is filled and the current encryption key cannot read it (a key rotation that
+  // skipped it): the same consequence as a missing one, and the fix is to enter its secret again.
+  // t('editor.configIssueUndecryptable.choiceCheckModel', 'The choice-check credential cannot be read with the current encryption key, so every tool that requires the customer\'s choice is refused. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.contactAuth', 'The contact-authorization credential cannot be read with the current encryption key, so the check fails and the agent stays silent. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.decisions', 'The classifier\'s API key cannot be read with the current encryption key, so this agent decides nothing. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.embedding', 'A knowledge base needs indexing, but the embedding credential cannot be read with the current encryption key. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.followUpModel', 'The follow-up model credential cannot be read with the current encryption key, so no follow-up is sent. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.groundingKey', 'The guardrails chat model\'s credential, which factual grounding runs on, cannot be read with the current encryption key, so no reply is checked against the sources. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.guardrails', 'The guardrails credential cannot be read with the current encryption key, so no check can run: messages go out unscreened, unless “When a check cannot run” is set to hold them. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.memoryModel', 'The summary-model credential cannot be read with the current encryption key, so attendances that end are not summarized. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.model', 'The model credential cannot be read with the current encryption key, so the agent cannot reply. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.modelFallback', 'The fallback-provider credential cannot be read with the current encryption key, so the fallback cannot take a turn. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.stt', 'The transcription credential cannot be read with the current encryption key, so voice messages are not transcribed. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.suggestionReviewModel', 'The suggestion-reviewer credential cannot be read with the current encryption key, so knowledge suggestions reach the queue unreviewed. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.tts', 'The audio-reply credential cannot be read with the current encryption key, so replies are sent as text. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.ttsFallback', 'The fallback-voice credential cannot be read with the current encryption key, so the fallback voice cannot take a reply. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.ttsNormalize', 'The speech-rewrite credential cannot be read with the current encryption key, so replies are spoken without the rewrite. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.turnReview', 'The guardrails chat model\'s credential, which turn review runs on, cannot be read with the current encryption key, so the reviewer checks no step (your rules still run). Enter its secret again.')
+  // t('editor.configIssueUndecryptable.vision', 'The image-reading credential cannot be read with the current encryption key, so images and documents are not read. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.langfuse', 'The Langfuse credential cannot be read with the current encryption key, so turns are not traced. Enter its secret again.')
+  // t('editor.configIssueUndecryptable.mcpCredential', 'The credential of the MCP connection “{{name}}” cannot be read with the current encryption key, so its tools answer that the connection is unavailable. Enter its secret again.')
+  // t('editor.configIssueWatcherModelUndecryptable', 'The model credential cannot be read with the current encryption key, so this agent cannot analyze the conversations it observes. Enter its secret again.')
   // NOTE: The fourth verdict: the entry is filled but its TYPE cannot serve the field. Each sentence names
   // its feature's consequence and ends in the fix, "this key belongs somewhere else".
   // t('editor.configIssueWrongKind.model', 'The model credential is a type that cannot be used as an API key, so the agent cannot reply. Pick a credential that holds a single key.')
@@ -2973,6 +3142,28 @@ function AgentEditor() {
     readModelFallbackConfig(syncedAgentRef.current?.settings).credentialRef ??
       "",
   );
+  // The tools a Decisions rule may run, AS SAVED (what the engine checks): the rule cards and the
+  // warning about a rule the agent cannot run read the same set.
+  const rulesGranted = catalog
+    ? new Set([
+        ...nativeToolsGranted(
+          syncedGrantsRef.current,
+          catalog.native.map((n) => n.name),
+        ),
+        ...(customTools?.granted ?? []),
+      ])
+    : null;
+  // The MCP connections the saved grants dial, with their credential refs, as the turn reads them
+  // (loadToolSelections): enabled, with at least one tool selected.
+  const grantedMcpConnections = syncedGrants.flatMap((g) => {
+    if (g.source !== "MCP" || g.enabledTools.length === 0) return [];
+    const conn = catalog?.mcpConnections.find(
+      (m) => m.id === g.mcpServerConnectionId,
+    );
+    return conn?.enabled && conn.credentialRef
+      ? [{ name: conn.name, credentialRef: conn.credentialRef }]
+      : [];
+  });
   const allConfigIssues = computeConfigIssues({
     // NOTE: Saved, with the engine as the editor shows it: what depends on the engine (the chat
     // model's warnings, the classifier's key) follows the card, like the "to save" line.
@@ -3009,6 +3200,9 @@ function AgentEditor() {
     savedChoiceCheckCredentialBaseURL: vaultBaseUrl(
       choiceCheckToForm(syncedAgentRef.current?.settings).credentialRef,
     ),
+    savedFollowUpModelCredentialBaseURL: vaultBaseUrl(
+      followUpModelToForm(syncedAgentRef.current?.settings).credentialRef,
+    ),
     ttsNormalize: tts.normalize,
     ttsNormalizeProvider: tts.normalizeProvider,
     ttsNormalizeModel: tts.normalizeModel,
@@ -3028,8 +3222,10 @@ function AgentEditor() {
     contactAuthIncludeMessageText: contactAuth.includeMessageText,
     contactAuthHandoffEnabled: contactAuth.handoffEnabled,
     contactAuthDenyMessage: contactAuth.denyMessage,
-    guardrailsEnabled: guardrails.enabled,
-    guardrailsCredentialRef: guardrailCredentialRef(guardrails) ?? "",
+    ...guardrailsHealthInput(guardrails, {
+      parent: vaultBaseUrl(guardrails.credentialRef ?? ""),
+      own: vaultBaseUrl(guardrails.factualGrounding.credentialRef ?? ""),
+    }),
     guardrailsFailures: guardrailHealth?.failures,
     guardrailsLastFailureAt: guardrailHealth?.lastAt,
     pendingRefs,
@@ -3037,6 +3233,8 @@ function AgentEditor() {
     refFacts,
     knowledgeBasesNeedingIndex,
     embeddingCredentialRef,
+    langfuseCredentialRef,
+    mcpConnections: grantedMcpConnections,
     redirectEnabled: channelRedirect.enabled,
     redirectEntryInboxId: channelRedirect.entryInboxId,
     redirectWidgetInboxId: channelRedirect.widgetInboxId,
@@ -3044,6 +3242,7 @@ function AgentEditor() {
     // NOTE: The SAVED schedule, next to the saved settings above and for the same reason: the panel
     // describes the row, and a schedule picked but not saved gates nothing yet.
     savedSchedule: scheduleOf(hours, syncedAgentRef.current?.businessHoursId),
+    decisionsGrantedTools: rulesGranted,
   });
   // Worst first (`worstFirst`): what stops the agent reads above what only weakens it.
   const configIssues = worstFirst(
@@ -3059,6 +3258,8 @@ function AgentEditor() {
   function issueActionLabel(issue: (typeof configIssues)[number]): string {
     if (issue.key === "knowledge") return t("editor.indexKnowledge", "Index");
     if (issue.pending) return t("editor.fillCredential", "Fill");
+    if (issue.undecryptable)
+      return t("editor.reenterCredential", "Enter again");
     if (MODEL_SETUP_ISSUES.has(issue.key))
       return t("editor.goToModelSetup", "Set up the model");
     if (KEY_ISSUES.has(issue.key))
@@ -3087,6 +3288,17 @@ function AgentEditor() {
       // Fill the pending credential in-place (modal on the editor) rather than jumping to the vault
       // page. Fall back to the vault deeplink only if the entry isn't in the loaded list.
       const entry = pendingEntries.find((e) => e.id === issue.vaultId);
+      if (entry) {
+        fillCredModal.open(entry);
+      } else {
+        navigate(`/resources/vault?fill=${issue.vaultId}`);
+      }
+      return;
+    }
+    if (issue.undecryptable && issue.vaultId) {
+      // The entry to fix, not the field: its secret is taken again in place, in the same form a
+      // pending one is filled in.
+      const entry = unreadableEntries.find((e) => e.id === issue.vaultId);
       if (entry) {
         fillCredModal.open(entry);
       } else {
@@ -3310,6 +3522,15 @@ function AgentEditor() {
         case "document":
           navigate("/resources/documents");
           break;
+        case "dataTable": {
+          const table = catalog?.dataTables.find(
+            (x) => x.toolName === dataTableQueryToolName(target.name),
+          );
+          navigate(
+            table ? `/resources/tables/${table.id}` : "/resources/tables",
+          );
+          break;
+        }
       }
     }
     const key = `${w.code}:${JSON.stringify(w.params ?? {})}`;
@@ -3475,6 +3696,7 @@ function AgentEditor() {
     setServiceWindow(b.serviceWindow);
     setFollowUp(b.followUp);
     setSnoozedFollowUp(b.snoozedFollowUp);
+    setFollowUpModel(b.followUpModel);
     setVision(b.vision);
     setLimits(b.limits);
     setObservability(b.observability);
@@ -3497,7 +3719,7 @@ function AgentEditor() {
     settleRefusalFor("guardrails");
     const a = syncedAgentRef.current;
     if (!a) return;
-    setGuardrails(readGuardrailsFormState(a.settings));
+    loadGuardrails(a.settings);
   };
   // Tools and Knowledge share one grant array but own disjoint slices (Tools =
   // non-RAG, Knowledge = RAG), so each discard restores only its slice and
@@ -3645,9 +3867,7 @@ function AgentEditor() {
         ? { instructions: storedHandoff.instructions as string | null }
         : {}),
     };
-    const kanbanJson = asStored("kanban", {
-      instructions: savedGuidance.kanbanInstructions.trim() || null,
-    });
+    const kanbanJson = asStored("kanban", kanbanBlockOf(savedGuidance));
     const crossInboxCaseJson = asStored(
       "crossInboxCase",
       serializeCrossInboxCase(savedGuidance.crossInboxCase),
@@ -3671,6 +3891,8 @@ function AgentEditor() {
       const labelNote = savedGuidance.labelInstructions.trim();
       const updateKanbanNote =
         savedGuidance.updateKanbanTaskInstructions.trim();
+      const priorityNote =
+        savedGuidance.conversationPriority.instructions.trim();
       if (attrNote) toolGuidanceJson.set_custom_attribute = attrNote;
       else delete toolGuidanceJson.set_custom_attribute;
       if (labelNote) toolGuidanceJson.set_labels = labelNote;
@@ -3678,6 +3900,9 @@ function AgentEditor() {
       if (updateKanbanNote)
         toolGuidanceJson.update_kanban_task = updateKanbanNote;
       else delete toolGuidanceJson.update_kanban_task;
+      if (priorityNote)
+        toolGuidanceJson.set_conversation_priority = priorityNote;
+      else delete toolGuidanceJson.set_conversation_priority;
     }
     const toolPreconditionsJson = serializeToolPreconditions(
       toolPreconditions,
@@ -3723,6 +3948,15 @@ function AgentEditor() {
       crossInboxCase: crossInboxCaseJson,
       sendImage: sendImageJson,
       resolveConversation: resolveConversationJson,
+      setConversationPriority: {
+        ...((syncedSettings.setConversationPriority ?? {}) as Record<
+          string,
+          unknown
+        >),
+        allowed: serializeAllowedPriorities(
+          savedGuidance.conversationPriority.allowed,
+        ),
+      },
     };
     return { toolsSettings, protectedList, allowedList };
   }
@@ -3733,11 +3967,12 @@ function AgentEditor() {
     const g = src.guidance;
     return {
       handoff: [src.handoff, g.handoffInstructions],
-      kanban: g.kanbanInstructions,
+      kanban: [g.kanbanInstructions, g.kanbanRequireBasis],
       toolGuidance: [
         g.customAttributeInstructions,
         g.labelInstructions,
         g.updateKanbanTaskInstructions,
+        g.conversationPriority.instructions,
       ],
       toolPreconditions: src.toolPreconditions,
       choiceCheck: src.choiceCheck,
@@ -3751,6 +3986,9 @@ function AgentEditor() {
       crossInboxCase: g.crossInboxCase,
       sendImage: g.sendImage,
       resolveConversation: g.resolveConversation,
+      setConversationPriority: serializeAllowedPriorities(
+        g.conversationPriority.allowed,
+      ),
     };
   }
 
@@ -3777,9 +4015,7 @@ function AgentEditor() {
         ? { instructions: storedHandoff.instructions as string | null }
         : {}),
     };
-    const kanbanJson = asStored("kanban", {
-      instructions: src.guidance.kanbanInstructions.trim() || null,
-    });
+    const kanbanJson = asStored("kanban", kanbanBlockOf(src.guidance));
     const crossInboxCaseJson = asStored(
       "crossInboxCase",
       serializeCrossInboxCase(src.guidance.crossInboxCase),
@@ -3802,6 +4038,8 @@ function AgentEditor() {
       const attrNote = src.guidance.customAttributeInstructions.trim();
       const labelNote = src.guidance.labelInstructions.trim();
       const updateKanbanNote = src.guidance.updateKanbanTaskInstructions.trim();
+      const priorityNote =
+        src.guidance.conversationPriority.instructions.trim();
       if (attrNote) toolGuidanceJson.set_custom_attribute = attrNote;
       else delete toolGuidanceJson.set_custom_attribute;
       if (labelNote) toolGuidanceJson.set_labels = labelNote;
@@ -3809,6 +4047,9 @@ function AgentEditor() {
       if (updateKanbanNote)
         toolGuidanceJson.update_kanban_task = updateKanbanNote;
       else delete toolGuidanceJson.update_kanban_task;
+      if (priorityNote)
+        toolGuidanceJson.set_conversation_priority = priorityNote;
+      else delete toolGuidanceJson.set_conversation_priority;
     }
     const toolPreconditionsJson = serializeToolPreconditions(
       src.toolPreconditions,
@@ -3853,6 +4094,15 @@ function AgentEditor() {
       crossInboxCase: crossInboxCaseJson,
       sendImage: sendImageJson,
       resolveConversation: resolveConversationJson,
+      setConversationPriority: {
+        ...((syncedSettings.setConversationPriority ?? {}) as Record<
+          string,
+          unknown
+        >),
+        allowed: serializeAllowedPriorities(
+          src.guidance.conversationPriority.allowed,
+        ),
+      },
     };
     return { blocks, protectedList, allowedList };
   }
@@ -4085,12 +4335,18 @@ function AgentEditor() {
   async function doExport(
     includeComponents: boolean,
     includeDocuments: boolean,
+    includeTableRows: boolean,
   ) {
     try {
-      const query: { components?: string; documents?: string } = {};
+      const query: {
+        components?: string;
+        documents?: string;
+        tableRows?: string;
+      } = {};
       if (includeComponents) query.components = "true";
       // NOTE: Documents ride under components; never request docs without them.
       if (includeComponents && includeDocuments) query.documents = "true";
+      if (includeComponents && includeTableRows) query.tableRows = "true";
       const { data, error: err } = await api.api.v1
         .agents({ id })
         .export.get(Object.keys(query).length > 0 ? { query } : undefined);
@@ -4190,6 +4446,22 @@ function AgentEditor() {
       t(
         "editor.decisionsSetupIncomplete",
         "The questions and rules are not complete yet. See what is missing on the General tab.",
+      ),
+      "error",
+    );
+    return true;
+  }
+
+  // Notes only left under questions and rules holds every save: written, it would read as every burst.
+  function timingHold(): boolean {
+    if (!timingUnchosen) return false;
+    setDecisionsAttempted(true);
+    setRevealOn((prev) => ({ tab: "behavior", n: (prev?.n ?? 0) + 1 }));
+    openTab("behavior");
+    showToast(
+      t(
+        "editor.observationTimingMissing",
+        "Choose when this agent looks at the conversation to save it with questions and rules.",
       ),
       "error",
     );
@@ -4345,8 +4617,16 @@ function AgentEditor() {
     if (setup) {
       // After Behavior's blocks: both write the `monitoring` block, Behavior its timing and the
       // setup its questions and rules, so the setup goes over the timing this same write carries.
+      // When to look comes from the form: Behavior's block was read under the stored engine, which
+      // may not take the choice the new one does (notes only).
+      const timed = observationToForm(settings ?? stored);
       const merged = monitoringPatch(
-        withDecisionsOf(observationToForm(settings ?? stored), observation),
+        withDecisionsOf(
+          has("behavior")
+            ? { ...timed, analysis: observation.analysis }
+            : timed,
+          observation,
+        ),
         true,
         customTools?.all ?? null,
       );
@@ -4579,6 +4859,7 @@ function AgentEditor() {
         return end();
       }
     }
+    if (timingHold()) return end();
     if (
       !voiceAgent &&
       planned("behavior") &&
@@ -4628,17 +4909,19 @@ function AgentEditor() {
       openTab(plan.returnTo);
   }
 
-  function askDelete() {
+  async function askDelete() {
     // Confirm against the PERSISTED name (the backend compares the same), so an unsaved rename can't
     // produce a confirm phrase the operator is unable to match.
     const confirmName = syncedAgentRef.current?.name ?? name;
+    const held = id ? heldText(t, await agentStopPreview(id)) : null;
+    const warning = t(
+      "editor.deleteWarning",
+      'This permanently deletes "{{name}}", including its Agent instructions, tool permissions, and behavior settings. Every inbox is detached. Shared tools, knowledge bases, and integrations remain.',
+      { name: confirmName },
+    );
     strongDelete.open({
       title: t("editor.deleteTitle", "Delete agent"),
-      warning: t(
-        "editor.deleteWarning",
-        'This permanently deletes "{{name}}", including its Agent instructions, tool permissions, and behavior settings. Every inbox is detached. Shared tools, knowledge bases, and integrations remain.',
-        { name: confirmName },
-      ),
+      warning: held === null ? warning : `${warning} ${held}`,
       confirmPhrase: confirmName,
       confirmLabel: t("editor.deleteConfirmLabel", "Type {{name}} to confirm", {
         name: confirmName,
@@ -4663,6 +4946,107 @@ function AgentEditor() {
         navigate("/agents");
       },
     });
+  }
+
+  // Asked when the switch goes off in the form, so the answer is on screen before the save, and for an
+  // agent that is already off, which may hold conversations from before.
+  const savedOn = syncedAgentRef.current?.enabled;
+  const [stopPreview, setStopPreview] = useState<HeldPreview | null>(null);
+  const [heldUnread, setHeldUnread] = useState(false);
+  const [releasing, setReleasing] = useState(false);
+  // What the button was clicked on, while that is being moved.
+  const [released, setReleased] = useState<HeldPreview | null>(null);
+  useEffect(() => {
+    setStopPreview(null);
+    setReleased(null);
+    setHeldUnread(false);
+    if (!id || enabled || savedOn === undefined) return;
+    let alive = true;
+    void agentStopPreview(id).then((preview) => {
+      if (!alive) return;
+      setStopPreview(preview);
+      setHeldUnread(preview === null);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [id, enabled, savedOn]);
+  // Asked again while the page says they are being moved, so that does not stay over one that failed or
+  // was left behind.
+  useEffect(() => {
+    if (!id || !released) return;
+    let alive = true;
+    const timer = setInterval(async () => {
+      const preview = await agentStopPreview(id);
+      if (!alive || !preview) return;
+      if (preview.count === 0) clearInterval(timer);
+      else if (preview.failing || !preview.underway) {
+        setStopPreview(preview);
+        setReleased(null);
+      }
+    }, HELD_RECHECK_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [id, released]);
+  async function releaseHeld(held: HeldPreview) {
+    if (!id) return;
+    setReleasing(true);
+    try {
+      const { data, error: err } = await api.api.v1
+        .agents({ id })
+        ["held-conversations"].release.post();
+      if (err) throw err;
+      // Somebody moved them since the number was read: nothing is left to say.
+      if (data?.held?.count === 0) setStopPreview(data.held);
+      else setReleased(held);
+    } catch (e) {
+      showToast(
+        apiErrorMessage(e) ||
+          t("held.releaseError", "Could not release the conversations."),
+        "error",
+      );
+    } finally {
+      setReleasing(false);
+    }
+  }
+  // Only for the agent some inbox has as its own, whatever its mode: with no inbox, or only watching one
+  // another agent answers, its switch opens nothing. Nor does a voice agent's.
+  const offNote =
+    voiceAgent || !stopPreview?.answers
+      ? null
+      : t(
+          "editor.offNote",
+          "While it is off, a customer's message opens the conversation for the team.",
+        );
+  // One notice at a time, and none for an agent that is off and holds nothing.
+  function heldNotice(): HeldNotice | null {
+    if (enabled || savedOn === undefined) return null;
+    if (savedOn) {
+      const text = [
+        stopPreview !== null || heldUnread
+          ? heldOnSaveText(t, stopPreview)
+          : null,
+        offNote,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return text ? { text } : null;
+    }
+    if (released) return { text: releasedText(t, released), done: true };
+    const text = stillHeldText(t, stopPreview);
+    if (text === null || stopPreview === null) return null;
+    // One that is failing is tried again by itself.
+    if (stopPreview.failing) return { text };
+    return {
+      text,
+      action: {
+        label: releaseLabel(t, stopPreview),
+        busy: releasing,
+        run: () => releaseHeld(stopPreview),
+      },
+    };
   }
 
   // Shared onScheduleSaved handler: re-fetches hours then sets the saved id.
@@ -4728,6 +5112,11 @@ function AgentEditor() {
       label: t("editor.tab.knowledge", "Knowledge"),
       icon: BookOpen,
       dirty: dirty.knowledge,
+    },
+    {
+      key: "proactive",
+      label: t("editor.tab.proactive", "Proactive messages"),
+      icon: Megaphone,
     },
     {
       key: "playground",
@@ -4977,7 +5366,11 @@ function AgentEditor() {
                   )}
                   {configIssues.map((issue) => (
                     <li
-                      key={issue.field ?? issue.knowledgeBaseId ?? issue.key}
+                      key={
+                        issue.field ??
+                        issue.knowledgeBaseId ??
+                        `${issue.key}:${issue.mcpConnectionName ?? ""}`
+                      }
                       className="flex items-baseline justify-between gap-3 pl-6"
                     >
                       <span className="text-text-secondary min-w-0 text-xs">
@@ -5050,12 +5443,14 @@ function AgentEditor() {
                     currentRef.current["modelConfig.credentialRef"],
                   )}
                   availability={promptAvailability}
+                  conditionAttributes={conditionAttributes}
                   name={name}
                   setName={setName}
                   systemPrompt={systemPrompt}
                   setSystemPrompt={setSystemPrompt}
                   enabled={enabled}
                   setEnabled={setEnabled}
+                  heldNotice={heldNotice()}
                   mode={agentMode}
                   setMode={setAgentMode}
                   model={model}
@@ -5088,6 +5483,8 @@ function AgentEditor() {
                                   <DecisionsSetupMissing
                                     issues={decisionsSetupIssues}
                                     onOpenDecisions={() => openTab("decisions")}
+                                    timing={timingUnchosen}
+                                    onOpenBehavior={() => openTab("behavior")}
                                     showErrors={decisionsAttempted}
                                   />
                                 ) : null
@@ -5198,6 +5595,10 @@ function AgentEditor() {
               />
             )}
 
+            {tab === "proactive" && !voiceAgent && !watcher && id && (
+              <ProactiveMessagesTab agentId={id} />
+            )}
+
             {tab === "call" && voiceAgent && (
               <div className="flex grow flex-col gap-4">
                 <CallSettings calls={calls} setCalls={setCalls} />
@@ -5218,6 +5619,7 @@ function AgentEditor() {
               <CallFloorContext.Provider value={callFloor}>
                 <ToolsTab
                   agentId={id}
+                  conditionAttributes={conditionAttributes}
                   observing={watcher}
                   voice={voiceAgent}
                   decides={decides}
@@ -5231,6 +5633,8 @@ function AgentEditor() {
                   setHandoff={setHandoff}
                   kanbanInstructions={kanbanInstructions}
                   setKanbanInstructions={setKanbanInstructions}
+                  kanbanRequireBasis={kanbanRequireBasis}
+                  setKanbanRequireBasis={setKanbanRequireBasis}
                   customAttributeInstructions={customAttributeInstructions}
                   setCustomAttributeInstructions={
                     setCustomAttributeInstructions
@@ -5239,6 +5643,8 @@ function AgentEditor() {
                   setCrossInboxCase={setCrossInboxCase}
                   sendImage={sendImage}
                   setSendImage={setSendImage}
+                  conversationPriority={conversationPriority}
+                  setConversationPriority={setConversationPriority}
                   resolveConversation={resolveConversation}
                   setResolveConversation={setResolveConversation}
                   labelInstructions={labelInstructions}
@@ -5303,6 +5709,12 @@ function AgentEditor() {
                     updateKanbanInstructions: refusal.at(
                       "toolGuidance.update_kanban_task",
                       currentRef.current["toolGuidance.update_kanban_task"],
+                    ),
+                    priorityInstructions: refusal.at(
+                      "toolGuidance.set_conversation_priority",
+                      currentRef.current[
+                        "toolGuidance.set_conversation_priority"
+                      ],
                     ),
                   }}
                   dirty={dirty.tools}
@@ -5378,17 +5790,7 @@ function AgentEditor() {
                       customTools?.all ?? null,
                     ),
                   )}
-                  granted={
-                    catalog
-                      ? new Set([
-                          ...nativeToolsGranted(
-                            syncedGrantsRef.current,
-                            catalog.native.map((n) => n.name),
-                          ),
-                          ...(customTools?.granted ?? []),
-                        ])
-                      : null
-                  }
+                  granted={rulesGranted}
                   customTools={customTools?.all ?? null}
                   grantsPending={toolGrantsPending}
                   grantWriting={saving}
@@ -5460,6 +5862,11 @@ function AgentEditor() {
                 setFollowUp={setFollowUp}
                 snoozedFollowUp={snoozedFollowUp}
                 setSnoozedFollowUp={setSnoozedFollowUp}
+                followUpModel={followUpModel}
+                setFollowUpModel={setFollowUpModel}
+                followUpModelCredBaseUrl={vaultBaseUrl(
+                  followUpModel.credentialRef,
+                )}
                 redirectSuppressesFollowUp={
                   channelRedirect.enabled &&
                   (channelRedirect.entryInboxId !== "" ||
@@ -5477,6 +5884,7 @@ function AgentEditor() {
                 mode={agentMode}
                 observation={observation}
                 setObservation={setObservation}
+                observationAttempted={decisionsAttempted}
                 modelFallback={modelFallback}
                 setModelFallback={setModelFallback}
                 observability={observability}
@@ -5543,6 +5951,10 @@ function AgentEditor() {
                     "settings.modelFallback.credentialRef",
                     currentRef.current["settings.modelFallback.credentialRef"],
                   ),
+                  followUpModelCredential: refusal.at(
+                    "settings.followUpModel.credentialRef",
+                    currentRef.current["settings.followUpModel.credentialRef"],
+                  ),
                   awayMessage: refusal.at(
                     "availability.awayMessage",
                     currentRef.current["availability.awayMessage"],
@@ -5582,6 +5994,11 @@ function AgentEditor() {
                 agentId={id}
                 guardrails={guardrails}
                 setGuardrails={setGuardrails}
+                wholeRules={guardrailsWholeRules}
+                storedRules={guardrailsStoredRules}
+                goodBaseUrl={guardrailsGoodBaseUrl}
+                storedBaseUrl={guardrailsStoredBaseUrl}
+                ruleRefusals={guardrailsRuleRefusals}
                 guardrailsCredBaseUrl={vaultBaseUrl(
                   guardrails.credentialRef ?? "",
                 )}
@@ -5608,6 +6025,12 @@ function AgentEditor() {
                   customPolicy: refusal.at(
                     "guardrails.customPolicy",
                     currentRef.current["guardrails.customPolicy"],
+                  ),
+                  groundingScope: refusal.at(
+                    "guardrails.factualGrounding.scopeGuidance",
+                    currentRef.current[
+                      "guardrails.factualGrounding.scopeGuidance"
+                    ],
                   ),
                   inputTemplateMessage: refusal.at(
                     "guardrails.input.templateMessage",
@@ -5644,6 +6067,12 @@ function AgentEditor() {
                     currentRef.current[
                       "settings.guardrails.factualGrounding.credentialRef"
                     ],
+                  ),
+                  turnRulePatterns: guardrails.turnReview.rules.map((_r, i) =>
+                    refusal.at(
+                      turnRulePatternField(i),
+                      currentRef.current[turnRulePatternField(i)],
+                    ),
                   ),
                 }}
                 dirty={dirty.guardrails}
@@ -5724,7 +6153,11 @@ function AgentEditor() {
 
       <Modal
         modal={fillCredModal}
-        title={t("vault.fillTitle", "Fill pending credential")}
+        title={
+          fillCredModal.payload?.readable === false
+            ? t("vault.reenterTitle", "Enter the credential again")
+            : t("vault.fillTitle", "Fill pending credential")
+        }
       >
         {fillCredModal.payload && (
           <CredentialForm
@@ -5735,6 +6168,8 @@ function AgentEditor() {
             initialKind={fillCredModal.payload.kind ?? "generic"}
             initialBaseUrl={fillCredModal.payload.baseUrl ?? undefined}
             initialParamName={fillCredModal.payload.paramName ?? undefined}
+            initialFieldNames={fillCredModal.payload.fieldNames}
+            initialOauth={fillCredModal.payload.oauth}
             onSaved={() => {
               fillCredModal.close();
               // NOTE: Refresh the pending set so the warning clears once the secret is in.
@@ -5786,10 +6221,11 @@ function AgentEditor() {
         onExport={async ({
           includeComponents,
           includeDocuments,
+          includeTableRows,
           saveFirst,
         }) => {
           if (saveFirst && !(await saveFromBar(true))) return;
-          await doExport(includeComponents, includeDocuments);
+          await doExport(includeComponents, includeDocuments, includeTableRows);
         }}
       />
 

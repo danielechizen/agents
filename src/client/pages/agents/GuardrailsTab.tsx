@@ -1,15 +1,20 @@
 import {
   FileSearch,
+  ListChecks,
   MessageCircle,
+  Plus,
   Send,
   ShieldCheck,
+  Trash2,
   TriangleAlert,
   Webhook,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button,
+  ComboBox,
+  type ComboItem,
   CredentialPicker,
   FormField,
   Input,
@@ -21,15 +26,23 @@ import {
 } from "@/client/components";
 import { api } from "@/client/lib/api";
 import { credentialCompat } from "@/client/lib/credentialCompat";
+import { nativeToolMeta } from "@/client/lib/nativeTools";
 import { providerLabel } from "@/client/lib/providerLabels";
-import { MODEL_PROVIDERS } from "@/graph/model-config";
+import { toolpackToolMeta } from "@/client/lib/toolpackTools";
+import { isValidHttpUrl } from "@/client/lib/validation";
+import {
+  MODEL_PROVIDERS,
+  PROVIDERS_HONORING_BASE_URL,
+} from "@/graph/model-config";
 import { PROVIDER_DEFAULT_MODEL } from "@/graph/model-defaults";
+import { isNativeToolName } from "@/graph/tools/catalog";
 import { inRange } from "@/lib/number-range";
 import { DEFAULT_MAX_TOOL_CALLS } from "@/modules/agents/limits";
 import { GUARDRAIL_RANGES } from "@/modules/agents/number-ranges";
 import {
   CUSTOM_POLICY_MAX,
   GENERATION_PROMPT_MAX,
+  GROUNDING_SCOPE_MAX,
   TEMPLATE_MESSAGE_MAX,
 } from "@/modules/agents/text-caps";
 import {
@@ -47,13 +60,37 @@ import type {
 } from "@/modules/guardrails/settings";
 import {
   GROUNDING_ACTIONS,
+  GROUNDING_DEFAULT_SCOPE,
   type GroundingAction,
+  guardrailsScreen,
+  guardrailsUseModel,
   MAX_REFERENCE_KNOWLEDGE_BASES,
   MAX_SOURCE_TOOLS,
+  MAX_TURN_REVIEW_RULES,
   readCompetitors,
+  TURN_REVIEW_ACTIONS,
+  TURN_REVIEW_FALLBACKS,
+  TURN_RULE_EXCUSING_TOOLS,
+  TURN_RULE_NAME_MAX,
+  TURN_RULE_NOTE_MAX,
+  TURN_RULE_PATTERN_MAX,
+  type TurnReviewAction,
+  type TurnReviewFallback,
+  type TurnReviewRule,
+  turnRulePatternProblem,
 } from "@/modules/guardrails/settings";
 import { FieldSize } from "./CallFloor";
 import { ExternalCheckContract } from "./ExternalCheckContract";
+import {
+  guardrailsChatModelShown,
+  type LastWholeTurnRules,
+  noTurnRuleRefusals,
+  rememberTurnRules,
+  storedWholeTurnRules,
+  type TurnRuleRefusals,
+  turnRulesIncomplete,
+  withoutIncompleteTurnRules,
+} from "./guardrailsFormState";
 import { ManagedKnowledgeBaseCards } from "./KnowledgeBaseCards";
 import {
   ModelOverrideFields,
@@ -96,6 +133,18 @@ interface GuardrailsTabProps {
   // The agent's tool calls per turn as the form holds them (Behavior tab, `limits.maxToolCalls`):
   // the ceiling of the factual-grounding rewrite's cap, which spends calls from the same budget.
   maxToolCalls?: number;
+  // The last whole version of each turn review rule, kept by the owner of the draft so it lives as
+  // long as the draft does. Without it the tab keeps its own, which a tab switch loses.
+  wholeRules?: React.MutableRefObject<LastWholeTurnRules>;
+  // The version of each rule the server holds, by place, kept by the same owner: what a rule
+  // whose pattern the server refused goes back to when its fields leave the screen.
+  storedRules?: React.MutableRefObject<LastWholeTurnRules>;
+  // The chat model's last http(s) endpoint, kept by whoever owns the draft so it outlives the tab.
+  goodBaseUrl?: React.MutableRefObject<string | null>;
+  // The chat model's endpoint as the server holds it, beside the draft it belongs to.
+  storedBaseUrl?: React.MutableRefObject<string | null>;
+  // The server's refusals of rule patterns by row, kept by the same owner for the same reason.
+  ruleRefusals?: React.MutableRefObject<TurnRuleRefusals>;
 }
 
 // Product names, the same in every language (as on the Classifier card, DecisionsFields).
@@ -145,8 +194,16 @@ function ThresholdInput({
 
 // The agent's tool names, as a playground turn would have them, for the source picker. Best-effort:
 // a failed load leaves the list empty and the names already saved still show.
-function useAgentToolNames(agentId: string, wanted: boolean): string[] {
-  const [names, setNames] = useState<string[]>([]);
+// The saved agent's tools by name: `sources`, the ones the factual-grounding reviewer can read, and
+// `all`, every tool it is granted, which a turn review rule's picker offers first.
+function useAgentToolNames(
+  agentId: string,
+  wanted: boolean,
+): { sources: string[]; all: string[] } {
+  const [names, setNames] = useState<{ sources: string[]; all: string[] }>({
+    sources: [],
+    all: [],
+  });
   useEffect(() => {
     if (!wanted || !/^\d+$/.test(agentId)) return;
     let live = true;
@@ -157,11 +214,12 @@ function useAgentToolNames(agentId: string, wanted: boolean): string[] {
         // NOTE: the conversation natives (labels, notes, hand-over) act on the conversation and
         // return no facts, so they are not offered as sources.
         if (live && data)
-          setNames(
-            data.tools
+          setNames({
+            sources: data.tools
               .filter((tl) => tl.category !== "native")
               .map((tl) => tl.name),
-          );
+            all: data.tools.map((tl) => tl.name),
+          });
       })
       .catch(() => {});
     return () => {
@@ -169,6 +227,46 @@ function useAgentToolNames(agentId: string, wanted: boolean): string[] {
     };
   }, [agentId, wanted]);
   return names;
+}
+
+// The account's HTTP tools, the operator's own tools a turn review rule may name, each by the ref a
+// rule stores (`http:<id>`), the label the tools screen gives it and whether it declares when it
+// acted (`actedWhen`). null while the list loads, so a rule's chip is not called deleted before it
+// arrives, and "error" when it could not be read.
+type OperatorTool = {
+  ref: string;
+  name: string;
+  label: string;
+  declared: boolean;
+};
+function useOperatorTools(wanted: boolean): OperatorTool[] | null | "error" {
+  const [tools, setTools] = useState<OperatorTool[] | null | "error">(null);
+  useEffect(() => {
+    if (!wanted) return;
+    let live = true;
+    api.api.v1.tools
+      .get()
+      .then(({ data }) => {
+        if (!live) return;
+        setTools(
+          data
+            ? data.tools.map((tl) => ({
+                ref: `http:${tl.id}`,
+                name: tl.name,
+                label: tl.label,
+                declared: tl.actedWhen !== null,
+              }))
+            : "error",
+        );
+      })
+      .catch(() => {
+        if (live) setTools("error");
+      });
+    return () => {
+      live = false;
+    };
+  }, [wanted]);
+  return tools;
 }
 
 // The shared fields' blank strings back to the stored block's nulls.
@@ -201,6 +299,11 @@ export function GuardrailsTab({
   knowledgeBases,
   onCatalogChange = () => {},
   maxToolCalls = DEFAULT_MAX_TOOL_CALLS,
+  wholeRules,
+  storedRules,
+  goodBaseUrl,
+  storedBaseUrl,
+  ruleRefusals,
 }: GuardrailsTabProps) {
   const { t } = useTranslation();
   // The rewrite's cap stops at the agent's turn limit, as the write boundary does
@@ -237,6 +340,11 @@ export function GuardrailsTab({
       label: t("editor.guardrails.navGrounding", "Factual grounding"),
     },
     {
+      id: "gr-turn-review",
+      icon: ListChecks,
+      label: t("editor.guardrails.navTurnReview", "Turn review"),
+    },
+    {
       id: "gr-external",
       icon: Webhook,
       label: t("editor.guardrails.navExternal", "External check"),
@@ -248,7 +356,142 @@ export function GuardrailsTab({
       ...s,
       factualGrounding: { ...s.factualGrounding, ...patch },
     }));
-  const toolNames = useAgentToolNames(agentId, g.enabled && fg.enabled);
+  const tr = g.turnReview;
+  const setTurnReview = (patch: Partial<GuardrailsConfig["turnReview"]>) =>
+    setG((s) => ({ ...s, turnReview: { ...s.turnReview, ...patch } }));
+  const agentTools = useAgentToolNames(
+    agentId,
+    g.enabled && (fg.enabled || tr.enabled),
+  );
+  const toolNames = agentTools.sources;
+  const operatorTools = useOperatorTools(g.enabled && tr.enabled);
+  const accountTools = Array.isArray(operatorTools) ? operatorTools : [];
+  // What a rule's tool picker offers: every product tool a rule may name, the agent's own first, each
+  // by the name the tools screen gives it, then the account's tools that declare when they acted, by
+  // ref. A ref a rule already carries that is not offered (its tool switched off or deleted) is named
+  // on its chip and not offered, once the list says which.
+  const ownToolItems: ComboItem[] = accountTools
+    .filter((tl) => tl.declared)
+    .map((tl) => ({
+      id: tl.ref,
+      label: tl.label,
+      group: "own",
+      hint: agentTools.all.includes(tl.name)
+        ? t("editor.guardrails.turnRuleToolGranted", "this agent has it")
+        : "",
+    }));
+  const staleToolItems: ComboItem[] = tr.rules
+    .flatMap((r) => r.unlessTools)
+    .filter(
+      (n, i, all) =>
+        all.indexOf(n) === i &&
+        !TURN_RULE_EXCUSING_TOOLS.includes(n) &&
+        !ownToolItems.some((it) => it.id === n),
+    )
+    .map((n) => {
+      const tool = accountTools.find((tl) => tl.ref === n);
+      return {
+        id: n,
+        unlisted: true,
+        label:
+          tool?.label ??
+          (operatorTools === null
+            ? "…"
+            : t("editor.guardrails.turnRuleToolUnknown", "Unknown tool")),
+        note:
+          operatorTools === null
+            ? undefined
+            : operatorTools === "error"
+              ? t(
+                  "editor.guardrails.turnRuleToolsUnavailable",
+                  "could not load your tools",
+                )
+              : tool
+                ? t(
+                    "editor.guardrails.turnRuleToolStale",
+                    "does not say when it acted",
+                  )
+                : t("editor.guardrails.turnRuleToolDeleted", "tool deleted"),
+      };
+    });
+  const ruleToolGroups = [
+    {
+      id: "own",
+      label: t("editor.guardrails.turnRuleOwnTools", "Your tools"),
+      empty:
+        operatorTools === "error"
+          ? t(
+              "editor.guardrails.turnRuleOwnToolsError",
+              "Your tools could not be loaded. Reopen this tab to try again.",
+            )
+          : operatorTools === null
+            ? t("editor.guardrails.turnRuleOwnToolsLoading", "Loading…")
+            : t(
+                "editor.guardrails.turnRuleOwnToolsEmpty",
+                "None of your tools says when it acted. Set that up in the tool's editor.",
+              ),
+    },
+  ];
+  const ruleToolItems: ComboItem[] = [
+    ...TURN_RULE_EXCUSING_TOOLS.filter((n) => agentTools.all.includes(n)),
+    ...TURN_RULE_EXCUSING_TOOLS.filter((n) => !agentTools.all.includes(n)),
+  ].map((name) => ({
+    id: name,
+    label: isNativeToolName(name)
+      ? nativeToolMeta(name, t).label
+      : toolpackToolMeta(name, t).label,
+    hint: agentTools.all.includes(name)
+      ? t("editor.guardrails.turnRuleToolGranted", "this agent has it")
+      : "",
+  }));
+  ruleToolItems.push(...ownToolItems, ...staleToolItems);
+  const setRule = (index: number, patch: Partial<TurnReviewRule>) =>
+    setTurnReview({
+      rules: tr.rules.map((r, i) => (i === index ? { ...r, ...patch } : r)),
+    });
+  // The last whole version of each rule, by place: what an edit left incomplete goes back to when
+  // its fields leave the screen. Followed on every render, so a form replaced from outside (a
+  // discard, a reload) is followed too. Removing a rule takes its place out first. The editor
+  // holds it beside the draft, since this tab unmounts on a tab switch and the draft does not.
+  const ownWholeRules = useRef<LastWholeTurnRules>(
+    storedWholeTurnRules(tr.rules),
+  );
+  const lastWholeRules = wholeRules ?? ownWholeRules;
+  lastWholeRules.current = rememberTurnRules(lastWholeRules.current, tr.rules);
+  const ownStoredRules = useRef<LastWholeTurnRules>(
+    storedWholeTurnRules(tr.rules),
+  );
+  const serverRules = storedRules ?? ownStoredRules;
+  // The server's refusal of a pattern, held by the ROW it was said of. The editor names it by the
+  // rule's place (`rules.N.pattern`), and a rule removed above moves every place after it: the
+  // refusal follows its row, until the pattern is edited or the form is saved or discarded.
+  const ownRuleRefusals = useRef<TurnRuleRefusals>(noTurnRuleRefusals());
+  const rows = (ruleRefusals ?? ownRuleRefusals).current;
+  while (rows.ids.length < tr.rules.length) rows.ids.push(rows.seq++);
+  rows.ids.length = tr.rules.length;
+  if (!dirty) rows.refused.clear();
+  refusals.turnRulePatterns.forEach((message, i) => {
+    const row = rows.ids[i];
+    const pattern = tr.rules[i]?.pattern;
+    if (message && row !== undefined && pattern !== undefined)
+      rows.refused.set(row, { pattern, message });
+  });
+  const patternRefusal = (i: number): string | null => {
+    const held = rows.refused.get(rows.ids[i] ?? -1);
+    return held && held.pattern === tr.rules[i]?.pattern ? held.message : null;
+  };
+  // The rules as they stand once their fields are hidden (`withoutIncompleteTurnRules`), with
+  // the ones whose pattern the server refused.
+  const hidingRules = (next: GuardrailsConfig) =>
+    withoutIncompleteTurnRules(next, lastWholeRules.current, {
+      stored: serverRules.current,
+      refused: tr.rules.map((_r, i) => patternRefusal(i) !== null),
+    });
+  const rulesFull = tr.rules.length >= MAX_TURN_REVIEW_RULES;
+  const rulesShown = g.enabled && tr.enabled;
+  // A rule missing a field or with a pattern that does not compile holds the save, as the server
+  // would refuse it: each field says what is wrong under it.
+  const rulesBlockSave = rulesShown && turnRulesIncomplete(tr.rules);
   // The reviewer's model, an override of the guardrails chat model drawn by the shared fields. The
   // stored block spells "unset" as null; the fields spell it as a blank string.
   const groundingOverride: ModelOverrideForm = {
@@ -276,6 +519,49 @@ export function GuardrailsTab({
       groundingCredBaseUrl,
       groundingShown,
     );
+  const chatShown = guardrailsChatModelShown(g, {
+    parent: guardrailsCredBaseUrl,
+    own: groundingCredBaseUrl,
+  });
+  // Only an adapter that sends a base URL dials the credential's endpoint: elsewhere the field says
+  // it is not sent, and the model list does not ask it.
+  const chatHonorsBaseUrl = (
+    PROVIDERS_HONORING_BASE_URL as readonly string[]
+  ).includes(g.provider);
+  const chatCredEndpoint = chatHonorsBaseUrl ? guardrailsCredBaseUrl : null;
+  // A typed endpoint that is not http(s) holds the save, which the server would refuse. It stays
+  // editable under its error even while a credential's endpoint takes over, so it is never hidden.
+  const chatBaseUrl = (g.baseURL ?? "").trim();
+  const chatBaseUrlBad = chatBaseUrl !== "" && !isValidHttpUrl(chatBaseUrl);
+  const chatBaseUrlInvalid = chatShown && chatBaseUrlBad;
+  // While the operator is in the field, a correction is a draft: it locks under the credential's
+  // endpoint only once they leave it, never at the first prefix that parses (`https://g`).
+  const [editingBaseUrl, setEditingBaseUrl] = useState(false);
+  const chatBaseUrlLocked =
+    !!guardrailsCredBaseUrl && !chatBaseUrlInvalid && !editingBaseUrl;
+  // A URL stored before the http(s) check keeps its error but not the save, which the server takes
+  // back unchanged (padding aside, as it compares): only a value the operator typed holds it.
+  const ownStoredBaseUrl = useRef(g.baseURL);
+  const chatBaseUrlChanged =
+    chatBaseUrl !== ((storedBaseUrl ?? ownStoredBaseUrl).current ?? "").trim();
+  // The endpoint the field goes back to when it leaves the screen with a draft the server would
+  // refuse: the stored one, or the last http(s) one the operator left the field with (a prefix
+  // that parses while typing, `https://j`, is not one).
+  // A value the server refuses is a bad one it does not hold already: a stored legacy URL put back
+  // is accepted, and is what the field leaves behind.
+  const chatBaseUrlRefused = chatBaseUrlBad && chatBaseUrlChanged;
+  const ownGoodBaseUrl = useRef(g.baseURL);
+  const lastGoodBaseUrl = goodBaseUrl ?? ownGoodBaseUrl;
+  if (!chatBaseUrlRefused && !editingBaseUrl)
+    lastGoodBaseUrl.current = g.baseURL;
+  useEffect(() => {
+    if (
+      !chatShown &&
+      chatBaseUrlRefused &&
+      g.baseURL !== lastGoodBaseUrl.current
+    )
+      setG((s) => ({ ...s, baseURL: lastGoodBaseUrl.current }));
+  }, [chatShown, chatBaseUrlRefused, g.baseURL, setG, lastGoodBaseUrl]);
   // Every name the picker draws: the agent's tools, then any saved name the agent no longer offers.
   const sourceChoices = [
     ...toolNames,
@@ -752,12 +1038,17 @@ export function GuardrailsTab({
             title={t("editor.guardrails.model", "Guardrails model")}
             description={t(
               "editor.guardrails.modelDesc",
-              "A dedicated moderation agent screens messages. Off by default; pick a model + API key.",
+              "A dedicated moderation agent reviews the messages. Off by default. Pick a model and an API key (the key is optional on an OpenAI-compatible server).",
             )}
           >
             <SwitchField
               checked={g.enabled}
-              onCheckedChange={(v) => setG((s) => ({ ...s, enabled: v }))}
+              onCheckedChange={(v) =>
+                setG((s) => {
+                  const next = { ...s, enabled: v };
+                  return v ? next : hidingRules(next);
+                })
+              }
               label={t("editor.guardrails.enabled", "Enable guardrails")}
             />
             {g.enabled && (
@@ -882,7 +1173,8 @@ export function GuardrailsTab({
                   <CredentialPicker
                     value={g.decisions.credentialRef ?? ""}
                     onChange={(v) => setDecisions({ credentialRef: v || null })}
-                    required
+                    // Only when a check screens on it: turn review's rules alone need no key.
+                    required={guardrailsScreen(g)}
                     compatibleTypes={credentialCompat.decisions(
                       g.decisions.provider,
                     )}
@@ -908,17 +1200,33 @@ export function GuardrailsTab({
                 </FormField>
               </>
             )}
-            {g.enabled && !byClassifier && (
+            {/* Turn review runs on the chat model whichever classifier screens, so its fields stay
+                in reach when screening uses Decisions. */}
+            {chatShown && (
               <>
-                <FormField label={t("editor.provider", "Provider")}>
+                <FormField
+                  label={t("editor.provider", "Provider")}
+                  description={
+                    byClassifier
+                      ? t(
+                          "editor.guardrails.turnReviewModelHint",
+                          "Turn review runs on this chat model and its key.",
+                        )
+                      : undefined
+                  }
+                >
                   <Select
                     value={g.provider}
                     onChange={(e) => {
                       const provider = e.target.value;
+                      // The key and the endpoint belong to the old provider. A credential's
+                      // endpoint is only shown, never copied into the field.
                       setG((s) => ({
                         ...s,
                         provider: provider as GuardrailsConfig["provider"],
                         model: PROVIDER_DEFAULT_MODEL[provider] ?? "",
+                        credentialRef: null,
+                        baseURL: null,
                       }));
                     }}
                   >
@@ -939,7 +1247,12 @@ export function GuardrailsTab({
                     onChange={(v) =>
                       setG((s) => ({ ...s, credentialRef: v || null }))
                     }
-                    required={g.provider !== "openai-compatible"}
+                    // Asked for only when a configured check runs on this model: the rules of
+                    // turn review alone need no key.
+                    required={
+                      g.provider !== "openai-compatible" &&
+                      guardrailsUseModel(g)
+                    }
                     compatibleTypes={credentialCompat.model(g.provider)}
                     defaultCreateType={credentialCompat.model(g.provider)[0]}
                     ariaLabel={t("editor.credential", "API key")}
@@ -951,10 +1264,57 @@ export function GuardrailsTab({
                     onChange={(v) => setG((s) => ({ ...s, model: v }))}
                     provider={g.provider}
                     credentialRef={g.credentialRef || undefined}
-                    baseURL={g.baseURL || undefined}
+                    baseURL={chatCredEndpoint ?? (g.baseURL || undefined)}
                     aria-label={t("editor.model", "Model")}
                   />
                 </FormField>
+                {(g.provider === "openai-compatible" ||
+                  !!guardrailsCredBaseUrl ||
+                  chatBaseUrl !== "" ||
+                  // Kept while the operator is in it: clearing the address to type another one
+                  // must not take the field away.
+                  editingBaseUrl) && (
+                  <FormField
+                    label={t("editor.baseURL", "Base URL")}
+                    description={
+                      chatBaseUrlLocked && chatHonorsBaseUrl
+                        ? t(
+                            "editor.baseURLFromCredential",
+                            "Defined by the selected credential.",
+                          )
+                        : t(
+                            "editor.guardrails.baseURLHint",
+                            "The address of an OpenAI-compatible server. With no API key, requests go to it with none.",
+                          )
+                    }
+                    error={
+                      chatBaseUrlInvalid
+                        ? t("common.invalidUrl", "Must be a valid http(s) URL.")
+                        : !chatHonorsBaseUrl
+                          ? t(
+                              "editor.baseURLNotSentByProvider",
+                              "This provider does not send a base URL: the request would go to its own endpoint instead. Pick a credential without one, or use an OpenAI-compatible provider.",
+                            )
+                          : null
+                    }
+                  >
+                    <Input
+                      value={
+                        chatBaseUrlLocked
+                          ? (guardrailsCredBaseUrl ?? "")
+                          : (g.baseURL ?? "")
+                      }
+                      onChange={(e) => {
+                        const baseURL = e.target.value;
+                        setG((s) => ({ ...s, baseURL: baseURL || null }));
+                      }}
+                      onFocus={() => setEditingBaseUrl(true)}
+                      onBlur={() => setEditingBaseUrl(false)}
+                      disabled={chatBaseUrlLocked}
+                      placeholder="http://localhost:8000/v1"
+                    />
+                  </FormField>
+                )}
               </>
             )}
           </Section>
@@ -1199,6 +1559,38 @@ export function GuardrailsTab({
                     </FormField>
                     <FormField
                       label={t(
+                        "editor.guardrails.groundingScope",
+                        "What needs no source",
+                      )}
+                      error={refusals.groundingScope}
+                      description={t(
+                        "editor.guardrails.groundingScopeHint",
+                        "General guidance about how your service works that the reviewer accepts without a source. Added to the reviewer's fixed rules, which it cannot remove. Blank uses the default shown.",
+                      )}
+                      help={t(
+                        "editor.guardrails.groundingScopeHelp",
+                        "Describe kinds of guidance, not answers: “how to schedule through this chat, what to bring to an appointment”. A source that says something different or narrower on the same point still wins.",
+                      )}
+                    >
+                      <Textarea
+                        value={fg.scopeGuidance}
+                        onChange={(e) =>
+                          setGrounding({ scopeGuidance: e.target.value })
+                        }
+                        placeholder={GROUNDING_DEFAULT_SCOPE}
+                        rows={4}
+                        maxLength={GROUNDING_SCOPE_MAX}
+                        data-testid="gr-grounding-scope"
+                      />
+                      <FieldSize
+                        max={GROUNDING_SCOPE_MAX}
+                        text={fg.scopeGuidance}
+                        fallback={GROUNDING_DEFAULT_SCOPE}
+                        sentWith="grounding"
+                      />
+                    </FormField>
+                    <FormField
+                      label={t(
                         "editor.guardrails.groundingAction",
                         "On unsupported claims",
                       )}
@@ -1384,6 +1776,428 @@ export function GuardrailsTab({
                 )}
               </Section>
               <Section
+                id="gr-turn-review"
+                icon={ListChecks}
+                title={t("editor.guardrails.turnReview", "Turn review")}
+                description={t(
+                  "editor.guardrails.turnReviewDesc",
+                  "Checks each step of a turn before it takes effect. Your rules check the final reply with no model, for a phrase the agent must not say without calling a tool. With the guardrails model switched on below, a reviewer model also reads the agent's instructions, the conversation and the turn's tool results, and judges each call that changes something (a handoff, a booking, a label) before it runs, and the final reply before it is sent. Only the tools that cannot change anything skip it: the knowledge search, the time, the calculator, code tools and an HTTP GET. MCP and integration calls are reviewed, since nothing guarantees they only read. With no rule and the model off, nothing is checked.",
+                )}
+              >
+                <SwitchField
+                  checked={tr.enabled}
+                  onCheckedChange={(v) =>
+                    setG((s) => {
+                      const next = {
+                        ...s,
+                        turnReview: { ...s.turnReview, enabled: v },
+                      };
+                      return v ? next : hidingRules(next);
+                    })
+                  }
+                  label={t(
+                    "editor.guardrails.turnReviewEnabled",
+                    "Review the turn's actions and reply",
+                  )}
+                />
+                {tr.enabled && (
+                  <>
+                    <SwitchField
+                      checked={tr.judge}
+                      onCheckedChange={(v) => setTurnReview({ judge: v })}
+                      label={t(
+                        "editor.guardrails.turnReviewJudge",
+                        "Review with the guardrails model",
+                      )}
+                      help={t(
+                        "editor.guardrails.turnReviewJudgeHelp",
+                        "One model call per reviewed step. It starts off when you switch the review on, and an agent that already had it keeps it.\n\nMeasured on a small model that was also the agent's, the reviewer made the agent worse and each conversation cost more, while one rule below closed the case that mattered with no reviewer call.\n\nStart with the rules, and turn this on only with a stronger guardrails model.",
+                      )}
+                      id="gr-turn-review-judge"
+                    />
+                    <FormField
+                      label={t(
+                        "editor.guardrails.turnReviewAction",
+                        "When a step breaks the instructions",
+                      )}
+                      description={
+                        tr.action === "revise"
+                          ? t(
+                              "editor.guardrails.turnReviewActionReviseHint",
+                              "A flagged call does not run and a flagged reply is not sent: the agent reads why and redoes the step, with its tools. One generation per redo, plus one reviewer call per step with the model on.",
+                            )
+                          : t(
+                              "editor.guardrails.turnReviewActionObserveHint",
+                              "The verdict goes to the Logs page and the step goes on as written. Use it to measure before letting the review act.",
+                            )
+                      }
+                    >
+                      <Select
+                        value={tr.action}
+                        onChange={(e) =>
+                          setTurnReview({
+                            action: e.target.value as TurnReviewAction,
+                          })
+                        }
+                        data-testid="gr-turn-review-action"
+                      >
+                        {TURN_REVIEW_ACTIONS.map((a) => (
+                          <option key={a} value={a}>
+                            {a === "observe"
+                              ? t(
+                                  "editor.guardrails.turnReviewActionObserve",
+                                  "Only record it",
+                                )
+                              : t(
+                                  "editor.guardrails.turnReviewActionRevise",
+                                  "Send the agent back to redo the step",
+                                )}
+                          </option>
+                        ))}
+                      </Select>
+                    </FormField>
+                    {tr.action === "revise" && (
+                      <>
+                        <FormField
+                          label={t(
+                            "editor.guardrails.turnReviewAttempts",
+                            "Redos per turn",
+                          )}
+                          description={t(
+                            "editor.guardrails.turnReviewAttemptsHint",
+                            "Past this number, a step still flagged does not happen: the call does not run, the reply is not sent, and the turn ends with the action below.",
+                          )}
+                        >
+                          <Select
+                            value={String(tr.maxAttempts)}
+                            onChange={(e) =>
+                              setTurnReview({
+                                maxAttempts: Number(e.target.value),
+                              })
+                            }
+                            data-testid="gr-turn-review-attempts"
+                          >
+                            {Array.from(
+                              {
+                                length:
+                                  GUARDRAIL_RANGES.turnReviewMaxAttempts.max -
+                                  GUARDRAIL_RANGES.turnReviewMaxAttempts.min +
+                                  1,
+                              },
+                              (_, i) =>
+                                GUARDRAIL_RANGES.turnReviewMaxAttempts.min + i,
+                            ).map((n) => (
+                              <option key={n} value={n}>
+                                {n}
+                              </option>
+                            ))}
+                          </Select>
+                        </FormField>
+                        <FormField
+                          label={t(
+                            "editor.guardrails.turnReviewFallback",
+                            "When the redos run out",
+                          )}
+                          description={t(
+                            "editor.guardrails.turnReviewFallbackHint",
+                            "Uses the messages set in Output.",
+                          )}
+                        >
+                          <Select
+                            value={tr.fallback}
+                            onChange={(e) =>
+                              setTurnReview({
+                                fallback: e.target.value as TurnReviewFallback,
+                              })
+                            }
+                            data-testid="gr-turn-review-fallback"
+                          >
+                            {TURN_REVIEW_FALLBACKS.map((f) => (
+                              <option key={f} value={f}>
+                                {f === "handoff"
+                                  ? t(
+                                      "editor.guardrails.turnReviewFallbackHandoff",
+                                      "Hand the conversation to the team",
+                                    )
+                                  : f === "template"
+                                    ? t(
+                                        "editor.guardrails.turnReviewFallbackTemplate",
+                                        "Send the template message",
+                                      )
+                                    : t(
+                                        "editor.guardrails.turnReviewFallbackSilent",
+                                        "Send nothing",
+                                      )}
+                              </option>
+                            ))}
+                          </Select>
+                        </FormField>
+                        {tr.fallback !== "silent" && (
+                          <FormField
+                            label={
+                              tr.fallback === "template"
+                                ? t(
+                                    "editor.guardrails.turnReviewTemplate",
+                                    "Template message (the same one as Output)",
+                                  )
+                                : t(
+                                    "editor.guardrails.turnReviewHandoff",
+                                    "Message to the customer (the same one as Output)",
+                                  )
+                            }
+                          >
+                            <Textarea
+                              value={
+                                tr.fallback === "template"
+                                  ? g.output.templateMessage
+                                  : g.output.handoffMessage
+                              }
+                              onChange={(e) =>
+                                setDir(
+                                  "output",
+                                  tr.fallback === "template"
+                                    ? { templateMessage: e.target.value }
+                                    : { handoffMessage: e.target.value },
+                                )
+                              }
+                              rows={2}
+                              maxLength={TEMPLATE_MESSAGE_MAX}
+                              data-testid="gr-turn-review-message"
+                            />
+                          </FormField>
+                        )}
+                      </>
+                    )}
+                    <FormField
+                      label={t("editor.guardrails.turnRules", "Rules")}
+                      description={t(
+                        "editor.guardrails.turnRulesHint",
+                        "Checked on the reply about to be sent, before the model and at no model cost. A rule that fires follows the action, redos and ending above, and the turn cannot then end in silence.",
+                      )}
+                      group
+                    >
+                      <div
+                        className="flex flex-col gap-3"
+                        data-testid="gr-turn-rules"
+                      >
+                        {tr.rules.map((rule, i) => {
+                          const problem = turnRulePatternProblem(rule.pattern);
+                          return (
+                            <div
+                              // biome-ignore lint/suspicious/noArrayIndexKey: a rule has no id, and its fields are edited in place.
+                              key={i}
+                              className="border-border flex flex-col gap-2 rounded-md border p-3"
+                              data-testid={`gr-turn-rule-${i}`}
+                            >
+                              <div className="flex items-end gap-2">
+                                <div className="flex-1">
+                                  <FormField
+                                    label={t(
+                                      "editor.guardrails.turnRuleName",
+                                      "Name",
+                                    )}
+                                    error={
+                                      rule.name.trim()
+                                        ? null
+                                        : t(
+                                            "editor.guardrails.turnRuleRequired",
+                                            "Required.",
+                                          )
+                                    }
+                                  >
+                                    <Input
+                                      value={rule.name}
+                                      onChange={(e) =>
+                                        setRule(i, { name: e.target.value })
+                                      }
+                                      maxLength={TURN_RULE_NAME_MAX}
+                                      placeholder={t(
+                                        "editor.guardrails.turnRuleNamePlaceholder",
+                                        "Transfer promised without a handoff",
+                                      )}
+                                      data-testid={`gr-turn-rule-${i}-name`}
+                                    />
+                                  </FormField>
+                                </div>
+                                <Button
+                                  variant="ghost"
+                                  onClick={() => {
+                                    lastWholeRules.current =
+                                      lastWholeRules.current.filter(
+                                        (_, j) => j !== i,
+                                      );
+                                    serverRules.current =
+                                      serverRules.current.filter(
+                                        (_, j) => j !== i,
+                                      );
+                                    rows.ids.splice(i, 1);
+                                    setTurnReview({
+                                      rules: tr.rules.filter((_, j) => j !== i),
+                                    });
+                                  }}
+                                  aria-label={t(
+                                    "editor.guardrails.turnRuleRemove",
+                                    "Remove rule",
+                                  )}
+                                  data-testid={`gr-turn-rule-${i}-remove`}
+                                >
+                                  <Trash2
+                                    className="h-4 w-4"
+                                    aria-hidden="true"
+                                  />
+                                </Button>
+                              </div>
+                              <FormField
+                                label={t(
+                                  "editor.guardrails.turnRulePattern",
+                                  "Pattern in the reply",
+                                )}
+                                description={
+                                  problem === "invalid"
+                                    ? t(
+                                        "editor.guardrails.turnRulePatternUnchecked",
+                                        "This browser does not accept this expression. The server checks it when you save.",
+                                      )
+                                    : t(
+                                        "editor.guardrails.turnRulePatternHint",
+                                        "A regular expression, upper and lower case alike. Example: vou (encaminhar|passar|transferir)",
+                                      )
+                                }
+                                error={
+                                  patternRefusal(i)
+                                    ? patternRefusal(i)
+                                    : problem === "too_long"
+                                      ? t(
+                                          "editor.guardrails.turnRulePatternTooLong",
+                                          {
+                                            defaultValue:
+                                              "At most {{max}} characters.",
+                                            max: TURN_RULE_PATTERN_MAX,
+                                          },
+                                        )
+                                      : problem === "empty"
+                                        ? t(
+                                            "editor.guardrails.turnRuleRequired",
+                                            "Required.",
+                                          )
+                                        : null
+                                }
+                              >
+                                <Input
+                                  value={rule.pattern}
+                                  onChange={(e) =>
+                                    setRule(i, { pattern: e.target.value })
+                                  }
+                                  className="font-mono"
+                                  error={
+                                    !!patternRefusal(i) ||
+                                    (!!problem && problem !== "invalid")
+                                  }
+                                  spellCheck={false}
+                                  data-testid={`gr-turn-rule-${i}-pattern`}
+                                />
+                              </FormField>
+                              <FormField
+                                group
+                                label={t(
+                                  "editor.guardrails.turnRuleTools",
+                                  "Unless one of these tools acted in the turn",
+                                )}
+                                description={t(
+                                  "editor.guardrails.turnRuleToolsHint",
+                                  "With none chosen, the rule fires whenever the pattern matches.",
+                                )}
+                                help={t(
+                                  "editor.guardrails.turnRuleToolsHelp",
+                                  "A tool counts when its call acted, including a call that found everything already as asked.\n\nA refused or failed call, or one that did nothing, does not excuse the reply.",
+                                )}
+                              >
+                                <div data-testid={`gr-turn-rule-${i}-tools`}>
+                                  <ComboBox
+                                    multiple
+                                    allowCustom={false}
+                                    items={ruleToolItems}
+                                    groups={ruleToolGroups}
+                                    values={rule.unlessTools}
+                                    onChange={(values) =>
+                                      setRule(i, { unlessTools: values })
+                                    }
+                                    placeholder={t(
+                                      "editor.guardrails.turnRuleToolsAdd",
+                                      "Add a tool…",
+                                    )}
+                                    searchPlaceholder={t(
+                                      "editor.guardrails.turnRuleToolsSearch",
+                                      "Search tools",
+                                    )}
+                                    menuMinWidth="18rem"
+                                    aria-label={t(
+                                      "editor.guardrails.turnRuleTools",
+                                      "Unless one of these tools acted in the turn",
+                                    )}
+                                  />
+                                </div>
+                              </FormField>
+                              <FormField
+                                label={t(
+                                  "editor.guardrails.turnRuleNote",
+                                  "What the agent is told",
+                                )}
+                                description={t(
+                                  "editor.guardrails.turnRuleNoteHint",
+                                  "Reaches the agent with the refused reply, never the customer. Say what to do in this situation.",
+                                )}
+                                error={
+                                  rule.note.trim()
+                                    ? null
+                                    : t(
+                                        "editor.guardrails.turnRuleRequired",
+                                        "Required.",
+                                      )
+                                }
+                              >
+                                <Textarea
+                                  value={rule.note}
+                                  onChange={(e) =>
+                                    setRule(i, { note: e.target.value })
+                                  }
+                                  rows={2}
+                                  maxLength={TURN_RULE_NOTE_MAX}
+                                  data-testid={`gr-turn-rule-${i}-note`}
+                                />
+                              </FormField>
+                            </div>
+                          );
+                        })}
+                        <div>
+                          <Button
+                            variant="secondary"
+                            onClick={() =>
+                              setTurnReview({
+                                rules: [
+                                  ...tr.rules,
+                                  {
+                                    name: "",
+                                    pattern: "",
+                                    unlessTools: [],
+                                    note: "",
+                                  },
+                                ],
+                              })
+                            }
+                            disabled={rulesFull}
+                            data-testid="gr-turn-rule-add"
+                          >
+                            <Plus className="h-4 w-4" aria-hidden="true" />
+                            {t("editor.guardrails.turnRuleAdd", "Add rule")}
+                          </Button>
+                        </div>
+                      </div>
+                    </FormField>
+                  </>
+                )}
+              </Section>
+              <Section
                 id="gr-external"
                 icon={Webhook}
                 title={t("editor.guardrails.external", "External check")}
@@ -1455,8 +2269,13 @@ export function GuardrailsTab({
         saving={saving}
         onSave={onSave}
         onDiscard={onDiscard}
-        // The reviewer's endpoint checks, as every own-model section holds its save on them.
-        saveDisabled={groundingBlocksSave}
+        // The reviewer's endpoint checks, as every own-model section holds its save on them, and a
+        // turn-review rule the server would refuse.
+        saveDisabled={
+          groundingBlocksSave ||
+          rulesBlockSave ||
+          (chatShown && chatBaseUrlRefused)
+        }
       />
     </div>
   );

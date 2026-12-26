@@ -6,6 +6,7 @@ import {
   parseQueryInstant,
 } from "@/api/lib/query-filters";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
+import { CONTENT_RETENTION_DAYS_RANGE } from "@/lib/content-retention";
 import { requireDbId } from "@/lib/db-id";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
 import { instanceIdentity } from "@/lib/instance";
@@ -22,9 +23,16 @@ import {
   outboundEventGroups,
 } from "@/modules/webhooks/outbound/events";
 import {
+  WEBHOOK_ATTEMPTS_DEFAULT,
+  WEBHOOK_ATTEMPTS_RANGE,
+  WEBHOOK_RETRY_WINDOW_MINUTES_DEFAULT,
+  WEBHOOK_RETRY_WINDOW_MINUTES_RANGE,
+} from "@/modules/webhooks/outbound/limits";
+import {
   createWebhookSubscription,
   deleteWebhookSubscription,
   listWebhookSubscriptions,
+  resumeWebhookSubscription,
   updateWebhookSubscription,
   type WebhookSubscriptionCreate,
   type WebhookSubscriptionUpdate,
@@ -38,7 +46,82 @@ import { sendWebhookTest } from "@/modules/webhooks/outbound/test";
 // translate('errors.webhookSubscriptionNotFound', 'Webhook subscription not found')
 // translate('errors.webhookDeliveryNotFound', 'Webhook delivery not found')
 // translate('errors.webhookDeliveryNotDead', 'Only a dead delivery can be requeued; this one is {{status}}')
+// translate('errors.webhookDeliveryContentCleared', 'The retention period of this subscription already cleared the content of this delivery, so it can no longer be sent again.')
 // translate('errors.unknownDeliveryStatus', 'Unknown delivery status: {{status}}')
+// translate('errors.webhookHeadersInvalid', 'Invalid headers: {{reason}}.')
+// translate('errors.webhookHeadersTooMany', 'at most {{max}} headers')
+// translate('errors.webhookHeaderBadName', '"{{name}}" is not a valid header name')
+// translate('errors.webhookHeaderDuplicate', 'header "{{name}}" is declared twice')
+// translate('errors.webhookHeaderReserved', 'header "{{name}}" is set by the delivery itself')
+// translate('errors.webhookHeaderValueOrSecret', 'header "{{name}}" needs exactly one of a value or a vault secret')
+// translate('errors.webhookHeaderTooLong', 'header "{{name}}" is longer than {{max}} characters')
+// translate('errors.webhookHeaderUnsafeCharacter', 'header "{{name}}" has a character a header cannot carry (printable ASCII only)')
+
+// One extra request header, in both writes. `value` and `secretRef` are exclusive: a literal value
+// is shown back on reads, a vault reference is read at send time and its value never is.
+const headersBody = t.Array(
+  t.Object(
+    {
+      name: t.String({
+        description:
+          "Header name (an HTTP token). `content-type`, `content-length`, `host`, `connection`, `transfer-encoding` and any `x-fazerai-*` or `x-secretaria-*` name are refused: the delivery sets them.",
+      }),
+      value: t.Optional(
+        t.Nullable(
+          t.String({
+            description:
+              "Literal value, printable ASCII. Returned on reads; use `secretRef` for anything secret.",
+          }),
+        ),
+      ),
+      secretRef: t.Optional(
+        t.Nullable(
+          t.String({
+            description:
+              "Vault reference (`vault:<id>`) whose value is sent as this header. A bearer-token credential is sent as `Bearer <token>`. The value is never returned.",
+          }),
+        ),
+      ),
+    },
+    { additionalProperties: false },
+  ),
+  {
+    description:
+      "Extra request headers sent on every delivery, its retries, a requeue and the test send. Each has `value` or `secretRef`, exactly one. On update the list replaces the stored one; [] clears it.",
+  },
+);
+
+// How deliveries are retried and kept, in both writes.
+const deliverySettingsBody = {
+  maxAttempts: t.Optional(
+    t.Integer({
+      minimum: WEBHOOK_ATTEMPTS_RANGE.min,
+      maximum: WEBHOOK_ATTEMPTS_RANGE.max,
+      description: `How many attempts a delivery gets, the first included (${WEBHOOK_ATTEMPTS_RANGE.min} to ${WEBHOOK_ATTEMPTS_RANGE.max}, ${WEBHOOK_ATTEMPTS_DEFAULT} when never set). Only a timeout, a broken connection, 408, 429 and 5xx are retried.`,
+    }),
+  ),
+  retryWindowMinutes: t.Optional(
+    t.Integer({
+      minimum: WEBHOOK_RETRY_WINDOW_MINUTES_RANGE.min,
+      maximum: WEBHOOK_RETRY_WINDOW_MINUTES_RANGE.max,
+      description: `For how many minutes since its first attempt a delivery may be retried (${WEBHOOK_RETRY_WINDOW_MINUTES_RANGE.min} to ${WEBHOOK_RETRY_WINDOW_MINUTES_RANGE.max}, ${WEBHOOK_RETRY_WINDOW_MINUTES_DEFAULT} when never set). A \`Retry-After\` past it ends the delivery.`,
+    }),
+  ),
+  contentRetentionDays: t.Optional(
+    t.Union(
+      [
+        t.Integer({
+          minimum: CONTENT_RETENTION_DAYS_RANGE.min,
+          maximum: CONTENT_RETENTION_DAYS_RANGE.max,
+        }),
+        t.Null(),
+      ],
+      {
+        description: `For how many days the payload of a finished delivery is kept (${CONTENT_RETENTION_DAYS_RANGE.min} to ${CONTENT_RETENTION_DAYS_RANGE.max}). Past it the payload is cleared, which cannot be undone, and the delivery can no longer be requeued. Null, the default, keeps it for good.`,
+      },
+    ),
+  ),
+};
 
 function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (!ctx) throw new ForbiddenError();
@@ -141,11 +224,13 @@ export const webhooksController = new Elysia({
             }),
           ),
         ),
+        headers: t.Optional(headersBody),
         enabled: t.Optional(
           t.Boolean({
             description: "Whether the subscription receives deliveries.",
           }),
         ),
+        ...deliverySettingsBody,
       }),
       response: errors(400, 401, 403, 404, 422),
     },
@@ -197,11 +282,13 @@ export const webhooksController = new Elysia({
             }),
           ),
         ),
+        headers: t.Optional(headersBody),
         enabled: t.Optional(
           t.Boolean({
             description: "Whether the subscription receives deliveries.",
           }),
         ),
+        ...deliverySettingsBody,
       }),
       response: errors(400, 401, 403, 404, 422),
     },
@@ -246,6 +333,30 @@ export const webhooksController = new Elysia({
       detail: doc(
         "Test webhook subscription",
         "Synchronously posts a sample webhook.test payload to the subscription url, signed if it has a secretRef, and returns the delivery outcome.",
+      ),
+      params: t.Object({
+        id: t.String({
+          description:
+            "Webhook subscription id (BigInt serialized as a string).",
+        }),
+      }),
+      response: errors(400, 401, 403, 404),
+    },
+  )
+  .post(
+    "/subscriptions/:id/resume",
+    async ({ tenantContext, params }) => ({
+      instance: instanceIdentity,
+      subscription: await resumeWebhookSubscription(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      ),
+    }),
+    {
+      requireRole: "TENANT_ADMIN",
+      detail: doc(
+        "Resume webhook subscription",
+        "Ends the pause a subscription enters after its receiver refuses the credential (401 or 403) several times in a row; the deliveries waiting go out on the next worker tick. Does nothing to one that is not paused.",
       ),
       params: t.Object({
         id: t.String({

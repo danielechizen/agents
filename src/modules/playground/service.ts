@@ -21,6 +21,7 @@ import {
   type RevisionPlan,
   recursionLimitFor,
 } from "@/graph/graph";
+import { emitJsonHeldBack } from "@/graph/json-held-back";
 import { playgroundNudgeMarker, sentAtStamp } from "@/graph/markers";
 import type { FallbackFailedInfo, ModelRetryInfo } from "@/graph/model-limit";
 import type { ResolvedModelConfig } from "@/graph/models";
@@ -32,6 +33,7 @@ import {
   buildModelAndGraph,
   buildSpeechNormalizer,
   loadAgentConfig,
+  sensitiveToolNamesOf,
 } from "@/graph/prepare";
 import { GROUNDING_DIRECTIVE } from "@/graph/prompt";
 import { rememberWhatWasSent, undoRefusedTurn } from "@/graph/refused-turn";
@@ -59,8 +61,20 @@ import {
   type McpLoadDeps,
   type McpServerMeta,
 } from "@/graph/tools/mcp";
-import { isReadOnlyTool, markReadOnly } from "@/graph/tools/reads";
+import { loadToolIdentities } from "@/graph/tools/name-owners";
+import {
+  isReadOnlyTool,
+  isReadTool,
+  markRead,
+  markReadOnly,
+} from "@/graph/tools/reads";
 import type { ReplyChoice } from "@/graph/tools/reply-as-text";
+import {
+  isSensitiveTool,
+  markSensitiveTool,
+  sensitiveToolNames,
+  TurnValueLog,
+} from "@/graph/tools/sensitive";
 import { normalizeToolName } from "@/graph/tools/toolName";
 import {
   buildPlaygroundTrace,
@@ -71,15 +85,18 @@ import {
   type TraceLabelOpts,
   type TraceSource,
   traceGuardrail,
+  withCallVerdicts,
 } from "@/graph/trace";
 import { sumTurnUsage, type TurnTiming, type TurnUsage } from "@/graph/usage";
 import { AppError, NotFoundError } from "@/lib/errors";
+import { withLateSensitiveScope } from "@/lib/sensitive-scope";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { clipText } from "@/lib/text";
 import { estimateTokens } from "@/lib/token-estimate";
 import { type AgentMode, isMonitoring } from "@/modules/agents/mode";
 import { normalizeGrants, type ToolGrantInput } from "@/modules/agents/service";
 import { renderInboundMessage } from "@/modules/chatwoot/render";
+import { dataTableQueryToolName } from "@/modules/data-tables/slug";
 import { documentToolName } from "@/modules/documents/templates";
 import {
   emitFallbackAnswered,
@@ -109,11 +126,20 @@ import {
   screenedText,
 } from "@/modules/guardrails/gate";
 import { buildGroundingGate } from "@/modules/guardrails/grounding-gate";
+import type { TurnReviewFeedback } from "@/modules/guardrails/turn-review";
+import {
+  buildTurnReviewGate,
+  turnRuleExcusers,
+} from "@/modules/guardrails/turn-review";
 import { readMonitoringConfig } from "@/modules/observe/settings";
 import { attachSignature, signatureFor } from "@/modules/signature/service";
 import { assertPlaygroundSpendCeiling } from "@/modules/spend-ceiling/service";
 import { transcribePlaygroundAudio } from "@/modules/stt/service";
 import { normalizeAudioUpload } from "@/modules/stt/upload";
+import {
+  mocksUnderCurrentNames,
+  renamedMockTargets,
+} from "@/modules/tool-definitions/rename";
 import { plannedReplyIsAudio, spokenNoticeFor } from "@/modules/tts/modality";
 import { synthesizeReply } from "@/modules/tts/service";
 import { shouldReplyWithAudio } from "@/modules/tts/settings";
@@ -128,7 +154,11 @@ import {
   type PlaygroundMediaKind,
   savePlaygroundMedia,
 } from "./media";
-import { rebuildPlaygroundTurns, upsertPlaygroundSession } from "./sessions";
+import {
+  rebuildPlaygroundTurns,
+  suppressedByGuardrail,
+  upsertPlaygroundSession,
+} from "./sessions";
 import { isValidPlaygroundThread, newPlaygroundThreadId } from "./thread";
 import { savePlaygroundTurnNote } from "./turn-notes";
 
@@ -374,10 +404,17 @@ export function applyToolMocks(
       name: tl.name,
       description: tl.description,
       schema: tl.schema,
+      // Which source built the tool stays the real one's: a turn review rule that names a pack
+      // tool reads it (`turnRuleExcusers`), as it would in production.
+      metadata: (tl as { metadata?: Record<string, unknown> }).metadata,
     });
     // A mocked source keeps whether the factual-grounding rewrite may call it, as it would in
     // production; the mock never makes a tool that writes read-only.
-    return isReadOnlyTool(tl) ? markReadOnly(mocked) : mocked;
+    const kept = isReadOnlyTool(tl) ? markReadOnly(mocked) : mocked;
+    // And whether an observation has to read its result before it can end.
+    if (isReadTool(tl)) markRead(kept);
+    // And whether it is recorded: the arguments the model hands a mock are as real as production's.
+    return isSensitiveTool(tl) ? markSensitiveTool(kept) : kept;
   });
 }
 
@@ -429,6 +466,8 @@ async function buildPlaygroundGraph(params: {
   // Same warn line the reactive turn leaves when a model call had to be retried. The caller passes
   // it because the FlowContext is the caller's.
   onModelRetry?: (info: ModelRetryInfo) => void;
+  // The same line the reactive turn leaves when a reply carrying JSON is held back.
+  onJsonHeldBack?: () => void;
   // The same two lines the two production entrypoints leave. The playground is where an operator
   // finds out what their agent does, so a fallback that silently answers here is a fallback they
   // conclude the wrong things from.
@@ -449,6 +488,8 @@ async function buildPlaygroundGraph(params: {
     dropped: number;
     tokens: number;
   }) => void;
+  // See BuildAgentGraphParams.onThreadRead.
+  onThreadRead?: (thread: readonly BaseMessage[]) => void;
   // This build is for a simulated FOLLOW-UP, whose config was widened with the silence channel. Only
   // that path may take the protocol tool back out when it turns out to be the whole toolset — on a
   // reactive turn an agent granted `skip_reply` and nothing else is the operator's own choice, and
@@ -460,9 +501,45 @@ async function buildPlaygroundGraph(params: {
   spokenNotice?: () => string | null;
   replyChoice?: ReplyChoice;
   // The factual-grounding review, built by the caller from the config it resolved.
-  reviewReply?: (turn: BaseMessage[], reply: string) => Promise<string | null>;
+  reviewReply?: (
+    turn: BaseMessage[],
+    reply: string,
+  ) => Promise<TurnReviewFeedback | null>;
   revisionPlan?: () => RevisionPlan | null;
   onReplyRevised?: (text: string) => void;
+  // The turn review, built by the caller from the config it resolved.
+  reviewCall?: (
+    turn: BaseMessage[],
+    call: { name: string; args: unknown; id?: string },
+    opts?: {
+      alongside?: { name: string; args: unknown }[];
+      // The call's place among the calls of its step, from 0.
+      index?: number;
+      // The calls of the step that may run, each with its place as written when known.
+      step?: readonly {
+        name: string;
+        args: unknown;
+        id?: string;
+        index?: number;
+      }[];
+      instructions?: string;
+      tools?: Readonly<Record<string, string>>;
+      readTools?: Readonly<Record<string, string>>;
+    },
+  ) => Promise<string | null>;
+  reviewTurnReply?: (
+    turn: BaseMessage[],
+    reply: string,
+    opts?: {
+      canRedo: boolean;
+      callable?: readonly string[];
+      instructions?: string;
+      tools?: Readonly<Record<string, string>>;
+      readTools?: Readonly<Record<string, string>>;
+    },
+  ) => Promise<TurnReviewFeedback | null>;
+  turnReviewHalted?: () => boolean;
+  reviewsCall?: (name: string, turn: BaseMessage[]) => boolean;
 }) {
   const { ctx, agentId, threadId, base } = params;
   const tenantId = ctx.tenantId as bigint;
@@ -475,7 +552,23 @@ async function buildPlaygroundGraph(params: {
       base,
       overrides: params.overrides,
     }));
-  const toolMocks = params.overrides?.toolMocks;
+  // An agent that monitors is built as its observation is (observe/job.ts), so the operator sees the
+  // turn end where the inbox ends it. The simulated follow-up is a turn no observer has.
+  const observing = loaded.monitoring && !params.silenceProtocol;
+  // A mock saved under a name the tool has since been renamed off keeps standing in for that tool:
+  // the browser keeps mocks by name, and a mock that stopped matching would let the real call out.
+  // Whether the old name is still answered is asked of this turn's toolset, once it is assembled.
+  const savedMocks = params.overrides?.toolMocks;
+  const mockTargets = savedMocks
+    ? await runScopedOn(base, ctx, async (db) => {
+        const ids = await loadToolIdentities(db, agentId, loaded);
+        return {
+          targets: await renamedMockTargets(db, savedMocks, ids.granted),
+          ids,
+        };
+      })
+    : null;
+  let toolMocks = savedMocks;
   // Which names are OURS in this turn's toolset rather than the operator's — the question every rule
   // below asks, and the one a name alone cannot answer.
   const protocol = inertToolsFor(loaded);
@@ -489,8 +582,20 @@ async function buildPlaygroundGraph(params: {
     mcp: params.deps?.mcp,
     flow: params.flow,
     makeModel: params.deps?.makeModel,
-    replaceTools: (assembled) => applyToolMocks(assembled, toolMocks, protocol),
-    replyChoice: params.replyChoice,
+    replaceTools: (assembled) => {
+      toolMocks =
+        savedMocks && mockTargets
+          ? mocksUnderCurrentNames(
+              savedMocks,
+              mockTargets.targets,
+              mockTargets.ids,
+              new Set(assembled.map((tl) => tl.name)),
+            )
+          : savedMocks;
+      return applyToolMocks(assembled, toolMocks, protocol);
+    },
+    replyChoice: observing ? undefined : params.replyChoice,
+    muted: observing,
     natives: PLAYGROUND_NATIVES,
     // NOTE: simulated, so the operator sees the agent choose a document, which is what they came to see.
     documents: "simulated",
@@ -523,15 +628,22 @@ async function buildPlaygroundGraph(params: {
   const graph = await buildModelAndGraph(loaded, tools, {
     makeModel: params.deps?.makeModel,
     checkpointer: params.deps?.checkpointer,
-    spokenNotice: params.spokenNotice,
+    noReplyChannel: observing,
+    spokenNotice: observing ? undefined : params.spokenNotice,
     onModelRetry: params.onModelRetry,
+    onJsonHeldBack: params.onJsonHeldBack,
     onModelFallback: params.onModelFallback,
     onModelFallbackFailed: params.onModelFallbackFailed,
     onModelFallbackUnavailable: params.onModelFallbackUnavailable,
     onHistoryTrim: params.onHistoryTrim,
+    onThreadRead: params.onThreadRead,
     reviewReply: params.reviewReply,
     revisionPlan: params.revisionPlan,
     onReplyRevised: params.onReplyRevised,
+    reviewCall: params.reviewCall,
+    reviewsCall: params.reviewsCall,
+    reviewTurnReply: params.reviewTurnReply,
+    turnReviewHalted: params.turnReviewHalted,
   });
   // Tag usage as playground so it never pollutes the real dashboard figures (the dashboard
   // defaults to source="inbox"). inboxId is null here (no mirror conversation).
@@ -553,6 +665,7 @@ export type PlaygroundToolCategory =
   | "http" // custom HTTP tool
   | "code" // operator-authored code tool (runs for real: the sandbox has no side effect)
   | "mcp" // MCP server tool
+  | "table" // data table lookup (runs for real: it only reads)
   | "integration" // toolpack integration
   | "external"; // unclassified external tool
 
@@ -596,7 +709,8 @@ export async function listPlaygroundTools(params: {
     // write and no FlowContext to write it to. Spelled out rather than omitted because the field is
     // required — the next caller has to answer the same question instead of inheriting a default.
     flow: undefined,
-    replyChoice: { textChosen: false },
+    replyChoice: loaded.monitoring ? undefined : { textChosen: false },
+    muted: loaded.monitoring,
     natives: PLAYGROUND_NATIVES,
     documents: "simulated",
   });
@@ -638,6 +752,10 @@ function toolClassifier(
   const code = new Set(
     loaded.codeToolDefs.map((d) => normalizeToolName(d.name)),
   );
+  // Runs for real: it only reads, and what it finds is what the operator is testing.
+  const table = new Set(
+    loaded.dataTableSelections.map((d) => dataTableQueryToolName(d.slug)),
+  );
   const mcp = new Set(loaded.mcpSelections.flatMap((s) => s.enabledTools));
   const integration = new Set(
     loaded.integrationSelections.flatMap((s) => s.enabledTools),
@@ -654,6 +772,7 @@ function toolClassifier(
     if (knowledge.has(name)) return { category: "knowledge", simulated: false };
     if (code.has(name)) return { category: "code", simulated: false };
     if (http.has(name)) return { category: "http", simulated: false };
+    if (table.has(name)) return { category: "table", simulated: false };
     if (mcp.has(name)) return { category: "mcp", simulated: false };
     if (integration.has(name))
       return { category: "integration", simulated: false };
@@ -753,6 +872,7 @@ export async function estimateCallFloor(params: {
         ignoreDisabled: true,
         chatModelUnused: true,
         skipExperiment: true,
+        mode,
         ...(params.settings
           ? { overrides: { settings: params.settings } }
           : {}),
@@ -765,7 +885,7 @@ export async function estimateCallFloor(params: {
   if (!loaded)
     throw new NotFoundError("agent not found", "errors.agentNotFound");
   // An LLM observer is offered what an observation offers (observe/job.ts): a muted client and no
-  // `reply_as_text`, since it never speaks. Its playground turn is not what it sends in production.
+  // `reply_as_text`, since it never speaks.
   const observing = isMonitoring(mode);
   const tools = await buildPlaygroundToolset(loaded, {
     ctx: params.ctx,
@@ -788,9 +908,16 @@ export async function estimateCallFloor(params: {
   });
   const classify = toolClassifier(loaded);
   // The operator's display names, read once: the loaded definitions carry only the model-facing name.
-  const labelOf = new Map<string, string>(
-    loaded.documentSelections.map((d) => [documentToolName(d.slug), d.name]),
-  );
+  const labelOf = new Map<string, string>([
+    ...loaded.documentSelections.map((d): [string, string] => [
+      documentToolName(d.slug),
+      d.name,
+    ]),
+    ...loaded.dataTableSelections.map((d): [string, string] => [
+      dataTableQueryToolName(d.slug),
+      d.name,
+    ]),
+  ]);
   const httpNames = loaded.httpToolDefs.map((d) => d.name);
   const codeNames = loaded.codeToolDefs.map((d) => d.name);
   if (httpNames.length || codeNames.length) {
@@ -903,7 +1030,11 @@ export async function runPlaygroundTurn(
     { ...params, threadId, turnId: () => turnId },
     () =>
       sumTurnUsage(threadId, () =>
-        runPlaygroundTurnOnce({ ...params, threadId, turnId }),
+        // The turn, its speech rewrite included, runs inside a sensitive scope that asks the turn's
+        // TurnValueLog once one exists (src/lib/sensitive-scope.ts).
+        withLateSensitiveScope((bindSensitive) =>
+          runPlaygroundTurnOnce({ ...params, threadId, turnId }, bindSensitive),
+        ),
       ),
   );
   return { ...result, usage, timing };
@@ -911,6 +1042,7 @@ export async function runPlaygroundTurn(
 
 async function runPlaygroundTurnOnce(
   params: PlaygroundTurnParams,
+  bindSensitive: (sensitive: () => boolean) => void,
 ): Promise<Omit<PlaygroundTurnResult, "usage" | "timing">> {
   const { ctx, agentId, message } = params;
   const tenantId = ctx.tenantId as bigint;
@@ -975,6 +1107,8 @@ async function runPlaygroundTurnOnce(
         reference: loadedConfig.groundingReference,
         flow,
         logValues: loadedConfig.logToolValues,
+        sensitiveTools: sensitiveToolNamesOf(loadedConfig),
+        sensitiveRead: () => turnValues.sensitive(),
         announce: (r) => {
           gTrace.push(traceGuardrail(r));
         },
@@ -984,6 +1118,31 @@ async function runPlaygroundTurnOnce(
         },
         makeModel: params.deps?.makeModel,
         langfuseCfg: loadedConfig.langfuseCfg,
+      })
+    : null;
+  // The tools of the turn review's closed list this toolset built from the source the list means,
+  // filled once the graph's tools are built below.
+  const turnRuleExcuserNames = new Set<string>();
+  // The same turn review the inbox runs, with its rows in the trace like grounding's.
+  const turnReview = screensThisTurn(params)
+    ? buildTurnReviewGate({
+        cfg: loadedConfig.guardrails,
+        reviewer: loadedConfig.turnReviewer,
+        systemPrompt: loadedConfig.systemPrompt,
+        flow,
+        logValues: loadedConfig.logToolValues,
+        sensitiveTools: sensitiveToolNamesOf(loadedConfig),
+        sensitiveRead: () => turnValues.sensitive(),
+        announce: (r) => {
+          gTrace.push(traceGuardrail(r));
+        },
+        clock: {
+          now: loadedConfig.promptOpts.now,
+          timezone: loadedConfig.timezone,
+        },
+        makeModel: params.deps?.makeModel,
+        langfuseCfg: loadedConfig.langfuseCfg,
+        excusers: turnRuleExcuserNames,
       })
     : null;
   const { graph, callbacks, loaded, tools, traceLabels } =
@@ -997,9 +1156,19 @@ async function runPlaygroundTurnOnce(
       turnId,
       flow,
       loaded: loadedConfig,
-      reviewReply: grounding?.review,
+      // Skipped once the turn review decided the output, as in the inbox: its fallback wins.
+      reviewReply: grounding
+        ? (turn, reply) =>
+            turnReview?.pending()
+              ? Promise.resolve(null)
+              : grounding.review(turn, reply)
+        : undefined,
       revisionPlan: grounding?.revisionPlan,
       onReplyRevised: grounding?.revised,
+      reviewCall: turnReview?.reviewCall,
+      reviewsCall: turnReview?.reviewsCall,
+      reviewTurnReply: turnReview?.reviewReply,
+      turnReviewHalted: turnReview?.halted,
       spokenNotice: () =>
         spokenNoticeFor(
           loadedConfig.ttsConfig,
@@ -1015,6 +1184,7 @@ async function runPlaygroundTurnOnce(
           model,
           detail: { retriedEmptyResponse: attempt },
         }),
+      onJsonHeldBack: () => emitJsonHeldBack(flow),
       onModelFallback: (info) => {
         fallbackAnswered = true;
         answeredBy = { provider: info.provider, model: info.model };
@@ -1039,6 +1209,7 @@ async function runPlaygroundTurnOnce(
           model,
           detail: { fallbackUnavailable: reason },
         }),
+      onThreadRead: (thread) => turnValues.read(thread),
       onHistoryTrim: ({ kept, dropped, tokens }) =>
         emitFlowEvent(flow, {
           stage: "generate",
@@ -1051,6 +1222,7 @@ async function runPlaygroundTurnOnce(
           },
         }),
     });
+  for (const name of turnRuleExcusers(tools)) turnRuleExcuserNames.add(name);
   // NOTE: assigned rather than passed at construction: the debug mode is an agent setting, read by
   // `buildPlaygroundGraph` just now, and every callback above only fires during `graph.invoke`.
   flow.fullDetail = loaded.fullDetail;
@@ -1075,6 +1247,12 @@ async function runPlaygroundTurnOnce(
       : undefined;
 
   const gTrace: TraceGuardrail[] = [];
+  // Whether text this turn wrote may be logged with its values (sensitive.ts, TurnValueLog).
+  const turnValues = new TurnValueLog(
+    loaded.logToolValues,
+    sensitiveToolNames(tools),
+  );
+  bindSensitive(turnValues.sensitive);
   const screen = screensThisTurn(params)
     ? buildGuardrailGate({
         cfg: loaded.guardrails,
@@ -1085,7 +1263,9 @@ async function runPlaygroundTurnOnce(
         },
         flow,
         systemPrompt: loaded.systemPrompt,
-        logValues: loaded.logToolValues,
+        logValues: turnValues.logged,
+        sensitiveRead: turnValues.sensitive,
+        sensitiveTools: sensitiveToolNames(tools),
         customerMessage: text,
         inputContext: async () => {
           const st = await graph.getState({
@@ -1157,7 +1337,9 @@ async function runPlaygroundTurnOnce(
   const toolLogger = new ToolFlowLogger(flow, {
     logValues: loaded.logToolValues,
     tools,
+    onModelInput: (m) => turnValues.heard(m),
   });
+  turnValues.calledBy(() => toolLogger.calledTools());
   try {
     result = await withFlowStage(
       flow,
@@ -1166,6 +1348,8 @@ async function runPlaygroundTurnOnce(
         provider: loaded.mc.provider,
         model: loaded.mc.model,
         labelsOf: () => answeredBy,
+        // A model call that read a sensitive tool's result can fail quoting it back.
+        errorTextAllowed: () => !turnValues.sensitive(),
       },
       () =>
         graph.invoke(
@@ -1189,12 +1373,14 @@ async function runPlaygroundTurnOnce(
   // Same sentinel rule as the inbox's reactive path, so a reproduced silence token is not rendered.
   const draftedTurn = customerFacingReply(lastAssistantText(result.messages));
   const raw = draftedTurn.text;
+  turnValues.read(result.messages);
   const hiddenNotes = hiddenNotesThisTurn(result.messages as BaseMessage[]);
   if (hiddenNotes.length > 0)
     emitFlowEvent(flow, {
       stage: "generate",
       status: "ok",
-      detail: hiddenNotesDetail(hiddenNotes, loaded.logToolValues),
+      // A note beside a sensitive call can repeat its arguments, or quote its result.
+      detail: hiddenNotesDetail(hiddenNotes, turnValues.logged()),
     });
   // NOTE: the token must not stay in the THREAD either: the session is multi-turn on one thread and
   // the next turn would imitate it (runtime.ts rolls back the same way). Inline, since the playground
@@ -1232,7 +1418,8 @@ async function runPlaygroundTurnOnce(
   }
   // A grounding decision stands even with no text: a revise that came back empty is what sets it.
   // Hand-overs are simulated here, so there is no transfer for it to yield to.
-  const groundingTrip = grounding?.pending() ?? null;
+  // The turn review's fallback stands ahead of grounding's, as in the inbox.
+  const groundingTrip = turnReview?.pending() ?? grounding?.pending() ?? null;
   const outGuard: GuardrailDecision = groundingTrip
     ? groundingTrip
     : raw
@@ -1254,7 +1441,7 @@ async function runPlaygroundTurnOnce(
         },
         secret: loaded.guardrailsExternalSecret,
         secretMissing: loaded.guardrailsExternalSecretMissing,
-        logValues: loaded.logToolValues,
+        logValues: turnValues.logged,
         flow,
         announce: (r) => {
           gTrace.push(traceGuardrail(r));
@@ -1286,8 +1473,11 @@ async function runPlaygroundTurnOnce(
     });
   const trace: TraceEntry[] = [
     ...gTrace.slice(0, beforeGraph),
-    ...buildPlaygroundTrace(result.messages, traceLabels),
-    ...gTrace.slice(beforeGraph),
+    // A call's verdict beside the call it judged, the rest after the graph's entries.
+    ...withCallVerdicts(
+      buildPlaygroundTrace(result.messages, traceLabels),
+      gTrace.slice(beforeGraph),
+    ),
   ];
   await upsertPlaygroundSession(
     base,
@@ -1417,7 +1607,7 @@ async function runPlaygroundTurnOnce(
     threadId,
     trace,
     sources: collectTraceSources(trace),
-    suppressed: raw.length > 0 && reply.length === 0,
+    suppressed: suppressedByGuardrail({ guardrails: gTrace, reply }),
     ...(userMediaId ? { userMediaId } : {}),
     ...(ttsMediaId ? { ttsMediaId } : {}),
   };
@@ -1473,7 +1663,13 @@ export async function runPlaygroundFollowup(
     { ...params, threadId, turnId: () => turnId },
     () =>
       sumTurnUsage(threadId, () =>
-        runPlaygroundFollowupOnce({ ...params, threadId }, turnId),
+        withLateSensitiveScope((bindSensitive) =>
+          runPlaygroundFollowupOnce(
+            { ...params, threadId },
+            turnId,
+            bindSensitive,
+          ),
+        ),
       ),
   );
   return { ...result, usage, timing };
@@ -1482,6 +1678,7 @@ export async function runPlaygroundFollowup(
 async function runPlaygroundFollowupOnce(
   params: PlaygroundFollowupParams,
   turnId: string,
+  bindSensitive: (sensitive: () => boolean) => void,
 ): Promise<Omit<PlaygroundFollowupResult, "usage" | "timing">> {
   const { ctx, agentId } = params;
   const tenantId = ctx.tenantId as bigint;
@@ -1566,6 +1763,7 @@ async function runPlaygroundFollowupOnce(
           model,
           detail: { retriedEmptyResponse: attempt },
         }),
+      onJsonHeldBack: () => emitJsonHeldBack(flow),
       onModelFallback: (info) =>
         emitFallbackAnswered(flow, "generate", loadedConfig.mc.provider, info),
       // ATTRIBUTION, NOT A SECOND ALARM, which is why this one line is `info` while the failure it
@@ -1587,6 +1785,7 @@ async function runPlaygroundFollowupOnce(
           model,
           detail: { fallbackUnavailable: reason },
         }),
+      onThreadRead: (thread) => followupValues.read(thread),
       onHistoryTrim: ({ kept, dropped, tokens }) =>
         emitFlowEvent(flow, {
           stage: "generate",
@@ -1621,7 +1820,15 @@ async function runPlaygroundFollowupOnce(
   const nudgeToolLogger = new ToolFlowLogger(flow, {
     logValues: loaded.logToolValues,
     tools,
+    onModelInput: (m) => followupValues.heard(m),
   });
+  // Whether text this turn wrote may be logged with its values (sensitive.ts, TurnValueLog).
+  const followupValues = new TurnValueLog(
+    loaded.logToolValues,
+    sensitiveToolNames(tools),
+  );
+  followupValues.calledBy(() => nudgeToolLogger.calledTools());
+  bindSensitive(followupValues.sensitive);
   try {
     result = await graph.invoke(
       // HUMAN turn, not SystemMessage: the agent node prepends the only system prompt; a second
@@ -1659,6 +1866,7 @@ async function runPlaygroundFollowupOnce(
   }
   // Same silence contract as production (runAgentNudge): the skip sentinel / narrated-emptiness is
   // "stayed silent", and a stray sentinel is stripped so it never shows in the simulated reply.
+  followupValues.read(result.messages);
   const draftedNudge = proactiveReply(lastAssistantText(result.messages));
   const drafted = draftedNudge.text;
   // NOTE: production's `takeBackUndeliveredSilence`, inline: a silent follow-up that WROTE something
@@ -1702,7 +1910,8 @@ async function runPlaygroundFollowupOnce(
         },
         flow,
         systemPrompt: loaded.systemPrompt,
-        logValues: loaded.logToolValues,
+        logValues: followupValues.logged,
+        sensitiveRead: followupValues.sensitive,
         makeModel: params.deps?.makeModel,
         langfuseCfg: loaded.langfuseCfg,
         proactive: true,

@@ -1,6 +1,13 @@
 import { Elysia, t } from "elysia";
 import { createInvite } from "@/api/features/invitations/invitation.service";
-import { doc, errors } from "@/api/lib/openapi";
+import {
+  binaryResponse,
+  doc,
+  errors,
+  NO_TENANT_SELECTOR,
+  successResponses,
+  TENANT_IN_PATH,
+} from "@/api/lib/openapi";
 import {
   badQueryParam,
   parseQueryCount,
@@ -15,8 +22,9 @@ import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import {
   dashboardFilterQuery,
   GRAIN_NOTE,
-  METRICS_NOTE,
+  METRICS_TIMEOUT,
   parseDashboardFilter,
+  WINDOW_TIMEOUT,
 } from "@/api/v1/dashboard.controller";
 import config from "@/config";
 import { requireDbId } from "@/lib/db-id";
@@ -64,6 +72,7 @@ import { getTenant, listTenants, type TenantUpdate } from "./tenants.service";
 // translate('errors.agentNotDecisionsObserver', 'Only an agent that observes with questions and rules can be tested on a conversation.')
 // translate('errors.reengageNoAgent', 'No agent is bound to the inbox of this conversation.')
 // translate('errors.returnNoResponder', 'No responder is bound to the inbox of this conversation.')
+// translate('errors.agentStillOn', 'This agent is on, so its conversations are its own to answer.')
 // translate('errors.returnAgentOff', 'The responder of this inbox is switched off.')
 // translate('errors.returnAgentObserves', 'The responder of this inbox observes; it does not answer.')
 // translate('errors.returnAgentNoBot', 'The responder of this inbox has no bot on this Chatwoot; reconnect the instance.')
@@ -137,6 +146,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
         "Returns the identity of the instance serving this request.",
       ),
       tags: ["Tenants"],
+      ...NO_TENANT_SELECTOR,
     },
     response: errors(401),
   })
@@ -176,6 +186,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       requireAuth: true,
       detail: {
         ...doc("Get tenant", "Returns a single tenant by id."),
+        ...TENANT_IN_PATH,
         tags: ["Tenants"],
       },
       response: errors(400, 401, 404),
@@ -209,6 +220,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       }),
       detail: {
         ...doc("Update tenant", "Updates a tenant's mutable fields by id."),
+        ...TENANT_IN_PATH,
         tags: ["Tenants"],
       },
       response: errors(400, 401, 403, 404, 422),
@@ -260,6 +272,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
           "Permanently delete a tenant and all its data (cascade). SUPER_ADMIN only; requires re-typing the tenant name and, for a session, the current password (a Bearer API key needs no password).",
         ),
         tags: ["Tenants"],
+        ...NO_TENANT_SELECTOR,
       },
       response: errors(400, 401, 403, 404, 422),
     },
@@ -322,6 +335,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
           "Provisions a new tenant and, when adminEmail is given, issues the first TENANT_ADMIN invite and returns its accept link.",
         ),
         tags: ["Tenants"],
+        ...NO_TENANT_SELECTOR,
       },
       response: errors(400, 401, 403, 409, 422),
     },
@@ -462,6 +476,7 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
           "Resolves a Chatwoot conversation (account, display id, optional inbox) to this platform's conversation id and its tenant, among the tenants the caller can open. Empty when none of them has it; more than one entry only when the account id is ambiguous and no inbox was given.",
         ),
         tags: ["Conversations"],
+        ...NO_TENANT_SELECTOR,
       },
       response: errors(400, 401, 404, 422),
     },
@@ -627,6 +642,12 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
           "Stream conversation media",
           "Proxies a conversation attachment (voice note, image, or file) from the tenant's Chatwoot through our origin for CSP-clean in-app playback.",
         ),
+        ...successResponses({
+          200: binaryResponse(
+            "The attachment's bytes, in the content type Chatwoot serves it with.",
+            ["*/*"],
+          ),
+        }),
         tags: ["Conversations"],
       },
       response: errors(400, 401, 404, 422),
@@ -760,11 +781,21 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       detail: {
         ...doc(
           "Test a decisions agent on a conversation",
-          "Runs the agent's SAVED questions and rules once on this conversation, as a tick would (the same evidence, its classifier and key), and returns the result in the shape the conversation page draws a tick with: answers, the rules that would fire with their action (`outcome: decided`), the ones held back by their trigger, and the near misses. Nothing is executed and nothing is written to the conversation or the trigger state. One paid classification call, recorded and gated as the playground (429 past its spend ceiling). A tick that cannot run says why (`outcome: failed` or `skipped`) instead of answers. Requires TENANT_ADMIN or above.",
+          "Runs the agent's saved questions and rules on this conversation as a tick would, with one paid classification call. It returns the answers, the rules that would fire (`outcome: decided`), those held back and near misses, or why it did not run (`outcome: failed` or `skipped`). No rule action runs, and the conversation and trigger state stay untouched.",
         ),
         tags: ["Conversations"],
       },
-      response: errors(400, 401, 403, 404, 422, 429),
+      response: errors(
+        400,
+        401,
+        [403, "The caller is below TENANT_ADMIN."],
+        404,
+        422,
+        [
+          429,
+          "The playground's spend ceiling is reached, so the classification call is not made, or the caller's global rate limit is spent.",
+        ],
+      ),
     },
   )
   .post(
@@ -838,13 +869,10 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       query: t.Object(dashboardFilterQuery),
       requireAuth: true,
       detail: {
-        ...doc(
-          "Dashboard KPIs",
-          `Returns the headline dashboard KPIs since an optional start time. ${METRICS_NOTE}`,
-        ),
+        ...doc("Dashboard KPIs", "Returns the headline dashboard KPIs."),
         tags: ["Dashboard"],
       },
-      response: errors(400, 401, 404, 422),
+      response: errors(400, 401, 404, 422, METRICS_TIMEOUT),
     },
   )
   .get(
@@ -862,11 +890,11 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       detail: {
         ...doc(
           "Metrics timeseries",
-          `Returns the LLM usage per local day, week or month since an optional start time, scoped by usage source. ${GRAIN_NOTE}`,
+          `Returns the LLM usage as a series, scoped by usage source. ${GRAIN_NOTE}`,
         ),
         tags: ["Dashboard"],
       },
-      response: errors(400, 401, 404, 422),
+      response: errors(400, 401, 404, 422, METRICS_TIMEOUT),
     },
   )
   .get(
@@ -883,10 +911,10 @@ export const v1Controller = new Elysia({ prefix: "/v1" })
       detail: {
         ...doc(
           "Cost metrics",
-          `Returns the tenant's LLM cost from its own usage ledger since an optional start time: total, per local day, week or month, per model, the calls no price covered, and the Langfuse link when configured. ${GRAIN_NOTE} ${METRICS_NOTE}`,
+          `Returns the tenant's LLM cost: total, series, per model, unpriced calls and the Langfuse link when configured. ${GRAIN_NOTE}`,
         ),
         tags: ["Dashboard"],
       },
-      response: errors(400, 401, 404, 422),
+      response: errors(400, 401, 404, 422, WINDOW_TIMEOUT),
     },
   );
