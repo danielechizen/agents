@@ -89,6 +89,7 @@ enum SchedulerJobKind {
   OCCURRENCE_SWEEP
   DASHBOARD_LOG_FACTS_BACKFILL
   LEDGER_SUMS
+  HELD_CONVERSATIONS
 }
 
 enum SchedulerJobStatus {
@@ -118,6 +119,7 @@ enum AgentToolSource {
   INTEGRATION
   DOCUMENT
   CODE
+  DATA_TABLE
 }
 
 // ──────────────────────────────────────────────────────── identity ──
@@ -213,9 +215,13 @@ model Tenant {
   conversationFirstResponseDays ConversationFirstResponseDay[]
   conversationSumMarks          ConversationSumMark[]
   fullDetailContents            FullDetailContent[]
+  toolRenames                   ToolRename[]
+  bootFixes                     TenantBootFix[]
   fullDetailRefs                FullDetailRef[]
   dashboards                    Dashboard[]
   dashboardPanels               DashboardPanel[]
+  dataTables                    DataTable[]
+  dataTableRows                 DataTableRow[]
   dashboardDataSources          DashboardDataSource[]
   conversationReadings          ConversationReading[]
   occurrenceConversationReads   OccurrenceConversationRead[]
@@ -232,6 +238,9 @@ model Tenant {
   occurrenceCanonicals          OccurrenceCanonical[]
   occurrenceAlias               OccurrenceAlias[]
   occurrenceSweepCursors        OccurrenceSweepCursor[]
+  proactiveDefinitions          ProactiveMessageDefinition[]
+  proactiveDispatches           ProactiveDispatch[]
+  proactiveTaps                 ProactiveTap[]
   occurrenceFlagEpisodes        OccurrenceFlagEpisode[]
 
   @@map("tenants")
@@ -483,6 +492,10 @@ model ChatwootInstance {
   // finished. The next pass reads from here (minus a margin), so an outage of any length is read on
   // the way back. Null until the first pass, which then reads one recovery ceiling back.
   reconciledUntil  DateTime? @map("reconciled_until")
+  // The Agent Bots of agents deleted since, and the ones deleted in Chatwoot and made again, still named in Chatwoot as the holder of conversations. Their
+  // `ChatwootAgentBot` row is gone or names the new bot, and without this a conversation one of them holds reads
+  // as another vendor's bot, which nobody of ours may touch (src/modules/conversations/held.ts).
+  retiredBotIds    Int[]     @default([]) @map("retired_bot_ids")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -694,6 +707,12 @@ model ChatwootWebhookDelivery {
   // way: "nothing here says this pass was memory-only", and the reader falls back to the event and
   // the role, which is what every delivery had before this column.
   owesMemoryOnly             Boolean?              @map("owes_memory_only")
+  // WHEN A SEND THAT MAY HAVE ANSWERED THIS MESSAGE COULD NOT BE CONFIRMED (issue #1933): Chatwoot
+  // refused it and the read that would reconcile it failed. Set in the same statement that decides
+  // the row and read in the WHERE of every write that acts on it, so a replay, a hand-over or a
+  // deliberate silence cannot take it off the loss list as if nobody had been answered. Null on every
+  // row no doubt touched.
+  sendUnconfirmedAt          DateTime?             @map("send_unconfirmed_at")
   // HOW WIDE THE SETTLEMENT OF THAT PASS WOULD HAVE BEEN (issue #725, review round 2). The column
   // above is not enough on its own, and the gap is the same one it was added to close: the scope is
   // DERIVED from who held the conversation at the moment of the stand-down — scoped to this delivery
@@ -824,11 +843,12 @@ model Inbox {
   createdAt           DateTime  @default(now()) @map("created_at")
   updatedAt           DateTime  @updatedAt @map("updated_at")
 
-  tenant                 Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  instance               ChatwootInstance        @relation(fields: [chatwootInstanceId], references: [id], onDelete: Cascade)
+  tenant                 Tenant                       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  instance               ChatwootInstance             @relation(fields: [chatwootInstanceId], references: [id], onDelete: Cascade)
   conversations          Conversation[]
   observers              InboxObserver[]
   occurrenceSweepCursors OccurrenceSweepCursor[]
+  proactiveDefinitions   ProactiveMessageDefinition[]
 
   @@unique([tenantId, chatwootInstanceId, chatwootInboxId])
   @@map("inboxes")
@@ -1183,6 +1203,12 @@ model Conversation {
   // key (`GREATEST(last_inbound_at, last_replied_at)`): a follow-up step that moved it would open a
   // new episode and restart its own ladder. NULL on rows that predate it.
   lastProactiveAt                 DateTime? @map("last_proactive_at")
+  // When our side last moved the follow-up's silence without a reply of the bot (issue #2028): the
+  // conversation coming into the bot's hands (status `pending` with no person assigned, written by the
+  // trigger `conversations_silence_reset_on_bot_hold`, whoever made the move) or a person's public
+  // reply to the customer (the webhook). It moves the start of a silence that already exists and never
+  // opens one: a conversation nobody spoke in stays unchased. NULL on rows that predate it.
+  silenceResetAt                  DateTime? @map("silence_reset_at")
   // When the per-agent turn limit last handed this conversation to a person
   // (src/modules/turn-limit). The window counts only deliveries after it, so a conversation handed
   // back to the bot starts from zero instead of tripping again on its first reply. NULL = never.
@@ -1203,6 +1229,17 @@ model Conversation {
   // (src/modules/conversations/failure-note.ts), so a message mirrored after its last ask makes the
   // claim lose. NULL = none mirrored since the column existed.
   lastInboundMessageId            Int?      @map("last_inbound_message_id")
+  // The three facts the pass over a held conversation reads (src/modules/conversations/held-job.ts).
+  // The customer message a turn settled, that one and no other. Only a silence the agent chose
+  // (`skip_reply`) writes it: a reply that was sent is read in Chatwoot.
+  settledMessageId                Int?      @map("settled_message_id")
+  // The customer message the conversation was last opened for the team on, so the same one never opens it,
+  // or leaves a note, twice.
+  openedForTeamMessageId          Int?      @map("opened_for_team_message_id")
+  // Around a change of agent, a turn stopped or failed after a tool had written outside, or after the
+  // customer was told to wait: the team is owed it, and no agent may answer the message again. Cleared
+  // when it is opened, or is no longer a bot's.
+  cutAfterAction                  Boolean   @default(false) @map("cut_after_action")
   // A row the occurrences sweep inserted for an inbox no agent receives (src/modules/occurrences/sweep.ts):
   // written once, with the inbox, and never touched by the sweep again. The conversation list and the
   // dashboards count what the agents received and leave it out; the first webhook that mirrors the
@@ -1594,6 +1631,9 @@ model AttendanceSummary {
   summary            String
   // How many raw messages this row replaced, for the turn trail. Never any of their text.
   messageCount       Int       @map("message_count")
+  // The stretch it summarizes held a sensitive tool's call or result, so the summary may repeat it:
+  // every memory head that renders this row carries the mark (docs/logs.md). Never set back to false.
+  sensitive          Boolean   @default(false)
   // When the attendance itself happened (the mirrored conversation's last event), NOT when the job
   // ran. Compaction can run months after the fact — the boundary trigger fires only when the contact
   // comes back — and dating the memory by the job would tell the model a returning customer's
@@ -1676,15 +1716,16 @@ model Agent {
   createdAt              DateTime  @default(now()) @map("created_at")
   updatedAt              DateTime  @updatedAt @map("updated_at")
 
-  tenant            Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  toolSelections    AgentToolSelection[]
-  chatwootBots      ChatwootAgentBot[]
-  contactAuthGrants ContactAuthGrant[]
-  observedInboxes   InboxObserver[]
-  detachedThreads   DetachedThread[]
-  clientApps        ClientApp[]
-  ruleStates        DecisionRuleState[]
-  ruleClaims        DecisionRuleClaim[]
+  tenant               Tenant                       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  toolSelections       AgentToolSelection[]
+  chatwootBots         ChatwootAgentBot[]
+  contactAuthGrants    ContactAuthGrant[]
+  observedInboxes      InboxObserver[]
+  detachedThreads      DetachedThread[]
+  clientApps           ClientApp[]
+  ruleStates           DecisionRuleState[]
+  ruleClaims           DecisionRuleClaim[]
+  proactiveDefinitions ProactiveMessageDefinition[]
 
   @@index([tenantId])
   @@map("agents")
@@ -2204,6 +2245,9 @@ model ToolDefinition {
   // because the operator writes the tool. This column is where it says the same thing instead
   // (issue #352). See src/modules/tool-definitions/appointment.ts for the reader.
   appointment                  Json?
+  // How the response says the call acted, for a turn review rule: { path?, equals? }, null when the
+  // tool says nothing (src/modules/tool-definitions/acted-when.ts).
+  actedWhen                    Json?    @map("acted_when")
   // The GENERIC integration instance this tool hands `{{conversation_ref}}` for (issue #818): the
   // handle the operator's own system later sends back to that instance's webhook to reach this
   // conversation. Required when a template uses the variable, refused at write otherwise; SET NULL
@@ -2218,6 +2262,11 @@ model ToolDefinition {
   // the `response_clipped` line is written at info instead of warn, so it stops paging alert
   // channels. Off by default; every other warning of the tool still alerts.
   silenceTruncationAlert       Boolean  @default(false) @map("silence_truncation_alert")
+  // This tool's arguments and result are never recorded: the flow log keeps the line
+  // (name, status, duration, size) without values whatever `observability.logToolValues` says, and the
+  // Langfuse spans that carry its call or result are sent redacted whatever `sendContent` says. The
+  // model still receives the result. See docs/logs.md, "Sensitive tools".
+  sensitive                    Boolean  @default(false)
   createdAt                    DateTime @default(now()) @map("created_at")
   updatedAt                    DateTime @updatedAt @map("updated_at")
 
@@ -2238,6 +2287,42 @@ model ToolDefinition {
 // (graph/tools/http.ts parseToolInputSchema). `code` is the body of `function (input, context)`,
 // run in the sandbox (graph/tools/code.ts). Invalid code is stored as written — the console and the
 // service WARN, never refuse — and fails at call time, as the operator's failure.
+// A custom tool's model-facing name moved (src/modules/tool-definitions/rename.ts): by the console,
+// or at boot when a native took the name. The import and the playground read it to find the tool a
+// bundle or a saved mock still names by the old name. `toolId` is the row's id in the table `kind`
+// names ("http" or "code"); the row's current name is read from there, not from `toName`.
+model ToolRename {
+  id        BigInt   @id @default(autoincrement())
+  tenantId  BigInt   @map("tenant_id")
+  kind      String
+  toolId    BigInt   @map("tool_id")
+  fromName  String   @map("from_name")
+  toName    String   @map("to_name")
+  // "console" or "upgrade".
+  reason    String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, fromName])
+  @@map("tool_renames")
+}
+
+// A data fix the boot applied to this tenant once (src/modules/tool-definitions/reserve-native-names.ts):
+// `native:<name>` for a native tool name its custom tools were moved off, `rule-state-keys:tool-id`
+// for the trigger state of its rules re-keyed by the custom tool's row. Written once per tenant and
+// fix, in the transaction that applies it.
+model TenantBootFix {
+  tenantId  BigInt   @map("tenant_id")
+  name      String
+  appliedAt DateTime @default(now()) @map("applied_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, name])
+  @@map("tenant_boot_fixes")
+}
+
 model CodeToolDefinition {
   id                     BigInt   @id @default(autoincrement())
   tenantId               BigInt   @map("tenant_id")
@@ -2249,6 +2334,8 @@ model CodeToolDefinition {
   enabled                Boolean  @default(true)
   // The same switch as ToolDefinition.silenceTruncationAlert, for a clip of what the body returns.
   silenceTruncationAlert Boolean  @default(false) @map("silence_truncation_alert")
+  // The same switch as ToolDefinition.sensitive.
+  sensitive              Boolean  @default(false)
   createdAt              DateTime @default(now()) @map("created_at")
   updatedAt              DateTime @updatedAt @map("updated_at")
 
@@ -2302,6 +2389,9 @@ model IntegrationInstance {
   inboundSecretRef    String?             @map("inbound_secret_ref")
   routeTokenHash      String?             @unique @map("route_token_hash")
   routeToken          String?             @map("route_token")
+  // For how many days the content of what it received is kept; null keeps it. See
+  // src/modules/webhooks/content-retention.ts.
+  contentRetentionDays Int?            @map("content_retention_days")
   createdAt           DateTime            @default(now()) @map("created_at")
   updatedAt           DateTime            @updatedAt @map("updated_at")
 
@@ -2310,6 +2400,7 @@ model IntegrationInstance {
   inboundDeliveries    InboundDelivery[]
   externalRefs         IntegrationExternalRef[]
   conversationRefTools ToolDefinition[]         @relation("ToolConversationRef")
+  proactiveDispatches  ProactiveDispatch[]
 
   @@unique([tenantId, catalogType, name])
   @@map("integration_instances")
@@ -2336,6 +2427,7 @@ model AgentToolSelection {
   integrationInstanceId BigInt?         @map("integration_instance_id")
   documentTemplateId    BigInt?         @map("document_template_id")
   codeToolDefinitionId  BigInt?         @map("code_tool_definition_id")
+  dataTableId           BigInt?         @map("data_table_id")
   knowledgeBaseIds      BigInt[]        @map("knowledge_base_ids")
   enabledTools          String[]        @map("enabled_tools")
   createdAt             DateTime        @default(now()) @map("created_at")
@@ -2348,6 +2440,7 @@ model AgentToolSelection {
   integrationInstance IntegrationInstance? @relation(fields: [integrationInstanceId], references: [id], onDelete: Cascade)
   documentTemplate    DocumentTemplate?    @relation(fields: [documentTemplateId], references: [id], onDelete: Cascade)
   codeToolDefinition  CodeToolDefinition?  @relation(fields: [codeToolDefinitionId], references: [id], onDelete: Cascade)
+  dataTable           DataTable?           @relation(fields: [tenantId, dataTableId], references: [tenantId, id], onDelete: Cascade)
 
   @@index([tenantId])
   @@index([agentId])
@@ -2391,12 +2484,134 @@ model InboundDelivery {
   /// stamp yet), and falls back to the receipt-based rule that shipped before it (issue #356).
   claimedAt             DateTime?             @map("claimed_at")
   processedAt           DateTime?             @map("processed_at")
+  /// When the content retention cleared `payload`; null while the row still has it.
+  contentClearedAt      DateTime?             @map("content_cleared_at")
 
   tenant              Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   integrationInstance IntegrationInstance @relation(fields: [integrationInstanceId], references: [id], onDelete: Cascade)
 
   @@unique([tenantId, integrationInstanceId, dedupeKey])
   @@map("inbound_deliveries")
+}
+
+// A proactive message an external system fires by phone (docs/proactive-messages.md): the operator
+// registers it on an agent, and the system names it by `key` in an event to a GENERIC receptor of the
+// same account. `key` is unique across the account, since the receptor belongs to the account and
+// routes by the key alone. `template` is the approved template and the data field that fills each of
+// its variables; NULL is a definition without one (sent only inside the 24h window, not built yet).
+// `options` holds one entry per template button with the behavior a tap runs. `inboxId` goes NULL
+// when the inbox leaves the mirror, and a dispatch then refuses instead of guessing another inbox.
+model ProactiveMessageDefinition {
+  id                BigInt   @id @default(autoincrement())
+  tenantId          BigInt   @map("tenant_id")
+  agentId           BigInt   @map("agent_id")
+  key               String
+  name              String
+  inboxId           BigInt?  @map("inbox_id")
+  description       String   @default("")
+  template          Json?
+  options           Json     @default("[]")
+  answerWindowHours Int      @default(168) @map("answer_window_hours")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  tenant     Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  agent      Agent               @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  inbox      Inbox?              @relation(fields: [inboxId], references: [id], onDelete: SetNull)
+  dispatches ProactiveDispatch[]
+
+  @@unique([tenantId, key])
+  @@index([agentId])
+  @@map("proactive_message_definitions")
+}
+
+// One event of a proactive message, keyed by the sender's `event_id` on the receptor that took it,
+// so a repeat finds this row and sends nothing. `status` is where the dispatch stands (`queued`,
+// `sending`, `sent`, `delivered`, `read`, `failed`, `refused`, `not_sent`) and `reason` why it stopped
+// there. The phone and the data live in the inbound delivery's payload, never here. `answerUntil` is
+// the end of the window in which a tap on its options still answers it, which the memory compaction
+// reads off the send record. `chatwootMessageId` ties a channel status back to this row.
+model ProactiveDispatch {
+  id                     BigInt    @id @default(autoincrement())
+  tenantId               BigInt    @map("tenant_id")
+  integrationInstanceId  BigInt    @map("integration_instance_id")
+  definitionId           BigInt?   @map("definition_id")
+  definitionKey          String    @map("definition_key")
+  eventId                String    @map("event_id")
+  inboundDeliveryId      BigInt?   @map("inbound_delivery_id")
+  status                 String
+  reason                 String?
+  chatwootInstanceId     BigInt?   @map("chatwoot_instance_id")
+  chatwootConversationId Int?      @map("chatwoot_conversation_id")
+  chatwootMessageId      Int?      @map("chatwoot_message_id")
+  conversationId         BigInt?   @map("conversation_id")
+  answerUntil            DateTime? @map("answer_until")
+  sentAt                 DateTime? @map("sent_at")
+  // The send's own name (`proactive:<dispatch id>:<uuid>`), written before the template goes to the
+  // channel and carried in the message's `content_attributes`: what the channel reports about the
+  // message, before or after its id is known, comes back under it.
+  sendId                 String?   @unique @map("send_id")
+  // The definition's `updatedAt` when the receptor accepted the event: the send goes out only on that
+  // same revision.
+  definitionRevision     DateTime? @map("definition_revision")
+  // The send record the agent's history owes, encrypted (encryptJson), written with the send's id
+  // before the template goes out, and cleared only by the ingestion that wrote it into the thread
+  // (`recordIngestedAt`). `recordArmedAt` is the last time its ingestion was queued.
+  recordSecret           String?   @map("record_secret")
+  recordArmedAt          DateTime? @map("record_armed_at")
+  recordIngestedAt       DateTime? @map("record_ingested_at")
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
+
+  tenant              Tenant                      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  integrationInstance IntegrationInstance         @relation(fields: [integrationInstanceId], references: [id], onDelete: Cascade)
+  definition          ProactiveMessageDefinition? @relation(fields: [definitionId], references: [id], onDelete: SetNull)
+  taps                ProactiveTap[]
+
+  @@unique([tenantId, integrationInstanceId, eventId])
+  @@index([definitionId, createdAt])
+  @@index([chatwootInstanceId, chatwootMessageId])
+  @@map("proactive_dispatches")
+}
+
+// A customer's tap on an option of a proactive message (docs/proactive-messages.md), one row per
+// tapped message, so a second delivery of the same message (Chatwoot sends one per bot route) finds
+// this row and does nothing. `runKey` (`<dispatch id>:<option index>`) is set only on the tap that runs
+// a fixed action, and its uniqueness is what lets each option of a dispatch run at most once: a second
+// tap on the same option cannot take the key and repeats the text the first one sent. `outcome` is
+// `running`, `succeeded`, `failed`, `repeated` or `agent`; `detail` says what the tool answered or why
+// it failed, and `replyText` is the text the customer received.
+model ProactiveTap {
+  id                 BigInt    @id @default(autoincrement())
+  tenantId           BigInt    @map("tenant_id")
+  dispatchId         BigInt    @map("dispatch_id")
+  chatwootInstanceId BigInt    @map("chatwoot_instance_id")
+  chatwootMessageId  Int       @map("chatwoot_message_id")
+  optionIndex        Int       @map("option_index")
+  optionText         String    @map("option_text")
+  behavior           String
+  runKey             String?   @unique @map("run_key")
+  outcome            String
+  toolName           String?   @map("tool_name")
+  detail             String?
+  // The text the customer got for this tap, null when none reached them (or, for a sensitive tool,
+  // when it came from a field of the tool's answer).
+  replyText          String?   @map("reply_text")
+  // The text a later tap on the same option resends, kept whether or not this tap's own send got
+  // through. A sensitive tool's answer field is never kept here: then the fixed success text is.
+  answerText         String?   @map("answer_text")
+  // The tool's `sensitive` switch at the run: the console and the API leave out `detail` and
+  // `replyText` of such a tap, and a later tap's record carries the sensitive mark.
+  sensitive          Boolean   @default(false)
+  createdAt          DateTime  @default(now()) @map("created_at")
+  finishedAt         DateTime? @map("finished_at")
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  dispatch ProactiveDispatch @relation(fields: [dispatchId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, chatwootInstanceId, chatwootMessageId])
+  @@index([dispatchId, createdAt])
+  @@map("proactive_taps")
 }
 
 model ConversionEvent {
@@ -2423,7 +2638,22 @@ model WebhookSubscription {
   url       String
   secretRef String?  @map("secret_ref")
   events    String[]
+  // Extra request headers sent on every delivery, [{ name, value } | { name, secretRef }]. A secret
+  // one is a `vault:<id>` reference, read at send time. See src/modules/webhooks/outbound/headers.ts.
+  headers   Json     @default("[]")
   enabled   Boolean  @default(true)
+  // When the retries of a delivery end, whichever comes first: this many attempts, or this long since
+  // the first one.
+  maxAttempts        Int       @default(8) @map("max_attempts")
+  retryWindowMinutes Int       @default(60) @map("retry_window_minutes")
+  // Consecutive 401/403 answers, and until when they paused the subscription. `authEpoch` moves on
+  // every resume. See src/modules/webhooks/outbound/pause.ts.
+  authRefusals       Int       @default(0) @map("auth_refusals")
+  authEpoch          Int       @default(0) @map("auth_epoch")
+  pausedUntil        DateTime? @map("paused_until")
+  // For how many days the payload of a finished delivery is kept; null keeps it. See
+  // src/modules/webhooks/content-retention.ts.
+  contentRetentionDays Int?     @map("content_retention_days")
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
@@ -2443,6 +2673,8 @@ model OutboundWebhookDelivery {
   status         WebhookDeliveryStatus @default(PENDING)
   attempts       Int                   @default(0)
   nextAttemptAt  DateTime?             @map("next_attempt_at")
+  // When the first request of the current run went out; a requeue clears it.
+  firstAttemptAt DateTime?             @map("first_attempt_at")
   deliveredAt    DateTime?             @map("delivered_at")
   lastError      String?               @map("last_error")
   // Set when the delivery went out UNSIGNED although a secret was configured (issue #724): a
@@ -2453,6 +2685,8 @@ model OutboundWebhookDelivery {
   // configured. Marking the second would put a warning on every unsigned-by-design subscription,
   // which is the most expensive noise available -- an operator who learns to skip the mark.
   unsignedReason String?               @map("unsigned_reason")
+  // When the content retention cleared `payload`; such a delivery can no longer be requeued.
+  contentClearedAt DateTime?           @map("content_cleared_at")
   createdAt      DateTime              @default(now()) @map("created_at")
   updatedAt      DateTime              @updatedAt @map("updated_at")
 
@@ -2627,6 +2861,55 @@ model DocumentTemplate {
   @@unique([tenantId, slug])
   @@unique([tenantId, name])
   @@map("document_templates")
+}
+
+// Rows an operator defines (a price list, delivery fees, opening stock) that an agent can look up
+// exactly. `columns` is validated by modules/data-tables/columns.ts; a row's `data` is keyed by the
+// column's fixed id, so renaming a column touches no row.
+model DataTable {
+  id            BigInt   @id @default(autoincrement())
+  tenantId      BigInt   @map("tenant_id")
+  name          String
+  // Fixed at creation: it is what the agent's tool is named after, and prompts and rules cite it.
+  slug          String
+  description   String?
+  columns       Json     @default("[]")
+  enabled       Boolean  @default(true)
+  // What the agent reads from this table is never logged nor sent to Langfuse.
+  sensitive     Boolean  @default(false)
+  // Moves when the columns move; a save of the columns names the version it was drawn from.
+  schemaVersion Int      @default(1) @map("schema_version")
+  // Moves on any change to the columns or the rows.
+  revision      Int      @default(1)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  rows   DataTableRow[]
+  grants AgentToolSelection[]
+
+  @@unique([tenantId, name])
+  @@unique([tenantId, slug])
+  @@unique([tenantId, id])
+  @@map("data_tables")
+}
+
+model DataTableRow {
+  id          BigInt   @id @default(autoincrement())
+  tenantId    BigInt   @map("tenant_id")
+  dataTableId BigInt   @map("data_table_id")
+  data        Json     @default("{}")
+  // The text cells of `data` folded (no case, no accents), what a lookup compares with.
+  search      Json     @default("{}")
+  version     Int      @default(1)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  table  DataTable @relation(fields: [tenantId, dataTableId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, dataTableId, id])
+  @@map("data_table_rows")
 }
 
 // One rendered document. `snapshot` freezes the blocks, style, company profile and values AS
@@ -3047,21 +3330,23 @@ model FullDetailRef {
 // encryptJson blob (a Discord URL embeds a token) — never stored or returned in the clear.
 // An alert channel of the INSTANCE (docs/logs.md, instance alerts): no tenant, fleet-only RLS.
 model InstanceAlertChannel {
-  id        BigInt   @id @default(autoincrement())
-  name      String
+  id         BigInt   @id @default(autoincrement())
+  name       String
   // discord|webhook, the same types as a tenant channel.
-  type      String
+  type       String
   // encryptJson blob, masked in every DTO, decrypted only at delivery.
   // Null for a channel created over MCP and still waiting for its URL in the console (fillAt).
-  url       String?
-  enabled   Boolean  @default(true)
-  // Signal allowlist; empty = all signals.
-  signals   String[] @default([])
+  url        String?
+  enabled    Boolean  @default(true)
+  // What the channel alerts on: a signal is taken when its category (src/modules/instance-health/categories.ts)
+  // is in `categories` or its key is in `signals`. Both empty = all signals.
+  categories String[] @default([])
+  signals    String[] @default([])
   // encryptJson blob of the HMAC signing secret (webhook type only). Kept on the row because the
   // vault is per tenant and this channel has none.
-  secret    String?
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
+  secret     String?
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
 
   deliveries InstanceAlertDelivery[]
 
@@ -3371,7 +3656,7 @@ model McpOAuthAuthorizationCode {
 }
 
 // NOTE: persisted with jti + revokedAt — revocation is a mandatory denylist, not a
-// future toggle (cross-tenant write tools cannot wait ≤15min for token expiry).
+// future toggle (cross-tenant write tools cannot wait up to an hour for token expiry).
 model McpOAuthAccessToken {
   id        BigInt    @id @default(autoincrement())
   jti       String    @unique
@@ -3406,6 +3691,7 @@ model McpOAuthRefreshToken {
 
   tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
+  @@index([familyId, rotatedTo])
   @@map("mcp_oauth_refresh_tokens")
 }
 

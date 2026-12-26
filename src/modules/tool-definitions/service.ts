@@ -15,7 +15,20 @@ import {
   undisclosedMoved,
 } from "@/modules/audit/projection";
 import { auditMutation, projectionMoved } from "@/modules/audit/service";
-import { readAppointmentDeclaration } from "@/modules/tool-definitions/appointment";
+import {
+  operatorToolRef,
+  readGuardrailsConfig,
+} from "@/modules/guardrails/settings";
+import {
+  ACTED_WHEN_EQUALS_MAX,
+  type ActedWhen,
+  actedWhenProblem,
+  readActedWhen,
+} from "@/modules/tool-definitions/acted-when";
+import {
+  type AppointmentDeclaration,
+  readAppointmentDeclaration,
+} from "@/modules/tool-definitions/appointment";
 import {
   MODEL_RESPONSE_CHAR_MAX,
   MODEL_RESPONSE_CHAR_MIN,
@@ -23,6 +36,7 @@ import {
   readResponseTemplateResult,
   storableResponseTemplate,
 } from "@/modules/tool-definitions/response-template";
+import { secretTypeHasOperatorFields } from "@/modules/vault/secret-types";
 import {
   dialableBaseUrl,
   readableVaultRef,
@@ -31,12 +45,31 @@ import {
 } from "@/modules/vault/service";
 import { unsupportedBodyShape } from "./body-shape";
 import {
-  documentHoldingToolName,
   isRagToolName,
   lockToolNames,
+  resourceHoldingToolName,
   toolsUnderModelName,
 } from "./namespace";
-import { normalizeToolShapes, renderedVariableNames } from "./normalize";
+import {
+  normalizeToolShapes,
+  renderedVariableNames,
+  sentVariableNames,
+} from "./normalize";
+import {
+  isProactiveName,
+  malformedProactiveToken,
+} from "./proactive-placeholder";
+import {
+  announceFollowedAgents,
+  type RenameToolResult,
+  renameCustomTool,
+  type ToolRowPatch,
+} from "./rename";
+import {
+  isSecretName,
+  PLACEHOLDER_NAME_SOURCE,
+  SECRET_VAR,
+} from "./secret-placeholder";
 
 // Custom HTTP tool definitions (per-tenant). A definition is the LLM-facing parameter schema +
 // the server-trusted wiring (urlTemplate, allowedHosts, headers, credentialRef). The credential is
@@ -87,12 +120,16 @@ export interface ToolDefinitionDto {
   ackMessage: string | null;
   // What this tool's response declares about an appointment, or null.
   appointment: Record<string, unknown> | null;
+  // How its response says the call acted, for a turn review rule, or null (acted-when.ts).
+  actedWhen: ActedWhen | null;
   // The GENERIC integration instance this tool hands `{{conversation_ref}}` for, or null.
   conversationRefIntegrationId: string | null;
   // This tool's ceiling on what the model receives, or null for the default.
   maxResponseChars: number | null;
   // A clip of this tool's response is logged at info instead of paging; false is the default.
   silenceTruncationAlert: boolean;
+  // Its arguments and result are never recorded; false is the default.
+  sensitive: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -116,9 +153,11 @@ const SELECT = {
   ackEnabled: true,
   ackMessage: true,
   appointment: true,
+  actedWhen: true,
   conversationRefIntegrationId: true,
   maxResponseChars: true,
   silenceTruncationAlert: true,
+  sensitive: true,
   createdAt: true,
   updatedAt: true,
 } as const;
@@ -142,9 +181,11 @@ function toDto(r: {
   ackEnabled: boolean;
   ackMessage: string | null;
   appointment: unknown;
+  actedWhen: unknown;
   conversationRefIntegrationId: bigint | null;
   maxResponseChars: number | null;
   silenceTruncationAlert: boolean;
+  sensitive: boolean;
   createdAt: Date;
   updatedAt: Date;
 }): ToolDefinitionDto {
@@ -177,12 +218,17 @@ function toDto(r: {
       string,
       unknown
     > | null,
+    actedWhen: readActedWhen(
+      r.actedWhen,
+      readAppointmentDeclaration(r.appointment),
+    ),
     conversationRefIntegrationId:
       r.conversationRefIntegrationId === null
         ? null
         : String(r.conversationRefIntegrationId),
     maxResponseChars: r.maxResponseChars,
     silenceTruncationAlert: r.silenceTruncationAlert,
+    sensitive: r.sensitive,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -211,9 +257,11 @@ function auditProjection(r: {
   ackEnabled: boolean;
   ackMessage: string | null;
   appointment: unknown;
+  actedWhen: unknown;
   conversationRefIntegrationId: bigint | null;
   maxResponseChars: number | null;
   silenceTruncationAlert: boolean;
+  sensitive: boolean;
 }) {
   const cred = refForAudit(r.credentialRef);
   return {
@@ -231,6 +279,7 @@ function auditProjection(r: {
     expectedStatuses: r.expectedStatuses,
     maxResponseChars: r.maxResponseChars,
     silenceTruncationAlert: r.silenceTruncationAlert,
+    sensitive: r.sensitive,
     // An id, and the door it names is the point of the trail: a tool starting to hand this
     // conversation to an operator's system is exactly the change a reader of the trail looks for.
     conversationRefIntegrationId:
@@ -256,6 +305,7 @@ const UNDISCLOSED = [
   "body",
   "ackMessage",
   "appointment",
+  "actedWhen",
 ] as const;
 
 export const toolDefinitionCreateSchema = z
@@ -312,6 +362,16 @@ export const toolDefinitionCreateSchema = z
         message:
           'appointment must be { action: "book"|"cancel", idPath, startPath (book only), summaryPath?, reminderOffsetsHours?, askConfirmationOnLast? }; a path is dot-separated keys with numeric array indexes, e.g. data.items.0.id',
       }),
+    // How this tool's RESPONSE says the call acted, which is what lets it excuse a turn review rule
+    // (docs/turn-review.md). `path` is required unless the tool declares an appointment, and
+    // `equals` needs a path; judged with the effective appointment by `assertActedWhen`. Null clears it.
+    actedWhen: z
+      .object({
+        path: z.string().max(200).optional(),
+        equals: z.string().max(ACTED_WHEN_EQUALS_MAX).optional(),
+      })
+      .strict()
+      .nullish(),
     // The GENERIC integration instance this tool hands `{{conversation_ref}}` for. An id, as a
     // string or a number (REST and MCP both carry either). Checked against the tenant's own
     // instances in the service; null clears it.
@@ -322,6 +382,7 @@ export const toolDefinitionCreateSchema = z
     // number is let through here and judged by `assertMaxResponseChars`, so the refusal names the band.
     maxResponseChars: z.number().nullish(),
     silenceTruncationAlert: z.boolean().optional(),
+    sensitive: z.boolean().optional(),
   })
   .strict();
 export type ToolDefinitionCreate = z.infer<typeof toolDefinitionCreateSchema>;
@@ -393,15 +454,16 @@ async function assertNameFree(
       "name",
     );
   }
-  const [under, document] = await Promise.all([
+  const [under, resource] = await Promise.all([
     // By the name the MODEL sees (namespace.ts): `buildHttpTool` sanitizes, so a row spelled `Foo`
     // and one spelled `foo` are one tool there.
     toolsUnderModelName(db, name),
-    // A document template publishes `send_<slug>`, assembled before this table too.
-    moving ? documentHoldingToolName(db, name) : null,
+    // A document template publishes `send_<slug>` and a data table `query_<slug>`, assembled before
+    // either tool table.
+    moving ? resourceHoldingToolName(db, name) : null,
   ]);
   const existing = under.httpIds.filter((id) => id !== exceptId);
-  if (existing.length > 0 || under.codeIds.length > 0 || document) {
+  if (existing.length > 0 || under.codeIds.length > 0 || resource) {
     throw new ConflictError(
       "tool name already in use",
       "errors.toolNameTaken",
@@ -435,10 +497,12 @@ async function resolveConversationRefIntegration(
   );
 }
 
-function assertConversationRefNamed(
+// What the runtime resolves itself: `{{conversation_ref}}` and `{{proactive.<field>}}`.
+function assertRuntimeNames(
   shapes: Parameters<typeof renderedVariableNames>[0],
   integrationId: bigint | null,
 ): void {
+  assertProactiveNames(shapes);
   // The name belongs to the minted ref: a field of that name would put a value the model (or a
   // constant) chose where the receiver expects the handle, and the callback would never correlate.
   const schema = shapes.inputSchema;
@@ -457,7 +521,21 @@ function assertConversationRefNamed(
     );
   }
   if (integrationId !== null) return;
-  if (!renderedVariableNames(shapes).has("conversation_ref")) return;
+  // Read normalized, as the call reads them: a field added now can turn a stored `{name}` into a token.
+  const { shapes: normalized } = normalizeToolShapes({
+    urlTemplate:
+      typeof shapes.urlTemplate === "string" ? shapes.urlTemplate : undefined,
+    headers: shapes.headers,
+    query: shapes.query,
+    body: shapes.body,
+    inputSchema: shapes.inputSchema,
+  });
+  if (
+    !sentVariableNames({ ...normalized, method: shapes.method }).has(
+      "conversation_ref",
+    )
+  )
+    return;
   throw new AppError(
     "this tool sends {{conversation_ref}}, so it has to name the generic webhook integration the reference is for (conversationRefIntegrationId)",
     400,
@@ -467,7 +545,56 @@ function assertConversationRefNamed(
   );
 }
 
-// The same two questions for a caller that previews without writing (the MCP dry run), asked in a
+// A declared `proactive.*` field would be dropped at run time, since the value is the message's, and a
+// token the grammar does not read would go out as literal text.
+export function assertProactiveNames(
+  shapes: Parameters<typeof renderedVariableNames>[0],
+): void {
+  const schema = shapes.inputSchema;
+  if (
+    schema &&
+    typeof schema === "object" &&
+    !Array.isArray(schema) &&
+    Object.keys(schema).some(isProactiveName)
+  ) {
+    throw new AppError(
+      "a field name cannot start with proactive.: that prefix reads the data of a proactive message",
+      400,
+      "errors.toolProactiveFieldReserved",
+      undefined,
+      "inputSchema",
+    );
+  }
+  for (const key of [
+    "urlTemplate",
+    "headers",
+    "query",
+    "body",
+    "inputSchema",
+  ] as const) {
+    const token = firstMalformedProactive(shapes[key]);
+    if (token === null) continue;
+    throw new AppError(
+      `${token} names no field of a proactive message's data (expected {{proactive.<field>}})`,
+      400,
+      "errors.toolProactiveTokenInvalid",
+      { token },
+      key,
+    );
+  }
+}
+
+function firstMalformedProactive(value: unknown): string | null {
+  if (typeof value === "string") return malformedProactiveToken(value);
+  if (!value || typeof value !== "object") return null;
+  for (const v of Object.values(value)) {
+    const found = firstMalformedProactive(v);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+// The same questions for a caller that previews without writing (the MCP dry run), asked in a
 // scoped read of their own. ADVISORY, like the other preview checks: the apply asks them again inside
 // its own transaction, which is the authority.
 export async function assertToolConversationRefResolvable(
@@ -478,7 +605,7 @@ export async function assertToolConversationRefResolvable(
 ): Promise<void> {
   await runScopedOn(base, ctx, async (db) => {
     const id = await resolveConversationRefIntegration(db, rawIntegrationId);
-    assertConversationRefNamed(shapes, id);
+    assertRuntimeNames(shapes, id);
   });
 }
 
@@ -490,8 +617,10 @@ function assertSupportedBody(body: unknown): void {
 // The placeholders `graph/tools/http.ts` neutralizes before parsing a template, so this asks the
 // runtime's question at write time. The single-brace form is here too because `normalizeToolShapes`
 // rewrites `{name}` into `{{name}}` AFTER this check, so a host placeholder must be caught in both.
-const URL_TEMPLATE_PLACEHOLDER =
-  /\{\{\s*[a-zA-Z0-9_]+\s*\}\}|\{\s*[a-zA-Z0-9_]+\s*\}/g;
+const URL_TEMPLATE_PLACEHOLDER = new RegExp(
+  `\\{\\{\\s*(?:${PLACEHOLDER_NAME_SOURCE})\\s*\\}\\}|\\{\\s*[a-zA-Z0-9_]+\\s*\\}`,
+  "g",
+);
 
 // Relative (`/path`) is legal and stays legal: the host comes from the credential's baseUrl, which
 // this function cannot see and which the runtime resolves per call. What it judges is the shape a
@@ -531,19 +660,25 @@ export function urlTemplateProblem(
 
 // A relative template (`/path`) needs a credential whose base URL `buildHttpTool` can prepend, or
 // the tool throws on its first call. Read through `dialableBaseUrl`, the runtime's own reader: a
-// credential kind whose base URL it ignores supplies no host either.
-export async function relativeTemplateHasBase(
+// credential kind whose base URL it ignores supplies no host either. The URL the runtime dials is
+// that base joined to the template, so its origin is asked the question an absolute template is
+// asked: a field in the base's host moves the origin, and the runtime refuses every such call.
+export async function relativeTemplateProblem(
   db: ScopedDb,
   urlTemplate: string | null | undefined,
   credentialRef: string | null | undefined,
-): Promise<boolean> {
+): Promise<"no-base" | "origin-interpolated" | null> {
   if (typeof urlTemplate !== "string" || !urlTemplate.startsWith("/")) {
-    return true;
+    return null;
   }
   const facts = credentialRef
     ? await readVaultRefFacts(db, credentialRef)
     : null;
-  return facts != null && dialableBaseUrl(facts.kind, facts.baseUrl) != null;
+  const base = facts ? dialableBaseUrl(facts.kind, facts.baseUrl) : null;
+  if (base == null) return "no-base";
+  return urlTemplateProblem(`${base}${urlTemplate}`) === "origin-interpolated"
+    ? "origin-interpolated"
+    : null;
 }
 
 export async function assertRelativeTemplateHasBase(
@@ -551,7 +686,15 @@ export async function assertRelativeTemplateHasBase(
   urlTemplate: string | null | undefined,
   credentialRef: string | null | undefined,
 ): Promise<void> {
-  if (await relativeTemplateHasBase(db, urlTemplate, credentialRef)) return;
+  const problem = await relativeTemplateProblem(db, urlTemplate, credentialRef);
+  if (problem === null) return;
+  if (problem === "origin-interpolated") {
+    throw new AppError(
+      "the attached credential's base URL puts a placeholder in the scheme, host or port, so this tool's request origin would move on every call: keep the placeholder in the base URL's path, or write an absolute urlTemplate",
+      400,
+      "errors.urlTemplateBaseOriginInterpolated",
+    );
+  }
   throw new AppError(
     "a urlTemplate starting with / takes its host from the credential's base URL, and no credential here supplies one",
     400,
@@ -574,7 +717,169 @@ export async function assertToolRelativeTemplateResolvable(
   );
 }
 
+// The `{{secret}}` family against the attached credential's kind: a `multi_field` entry has no single
+// value, so `{{secret}}` on it renders nothing on every call; any other kind has no fields, so a
+// `{{secret.<field>}}` renders nothing either. Both are refused where they are written. A field the
+// multi-field entry does not have is NOT refused here: fields are edited on the credential, after
+// the tool, so that one is a warning (`missingSecretFieldsWarning`) and a per-call report.
+export async function assertSecretPlaceholdersFit(
+  db: ScopedDb,
+  shapes: Parameters<typeof renderedVariableNames>[0],
+  credentialRef: string | null | undefined,
+): Promise<void> {
+  if (!credentialRef) {
+    assertNoSecretFieldsUnattached(shapes);
+    return;
+  }
+  const facts = await readVaultRefFacts(db, credentialRef);
+  if (!facts) return;
+  assertSecretPlaceholdersFitKind(facts.kind, facts.baseUrl, shapes);
+  // A multi-field entry whose value does not decrypt, or decrypts to something other than a map of
+  // text fields, has no fields to check against, and every call with it fails. Refused rather than
+  // passed as "no fields known": an unreadable value is an error, never an absence.
+  if (secretTypeHasOperatorFields(facts.kind) && facts.fieldNames === null) {
+    throw new AppError(
+      "the attached multi-field credential cannot be read: its stored value does not decrypt, or is not a map of text fields. Fill it again in the vault",
+      400,
+      "errors.vaultFieldsUnreadable",
+    );
+  }
+}
+
+// The kind half of the rule above, on the kind and base URL already read. Pure: no database.
+function assertSecretPlaceholdersFitKind(
+  kind: string | null,
+  baseUrl: string | null,
+  shapes: Parameters<typeof renderedVariableNames>[0],
+): void {
+  const names = [
+    ...secretPlaceholderNames(shapes, dialableBaseUrl(kind, baseUrl)),
+  ];
+  if (names.length === 0) return;
+  const multi = secretTypeHasOperatorFields(kind);
+  if (multi && names.includes(SECRET_VAR)) {
+    throw new AppError(
+      "the attached credential has several fields, so {{secret}} has no single value to send; name the field: {{secret.<field>}}",
+      400,
+      "errors.toolSecretWholeOnMultiField",
+    );
+  }
+  if (!multi && names.some((n) => n !== SECRET_VAR)) {
+    throw new AppError(
+      `{{secret.<field>}} reads one field of a multi-field credential, and the attached credential is of the "${kind ?? "generic"}" type, which has no fields`,
+      400,
+      "errors.toolSecretFieldNeedsMultiField",
+      { kind: kind ?? "generic" },
+    );
+  }
+}
+
+// A `{{secret.<field>}}` with no credential attached renders empty on every call. Refused like a
+// field on a credential that has none. A bare `{{secret}}` without a credential keeps its old
+// behavior (it renders empty) and is not refused here.
+export function assertNoSecretFieldsUnattached(
+  shapes: Parameters<typeof renderedVariableNames>[0],
+): void {
+  if (![...secretPlaceholderNames(shapes, null)].some((n) => n !== SECRET_VAR))
+    return;
+  throw new AppError(
+    "{{secret.<field>}} reads one field of a multi-field credential, and this tool has no credential attached",
+    400,
+    "errors.toolSecretFieldWithoutCredential",
+  );
+}
+
+// The `{{secret}}` family a tool renders, the credential's base URL included when the template is
+// relative: `buildHttpTool` prepends that base before it interpolates anything, so a placeholder
+// stored there is rendered on every call like one the tool wrote itself. The templates are read
+// normalized, as `buildHttpTool` reads them: a stored row may still hold a single-brace `{secret}`.
+export function secretPlaceholderNames(
+  shapes: Parameters<typeof renderedVariableNames>[0],
+  dialableBase: string | null,
+): Set<string> {
+  const relative =
+    typeof shapes.urlTemplate === "string" &&
+    shapes.urlTemplate.startsWith("/");
+  const normalized = normalizeToolShapes({
+    urlTemplate:
+      typeof shapes.urlTemplate === "string" ? shapes.urlTemplate : undefined,
+    headers: shapes.headers,
+    query: shapes.query,
+    body: shapes.body,
+    inputSchema: shapes.inputSchema,
+  }).shapes;
+  const names = new Set(
+    [...renderedVariableNames({ ...normalized, method: shapes.method })].filter(
+      isSecretName,
+    ),
+  );
+  if (relative && dialableBase) {
+    for (const n of renderedVariableNames({ urlTemplate: dialableBase })) {
+      if (isSecretName(n)) names.add(n);
+    }
+  }
+  return names;
+}
+
+// The preview's half of the rule above, ADVISORY like `assertToolRelativeTemplateResolvable`.
+export async function assertToolSecretPlaceholdersFit(
+  ctx: TenantContext,
+  shapes: Parameters<typeof renderedVariableNames>[0],
+  credentialRef: string | null | undefined,
+  base: PrismaClient = basePrisma,
+): Promise<void> {
+  await runScopedOn(base, ctx, (db) =>
+    assertSecretPlaceholdersFit(db, shapes, credentialRef),
+  );
+}
+
 // Exported for the editor's test run, which refuses what the save refuses.
+// The write's question about `actedWhen`, for a preview that never reaches the apply: the stored row's
+// appointment, or the one the write carries.
+export function assertActedWhenStorable(
+  raw: unknown,
+  appointment: unknown,
+): void {
+  storableActedWhen(raw, readAppointmentDeclaration(appointment));
+}
+
+// The declaration as stored, or a refusal naming what is missing. `appointment` is the one the row
+// will carry beside it.
+function storableActedWhen(
+  raw: unknown,
+  appointment: AppointmentDeclaration | null,
+): Prisma.InputJsonValue | typeof Prisma.DbNull {
+  const problem = actedWhenProblem(raw, appointment);
+  if (problem === "path_required")
+    throw new AppError(
+      "actedWhen needs a path in the response, unless the tool declares an appointment",
+      400,
+      "errors.toolActedWhenPathRequired",
+      undefined,
+      "actedWhen.path",
+    );
+  if (problem === "equals_needs_path")
+    throw new AppError(
+      "actedWhen.equals needs a path to compare",
+      400,
+      "errors.toolActedWhenEqualsNeedsPath",
+      undefined,
+      "actedWhen.path",
+    );
+  if (problem === "shape")
+    throw new AppError(
+      "actedWhen must be { path?, equals? }; a path is dot-separated keys with numeric array indexes, e.g. data.items.0.id",
+      400,
+      "errors.toolActedWhenInvalid",
+      undefined,
+      "actedWhen",
+    );
+  const when = readActedWhen(raw, appointment);
+  return when === null
+    ? Prisma.DbNull
+    : (when as unknown as Prisma.InputJsonValue);
+}
+
 export function assertMaxResponseChars(value: number | null | undefined): void {
   if (maxResponseCharsAcceptable(value)) return;
   throw new AppError(
@@ -687,12 +992,20 @@ export async function createToolDefinition(
       (shapes.urlTemplate ?? data.urlTemplate) as string,
       credentialRef,
     );
+    await assertSecretPlaceholdersFit(
+      db,
+      { ...shapes, method: data.method ?? DEFAULT_HTTP_METHOD },
+      credentialRef,
+    );
     const conversationRefIntegrationId =
       await resolveConversationRefIntegration(
         db,
         data.conversationRefIntegrationId,
       );
-    assertConversationRefNamed(shapes, conversationRefIntegrationId);
+    assertRuntimeNames(
+      { ...shapes, method: data.method ?? DEFAULT_HTTP_METHOD },
+      conversationRefIntegrationId,
+    );
     const row = await db.toolDefinition.create({
       data: {
         tenantId,
@@ -719,9 +1032,14 @@ export async function createToolDefinition(
         // runtime would ignore.
         appointment: (readAppointmentDeclaration(data.appointment) ??
           Prisma.DbNull) as unknown as Prisma.InputJsonValue,
+        actedWhen: storableActedWhen(
+          data.actedWhen,
+          readAppointmentDeclaration(data.appointment),
+        ),
         conversationRefIntegrationId,
         maxResponseChars: data.maxResponseChars ?? null,
         silenceTruncationAlert: data.silenceTruncationAlert ?? false,
+        sensitive: data.sensitive ?? false,
       },
       select: SELECT,
     });
@@ -741,7 +1059,8 @@ export async function updateToolDefinition(
   base: PrismaClient = basePrisma,
 ): Promise<ToolDefinitionDto> {
   const data = assertToolDefinitionPatchValid(patch);
-  return runScopedOn(base, ctx, async (db) => {
+  let followed: RenameToolResult["agents"] = [];
+  const dto = await runScopedOn(base, ctx, async (db) => {
     // NOTE: the row is locked before the snapshot the audit trail compares against, or two
     // concurrent PATCHes at READ COMMITTED file a row attributing one's change to the other.
     // The NAMESPACE lock comes first, unconditionally: an agent import takes it before any tool row
@@ -778,8 +1097,7 @@ export async function updateToolDefinition(
         inputSchema: current.inputSchema,
       },
     );
-    const patchData: Prisma.ToolDefinitionUpdateInput = {};
-    if (data.name !== undefined) patchData.name = data.name;
+    const patchData: ToolRowPatch = {};
     if (data.label !== undefined) patchData.label = data.label;
     if (data.description !== undefined)
       patchData.description = data.description ?? null;
@@ -818,6 +1136,31 @@ export async function updateToolDefinition(
           : current.credentialRef,
       );
     }
+    // The EFFECTIVE templates and credential, judged when the patch names either, like the pair above.
+    if (
+      data.credentialRef !== undefined ||
+      data.method !== undefined ||
+      data.urlTemplate !== undefined ||
+      data.headers !== undefined ||
+      data.query !== undefined ||
+      data.body !== undefined ||
+      data.inputSchema !== undefined
+    ) {
+      await assertSecretPlaceholdersFit(
+        db,
+        {
+          method: data.method ?? current.method,
+          urlTemplate: shapes.urlTemplate ?? current.urlTemplate,
+          headers: shapes.headers ?? current.headers,
+          query: shapes.query ?? current.query,
+          body: shapes.body ?? current.body,
+          inputSchema: shapes.inputSchema ?? current.inputSchema,
+        },
+        patchData.credentialRef !== undefined
+          ? (patchData.credentialRef as string | null)
+          : current.credentialRef,
+      );
+    }
     if (data.enabled !== undefined) patchData.enabled = data.enabled;
     if (data.expectedStatuses !== undefined)
       patchData.expectedStatuses = normalizeExpectedStatuses(
@@ -830,9 +1173,21 @@ export async function updateToolDefinition(
       patchData.maxResponseChars = data.maxResponseChars;
     if (data.silenceTruncationAlert !== undefined)
       patchData.silenceTruncationAlert = data.silenceTruncationAlert;
+    if (data.sensitive !== undefined) patchData.sensitive = data.sensitive;
     if (data.appointment !== undefined)
       patchData.appointment = (readAppointmentDeclaration(data.appointment) ??
         Prisma.DbNull) as unknown as Prisma.InputJsonValue;
+    // The EFFECTIVE pair: a patch that removes the appointment is judged against the declaration
+    // the row keeps, which may have leaned on it for its path.
+    if (data.actedWhen !== undefined || data.appointment !== undefined)
+      patchData.actedWhen = storableActedWhen(
+        data.actedWhen !== undefined ? data.actedWhen : current.actedWhen,
+        readAppointmentDeclaration(
+          data.appointment !== undefined
+            ? data.appointment
+            : current.appointment,
+        ),
+      );
     // The EFFECTIVE pair again, and for the same reason as the relative template above: judged only
     // when the patch names a template or the instance, so a legacy row stays editable elsewhere.
     const nextRefIntegration =
@@ -850,22 +1205,37 @@ export async function updateToolDefinition(
     }
     if (
       data.conversationRefIntegrationId !== undefined ||
+      data.method !== undefined ||
       data.urlTemplate !== undefined ||
       data.headers !== undefined ||
       data.query !== undefined ||
       data.body !== undefined ||
       data.inputSchema !== undefined
     ) {
-      assertConversationRefNamed(
+      assertRuntimeNames(
         {
           urlTemplate: shapes.urlTemplate ?? current.urlTemplate,
           headers: shapes.headers ?? current.headers,
           query: shapes.query ?? current.query,
           body: shapes.body ?? current.body,
           inputSchema: shapes.inputSchema ?? current.inputSchema,
+          method: data.method ?? current.method,
         },
         nextRefIntegration,
       );
+    }
+    // NOTE: The rename first, so it resolves who owns the old name against the row as it was: an
+    // `enabled` in the same patch would otherwise make this row the owner of a name it did not hold.
+    if (data.name !== undefined && data.name !== current.name) {
+      followed = (
+        await renameCustomTool(db, {
+          kind: "http",
+          id,
+          from: current.name,
+          to: data.name,
+          reason: "console",
+        })
+      ).agents;
     }
     await db.toolDefinition.update({ where: { id }, data: patchData });
     const row = await db.toolDefinition.findUniqueOrThrow({
@@ -887,6 +1257,8 @@ export async function updateToolDefinition(
     }
     return toDto(row);
   });
+  announceFollowedAgents(ctx, followed);
+  return dto;
 }
 
 export async function deleteToolDefinition(
@@ -926,6 +1298,9 @@ export async function deleteToolDefinition(
 export interface ResourceReferences {
   // Agents that have granted this resource (id for deep-linking to /agents/:id). Deduped.
   agents: { id: string; name: string }[];
+  // Agents with a turn review rule that names this tool, granted or not: switching off its
+  // `actedWhen` or deleting it leaves the rule with no tool that excuses it. HTTP tools only.
+  turnRuleAgents?: { id: string; name: string }[];
 }
 
 // Reverse index: which agents granted this HTTP tool (AgentToolSelection.toolDefinitionId), so the
@@ -945,8 +1320,26 @@ export async function toolReferences(
     for (const r of rows) {
       if (r.agent) seen.set(String(r.agent.id), r.agent.name);
     }
+    const tool = await db.toolDefinition.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    const ref = tool ? operatorToolRef(tool.id) : null;
+    const agents = ref
+      ? await db.agent.findMany({
+          select: { id: true, name: true, settings: true },
+          orderBy: { id: "asc" },
+        })
+      : [];
     return {
       agents: [...seen].map(([agentId, name]) => ({ id: agentId, name })),
+      turnRuleAgents: agents
+        .filter((a) =>
+          readGuardrailsConfig(a.settings).turnReview.rules.some((r) =>
+            r.unlessTools.includes(ref as string),
+          ),
+        )
+        .map((a) => ({ id: String(a.id), name: a.name })),
     };
   });
 }

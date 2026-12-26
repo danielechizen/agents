@@ -11,6 +11,11 @@ import {
   type LangfuseConfig,
 } from "@/graph/observability";
 import {
+  guardrailMayLogValues,
+  reviewErrorText,
+  sensitiveFailureCause,
+} from "@/graph/tools/sensitive";
+import {
   extractTokenUsage,
   UsageCapture,
   type UsagePersist,
@@ -18,6 +23,7 @@ import {
 } from "@/graph/usage";
 import { scrubbedClip } from "@/lib/redact";
 import { emitFlowEvent, type FlowContext } from "@/modules/flowlog/service";
+import { escapedLength } from "./data-escape";
 import type {
   GuardrailAnnounce,
   GuardrailDecision,
@@ -33,10 +39,10 @@ import {
   groundingConversation,
   groundingMemory,
   groundingNow,
+  groundingRevision,
   groundingSourced,
   groundingToolCalls,
   reviewGrounding,
-  reviseNote,
   withoutRepeatedCalls,
 } from "./grounding";
 import {
@@ -48,6 +54,8 @@ import {
   type GuardrailsConfig,
   groundingHasSources,
 } from "./settings";
+import { replyAnchor, type TurnReviewFeedback } from "./turn-review";
+import { analysisFailed } from "./verdict";
 
 // The factual-grounding check as the reactive turn and the playground run it. `review` is the graph's
 // `reviewReply` hook: it decides whether the turn is reviewed at all, runs the reviewer, writes the
@@ -67,6 +75,13 @@ export interface GroundingGateParams {
   // `observability.logToolValues`: claims and evidence are model text quoting the reply and the tool
   // results, so they reach the flow line only with it on; otherwise only their count does.
   logValues?: boolean;
+  // The agent's sensitive tools: a review of a turn that carries one of their calls or
+  // results logs no claim or evidence, whatever `logValues` says.
+  sensitiveTools?: ReadonlySet<string>;
+  // Whether the turn has read a sensitive call or result anywhere in its thread (sensitive.ts,
+  // TurnValueLog): the review reads a window the history ceiling cut, and a reply in it can quote a
+  // result whose call fell outside it. Then nothing is logged with values, as above.
+  sensitiveRead?: () => boolean;
   announce?: GuardrailAnnounce;
   // The instant the turn's prompt was rendered and the agent's timezone, the same clock the agent's
   // own date variables read, so the reviewer computes "today" and "tomorrow" as the agent did.
@@ -81,7 +96,10 @@ export interface GroundingGateParams {
 
 export interface GroundingGate {
   // `reply` is the text that would go out: the final answer, or the one the runtime recovers.
-  review: (turn: BaseMessage[], reply?: string) => Promise<string | null>;
+  review: (
+    turn: BaseMessage[],
+    reply?: string,
+  ) => Promise<TurnReviewFeedback | null>;
   pending: () => GuardrailDecision | null;
   // The graph's `revisionPlan`: with `revise` and `reviseWithTools` on, the rewrite may consult the
   // sources, and its answer gets one more review; still flagged, the Output template goes out.
@@ -256,7 +274,7 @@ export function buildGroundingGate(
       candidate?.trim() || (last ? contentToText(last.content).trim() : "");
     if (!reply) return null;
     const sourceNames = [...new Set(sources.map((c) => c.name))];
-    const resultChars = calls.reduce((n, c) => n + c.result.length, 0);
+    const resultChars = calls.reduce((n, c) => n + escapedLength(c.result), 0);
     const sized = {
       sourced: groundingSourced(calls, reference.docs),
       sources: sourceNames,
@@ -293,6 +311,7 @@ export function buildGroundingGate(
         calls,
         reply,
         reference: reference.docs,
+        scopeGuidance: fg.scopeGuidance,
       },
       verdictAskMode(reviewer.provider as ModelConfig["provider"]),
       callbacks(tokens),
@@ -307,8 +326,15 @@ export function buildGroundingGate(
       cachedInputTokens: tokens.cached,
       outputTokens: tokens.output,
     };
-    if (verdict.error) {
-      await couldNotReview("analysis_failed", timed, verdict.error);
+    if (analysisFailed(verdict)) {
+      // A provider's rejection can quote the prompt, which held a sensitive tool's result.
+      await couldNotReview(
+        "analysis_failed",
+        timed,
+        p.sensitiveRead?.() && verdict.error !== undefined
+          ? sensitiveFailureCause(verdict.error)
+          : reviewErrorText(verdict.error, p.sensitiveTools, turn, history),
+      );
       return null;
     }
     return { verdict, timed, reply };
@@ -317,7 +343,7 @@ export function buildGroundingGate(
   const review = async (
     turn: BaseMessage[],
     candidate?: string,
-  ): Promise<string | null> => {
+  ): Promise<TurnReviewFeedback | null> => {
     const judged = await judge(turn, candidate);
     if (!judged) return null;
     const { verdict, timed, reply } = judged;
@@ -347,7 +373,7 @@ export function buildGroundingGate(
         categories: [FACTUAL_GROUNDING_KEY],
         ...timed,
         claimCount: claims.length,
-        ...loggedClaims(claims),
+        ...loggedClaims(claims, turn),
       },
     });
     const report: GuardrailReport = {
@@ -362,8 +388,14 @@ export function buildGroundingGate(
       return null;
     }
     if (fg.action === "revise") {
-      await p.announce?.({ ...report, outcome: "revised", action: "revise" });
-      return reviseNote(reply, claims);
+      // Placed in a trace by the draft it judged, ahead of the rewrite and its calls.
+      await p.announce?.({
+        ...report,
+        outcome: "revised",
+        action: "revise",
+        ...replyAnchor(turn),
+      });
+      return groundingRevision(reply, claims);
     }
     if (fg.action === "handoff") {
       decision = {
@@ -383,8 +415,12 @@ export function buildGroundingGate(
     return null;
   };
 
-  const loggedClaims = (claims: readonly GroundingClaim[]) =>
-    p.logValues
+  const loggedClaims = (
+    claims: readonly GroundingClaim[],
+    turn: readonly BaseMessage[],
+  ) =>
+    !p.sensitiveRead?.() &&
+    guardrailMayLogValues(p.logValues, p.sensitiveTools, turn)
       ? {
           claims: claims.slice(0, LOGGED_CLAIMS_MAX).map((c) => ({
             claim: scrubbedClip(c.claim, LOGGED_TEXT_MAX),
@@ -440,7 +476,7 @@ export function buildGroundingGate(
         verdict: verdict.violated ? "violated" : "clean",
         claimCount: claims.length,
         ...(verdict.violated ? { action: "template" } : {}),
-        ...loggedClaims(claims),
+        ...loggedClaims(claims, turn),
       },
     });
     if (!verdict.violated) return;

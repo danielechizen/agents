@@ -27,6 +27,7 @@ const getDashboardCosts = spyOn(
   noteMetricsRead(120, 340);
   if (slowCosts.refuse) throw new MetricsTooSlowError(15_000);
   return {
+    grain: "day",
     totalCostUsd: 0,
     requests: 0,
     tokens: { prompt: 0, completion: 0 },
@@ -131,8 +132,10 @@ describe("the metrics request line", () => {
     });
     expectTimes(line, 120, 340);
     expect(typeof line.totalMs).toBe("number");
-    // No instant, no id and no zone in the line: the window is a length.
-    const text = JSON.stringify(line);
+    // No instant, no id and no zone in the line: the window is a length. The timings are measured
+    // numbers and can come out as 7 themselves, so the probe reads the rest of the line.
+    const { waitMs, runMs, totalMs, ...rest } = line;
+    const text = JSON.stringify(rest);
     for (const leaked of ["2026-10", "Sao_Paulo", '"7"', ":7,"])
       expect(text).not.toContain(leaked);
   });

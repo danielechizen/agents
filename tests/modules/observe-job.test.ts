@@ -24,6 +24,7 @@ import { dbProbeFailed } from "@/tests/db-gate";
 import { seedChatwootInstance } from "../utils/chatwoot";
 import { clearFlowLog, flowLogRows } from "../utils/flowlog";
 import { until } from "../utils/poll";
+import { captureProcessLog } from "../utils/process-log";
 import {
   EmptyThenReplyModel,
   ResolveAndHandoffModel,
@@ -1710,6 +1711,90 @@ describe.skipIf(!dbUp)("the OBSERVE job", () => {
     }
   });
 
+  const grantNatives = (enabledTools: string[]) =>
+    suDb.agentToolSelection.create({
+      data: {
+        tenantId,
+        agentId,
+        source: "NATIVE",
+        enabledTools,
+        knowledgeBaseIds: [],
+      },
+    });
+
+  // The bug it catches: an observer told to write an attribute, set the priority and leave a note
+  // wrote the attribute and stopped, because its model calls one tool per response.
+  test("three actions called one per response all reach the conversation, once each", async () => {
+    const wrote: unknown[] = [];
+    const log: ClientLog = { labelsWritten: [], notes: [], publicSends: 0 };
+    const steps = [
+      {
+        name: "set_custom_attribute",
+        args: { key: "motivo", value: "cobranca" },
+      },
+      { name: "set_conversation_priority", args: { priority: "urgent" } },
+      { name: "private_note", args: { content: "cobrado duas vezes" } },
+    ];
+    let calls = 0;
+    const model = {
+      async invoke(): Promise<AIMessage> {
+        return new AIMessage("");
+      },
+      bindTools: () => ({
+        async invoke(): Promise<AIMessage> {
+          const step = steps[calls++];
+          return step
+            ? new AIMessage({
+                content: "",
+                tool_calls: [{ ...step, id: `s${calls}` }],
+              })
+            : new AIMessage("pronto");
+        },
+      }),
+    };
+    const grant = await grantNatives(steps.map((s) => s.name));
+    try {
+      const res = await runObserve(
+        tenantId,
+        {
+          instanceId,
+          conversationId: CONV,
+          agentId,
+          reason: "burst",
+          atMessageId: null,
+        },
+        appDb,
+        {
+          makeClient: async () =>
+            ({
+              ...stubClient([message(1, "cobraram duas vezes")], [], log),
+              listCustomAttributeDefinitions: async () => [],
+              setConversationCustomAttributes: async (
+                _id: number,
+                attrs: unknown,
+              ) => {
+                wrote.push(attrs);
+                return {};
+              },
+              togglePriority: async (_id: number, p: unknown) => {
+                wrote.push(p);
+                return {};
+              },
+            }) as unknown as ChatwootClient,
+          makeModel: () => model as unknown as BaseChatModel,
+        },
+      );
+      expect(res.outcome).toBe("done");
+      expect(wrote).toEqual([{ motivo: "cobranca" }, "urgent"]);
+      expect(log.notes).toHaveLength(1);
+      expect(log.notes[0]).toContain("cobrado duas vezes");
+      expect(log.publicSends).toBe(0);
+      expect(calls).toBe(4);
+    } finally {
+      await suDb.agentToolSelection.delete({ where: { id: grant.id } });
+    }
+  });
+
   // A write that changed nothing is not the end of the observation: the model sees why and can fix
   // the call (graph.ts `endsOnWrites`, which reads the tick's own no-effect count). The kanban move
   // reports no effect on that count alone, with no fence report beside it.
@@ -1765,8 +1850,8 @@ describe.skipIf(!dbUp)("the OBSERVE job", () => {
   });
 
   // The read/write split rides the tool object through the assembly and both wrappers, like the
-  // effect-free mark: a GET goes on to a second model call that reads its body, a POST ends the
-  // observation on the first (graph.ts `endsOnWrites`), unless the answer is a status the operator
+  // effect-free mark: a GET goes on to a second model call that reads its body, a POST that is the
+  // only write granted ends the observation on the first (graph.ts `endsOnWrites`), unless the answer is a status the operator
   // declared a result (a 409 for a taken slot), which the model still has to read.
   for (const [method, status, calls] of [
     ["GET", 200, 2],
@@ -1795,6 +1880,7 @@ describe.skipIf(!dbUp)("the OBSERVE job", () => {
           knowledgeBaseIds: [],
         },
       });
+      const natives = await grantNatives(["calculator"]);
       const realFetch = globalThis.fetch;
       const sent: string[] = [];
       globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -1853,6 +1939,7 @@ describe.skipIf(!dbUp)("the OBSERVE job", () => {
         }
       } finally {
         globalThis.fetch = realFetch;
+        await suDb.agentToolSelection.delete({ where: { id: natives.id } });
         await suDb.agentToolSelection.delete({ where: { id: grant.id } });
         await suDb.toolDefinition.delete({ where: { id: td.id } });
       }
@@ -3470,6 +3557,97 @@ describe.skipIf(!dbUp)("the OBSERVE job", () => {
       await suDb.agentToolSelection.deleteMany({ where: { id: sel.id } });
       await suDb.toolDefinition.deleteMany({ where: { id: def.id } });
     }
+  });
+
+  // A watcher that reads a sensitive HTTP tool and then has its next model request rejected by a
+  // provider that quotes the prompt. The process log writes provider errors whole, except in work that
+  // has read a sensitive call or result: the quoted result must not reach it, and the status does.
+  test("an observation that read a sensitive tool logs a model rejection without its text", async () => {
+    const log: ClientLog = { labelsWritten: [], notes: [], publicSends: 0 };
+    const client = stubClient([message(1, "e o laudo?")], [], log);
+    const QUOTED = "LAUDO-PRIVADO-3f1a";
+    const MARK = "OBS-RECUSA-77d2";
+    let fetched = 0;
+    const def = await suDb.toolDefinition.create({
+      data: {
+        tenantId,
+        name: `laudo_${process.pid}`,
+        label: "Laudo",
+        method: "GET",
+        urlTemplate: "https://8.8.8.8/laudo",
+        allowedHosts: ["8.8.8.8"],
+        sensitive: true,
+      },
+    });
+    const sel = await suDb.agentToolSelection.create({
+      data: {
+        tenantId,
+        agentId,
+        source: "HTTP",
+        toolDefinitionId: def.id,
+        knowledgeBaseIds: [],
+        enabledTools: [def.name],
+      },
+    });
+    let rejected = 0;
+    const capture = captureProcessLog();
+    try {
+      const model = {
+        async invoke(): Promise<AIMessage> {
+          return new AIMessage("pronto");
+        },
+        bindTools() {
+          let n = 0;
+          return {
+            async invoke(messages: BaseMessage[]): Promise<AIMessage> {
+              n++;
+              if (n === 1)
+                return new AIMessage({
+                  content: "",
+                  tool_calls: [{ name: def.name, args: {}, id: "call_laudo" }],
+                });
+              rejected++;
+              throw Object.assign(
+                new Error(`${MARK}: ${JSON.stringify(messages)}`),
+                { status: 400 },
+              );
+            },
+          };
+        },
+      };
+      await runObserve(
+        tenantId,
+        {
+          instanceId,
+          conversationId: CONV,
+          agentId,
+          reason: "burst",
+          atMessageId: null,
+        },
+        appDb,
+        {
+          makeClient: async () => client,
+          makeModel: () => model as unknown as BaseChatModel,
+          outboundFetch: (async () => {
+            fetched++;
+            return new Response(JSON.stringify({ laudo: QUOTED }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }) as unknown as typeof fetch,
+        },
+      ).catch(() => undefined);
+    } finally {
+      capture.stop();
+      await suDb.agentToolSelection.deleteMany({ where: { id: sel.id } });
+      await suDb.toolDefinition.deleteMany({ where: { id: def.id } });
+    }
+    expect(fetched).toBe(1);
+    expect(rejected).toBeGreaterThan(0);
+    const text = capture.lines.join("");
+    expect(text).toContain('"status":400');
+    expect(text).not.toContain(QUOTED);
+    expect(text).not.toContain(MARK);
   });
 
   // NOTE: a watcher that transferred and then tried to close. An observation hands no `turnState`

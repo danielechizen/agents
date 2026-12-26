@@ -4,9 +4,7 @@ import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import config from "@/config";
 import { modelConfigSchema } from "@/graph/model-config";
-import { createChatModel } from "@/graph/models";
 import { isNudgeOrigin } from "@/graph/nudge-origin";
-import { loadAgentConfig } from "@/graph/prepare";
 import { parseDbId } from "@/lib/db-id";
 import {
   AppError,
@@ -37,6 +35,11 @@ import {
 import { episodeTestActivatedAt } from "@/modules/channel-redirect/episode";
 import { readChannelRedirectConfig } from "@/modules/channel-redirect/service";
 import {
+  type AdReferral,
+  adReferralFrom,
+} from "@/modules/chatwoot/ad-referral";
+import { replacedMessageId } from "@/modules/chatwoot/channel-failure";
+import {
   attachmentFetchTarget,
   ChatwootApiError,
   type ChatwootClient,
@@ -44,6 +47,7 @@ import {
   chatwootLinkBase,
 } from "@/modules/chatwoot/client";
 import { consoleWriteMark } from "@/modules/chatwoot/console-write-order";
+import { CHATWOOT_SEND_ID_KEY } from "@/modules/chatwoot/constants";
 import {
   type LoadChatwootClientDeps,
   loadChatwootClient,
@@ -57,6 +61,10 @@ import { reconcileMirrorFromLive } from "@/modules/chatwoot/reconcile";
 import { announceStatusChange } from "@/modules/chatwoot/status-announce";
 import { runResolutionHooks } from "@/modules/chatwoot/webhook";
 import { recordConversationAction } from "@/modules/conversations/audit";
+import {
+  type ConversationChannelFailure,
+  getConversationChannelFailures,
+} from "@/modules/conversations/channel-failures";
 import {
   type CurrentBlock,
   currentBlockOf,
@@ -90,6 +98,7 @@ import {
   silenceStartedAt,
   stepDelayMinutes,
 } from "@/modules/followups/settings";
+import { whyNotRunnable } from "./runnable";
 
 // Read projection of the Conversation mirror for the operational UI + (future) fleet. The mirror
 // holds METADATA ONLY — no message bodies — so the heavy PII (conversation content) is never even
@@ -462,6 +471,18 @@ export interface ConversationMessage {
   inReplyTo: number | null;
   // content_attributes.is_reaction — true when this message is an emoji reaction (content = emoji).
   isReaction: boolean;
+  // Chatwoot's delivery status (`sent`, `delivered`, `read`, `failed`) as the channel last reported
+  // it. null when the page carries none.
+  status: string | null;
+  // content_attributes.external_error: what the channel said when it refused the message. Chatwoot
+  // writes it only while the message is `failed`. null otherwise.
+  externalError: string | null;
+  // The refused message this one was sent to replace, read off our resend's send id. null on every
+  // other message.
+  resendOf: number | null;
+  // The Click-to-WhatsApp ad or post the contact came from, from content_attributes.referral. The
+  // console draws it inside the message as Chatwoot does. null on every other message.
+  adReferral: AdReferral | null;
 }
 
 // Metadata shell of a conversation (a single scoped DB read, NO network) — renders the detail page
@@ -584,6 +605,9 @@ export interface ConversationDetail {
   // Recent execution-flow markers for THIS conversation (PII-free), interleaved into the timeline:
   // tool calls (name + status + duration) and proactive follow-up sends. Oldest → newest.
   trail: ConversationTrailEntry[];
+  // What the agents did about the replies the channel refused, newest first, one per message. The
+  // thread marks the refused bubble from its own status; this adds the action taken.
+  channelFailures: ConversationChannelFailure[];
   // What the conversation has spent, as the provider reported it: the total for the header and the
   // newest turns' lines for the timeline.
   usage: ConversationUsage;
@@ -763,6 +787,13 @@ function normalizeMessages(raw: unknown): ConversationMessage[] {
       attachments,
       inReplyTo,
       isReaction: ca?.is_reaction === true,
+      status: asStr(msg.status),
+      externalError:
+        typeof ca?.external_error === "string" && ca.external_error.trim()
+          ? ca.external_error
+          : null,
+      resendOf: replacedMessageId(asStr(ca?.[CHATWOOT_SEND_ID_KEY])),
+      adReferral: adReferralFrom(ca),
     };
   });
 }
@@ -801,6 +832,8 @@ async function loadConvRef(
   lastRepliedAt: Date | null;
   chatwootFirstReplyAt: Date | null;
   lastProactiveAt: Date | null;
+  // The follow-up's silence reset, read for the same reason as `lastRepliedAt`.
+  silenceResetAt: Date | null;
   inbox: {
     id: bigint;
     name: string;
@@ -840,6 +873,7 @@ async function loadConvRef(
         lastRepliedAt: true,
         chatwootFirstReplyAt: true,
         lastProactiveAt: true,
+        silenceResetAt: true,
         inbox: {
           select: {
             id: true,
@@ -1381,6 +1415,13 @@ export async function getConversationDetail(
     const fencedSilenceStart = silenceStartedAt(
       conv.lastInboundAt,
       conv.lastRepliedAt,
+      conv.silenceResetAt,
+    );
+    // The activation fence's own axis, the last word without the silence reset, as the sweep reads it.
+    const armingFenceAt = silenceStartedAt(
+      conv.lastInboundAt,
+      conv.lastRepliedAt,
+      null,
     );
     // A follow-up that died in THIS episode (its row went DEAD after the silence began): the
     // sweep leaves the conversation out until either side speaks again, so no step 1 is promised.
@@ -1400,6 +1441,7 @@ export async function getConversationDetail(
       conv.lastFollowUpAt,
       conv.lastInboundAt,
       conv.lastRepliedAt,
+      conv.silenceResetAt,
     );
     // Whoever opened the episode. The handler drops a pending later step in both shapes of a
     // fresh episode, and the inbound webhook's cancel of that job can be lost or delayed, so this
@@ -1413,13 +1455,14 @@ export async function getConversationDetail(
       conv.lastEventAt,
       conv.lastRepliedAt,
       conv.lastProactiveAt,
+      conv.silenceResetAt,
     );
     const fencedStep0Job =
       job != null &&
       jobStepIndex === 0 &&
       (agent?.followUpArmedAt == null ||
-        fencedSilenceStart == null ||
-        fencedSilenceStart < agent.followUpArmedAt);
+        armingFenceAt == null ||
+        armingFenceAt < agent.followUpArmedAt);
     // A job whose step no longer exists is a sequence that is OVER (the handler returns `done`
     // on its first look), as when an operator shortens a sequence with a later step pending. Its own
     // arm ahead of the others: falling through would count down to step 1 of a sequence about to end.
@@ -1468,8 +1511,8 @@ export async function getConversationDetail(
       // NOTE: Activation fence (mirrors the sweep SQL): no estimate for an episode that began before
       // follow-up was armed — the sweep will never enqueue it, so the indicator must not promise it.
       agent?.followUpArmedAt != null &&
-      fencedSilenceStart != null &&
-      fencedSilenceStart >= agent.followUpArmedAt &&
+      armingFenceAt != null &&
+      armingFenceAt >= agent.followUpArmedAt &&
       !diedThisEpisode &&
       movedAt
     ) {
@@ -1670,6 +1713,9 @@ export async function getConversationDetail(
     // The turn's summary of a tool that failed on every call (`failedCalls`) is not a call: its calls
     // are already on the trail, each with its own row.
     if (r.stage === "tool" && detail?.failedCalls !== undefined) continue;
+    // Where a handoff through the closed list went is a line of that call, not another call: the
+    // trail keeps the call's own row, and the logs keep this one.
+    if (r.stage === "tool" && detail?.phase === "destination") continue;
     if (r.stage === "tool") {
       const rawOutput = detail?.output;
       const output =
@@ -1904,6 +1950,12 @@ export async function getConversationDetail(
     chatwootBaseUrl: chatwootLinkBase(conv.instance.deployment),
     accountId: conv.instance.accountId,
     trail,
+    channelFailures: await getConversationChannelFailures(
+      ctx,
+      id,
+      conv.chatwootInstanceId,
+      base,
+    ),
     usage: await getConversationUsage(ctx, id, base),
   };
 }
@@ -2001,6 +2053,18 @@ export async function getConversationMedia(
   };
 }
 
+// Set by an AUTOMATIC handoff (./held-release.ts): the bot the conversation was taken from, and the
+// caller's own condition, asked last before the write. A conversation that is no longer `pending`, or
+// that somebody else holds, refuses with ChatwootStatusConflictError, and the toggle is conditional on
+// `pending`.
+export interface AutomaticHandoff {
+  holderBotId: number | null;
+  // True opens with the bot's own token (`deps.botToken`), which Chatwoot treats as the bot asking for a
+  // person: every member of the inbox is notified. False opens with the instance admin token, quietly.
+  asBot: boolean;
+  stillValid?: () => Promise<boolean>;
+}
+
 // Handoff: optionally assign a specific human, then set status open so the attribution gate stops
 // the bot. assigneeId is the Chatwoot agent id.
 export async function handoffConversation(
@@ -2009,6 +2073,7 @@ export async function handoffConversation(
   assigneeId: number | null,
   deps: LoadChatwootClientDeps = {},
   base: PrismaClient = basePrisma,
+  automatic?: AutomaticHandoff,
 ): Promise<void> {
   const tenantId = requireTenant(ctx);
   const conv = await loadConvRef(ctx, id, base);
@@ -2017,6 +2082,22 @@ export async function handoffConversation(
     ...deps,
     base,
   });
+  if (automatic) {
+    // Read live and strictly: an unreadable conversation is a retry, never a licence to write.
+    const live = parseLiveConversation(
+      await client.getConversation(conv.chatwootConversationId),
+    );
+    if (live === null)
+      throw new Error("the conversation could not be read before the handoff");
+    if (
+      live.status !== "pending" ||
+      live.assigneeType === "User" ||
+      (live.assigneeType === "AgentBot" &&
+        live.assigneeId !== automatic.holderBotId) ||
+      (automatic.stillValid && !(await automatic.stillValid()))
+    )
+      throw new ChatwootStatusConflictError(conv.chatwootConversationId);
+  }
   // TWO REQUESTS, and either can fail on its own. The assignment landing and the toggle failing is a
   // conversation a person now holds, in Chatwoot, irreversibly — and an "on success" row would leave
   // that with nothing on the trail saying who put them there. The row follows the EFFECT, so a
@@ -2030,7 +2111,8 @@ export async function handoffConversation(
       assigned = true;
     }
     await client.toggleStatus(conv.chatwootConversationId, "open", {
-      asAdmin: true,
+      asAdmin: automatic?.asBot !== true,
+      ...(automatic ? { expectedStatus: "pending" } : {}),
     });
   } catch (err) {
     if (assigned) {
@@ -2059,14 +2141,19 @@ export async function handoffConversation(
   // happy path would then be missing for a conversation Chatwoot has already handed to a person.
   // So the row is written in a `finally`, from the best `after` known at that moment: the reconciled
   // state when the mirror got there, and the state Chatwoot accepted when it did not.
+
+  // Opening a `pending` conversation clears the bot that held it, so an automatic handoff leaves nobody.
+  const heldBefore = automatic
+    ? { assigneeType: null, assigneeId: null }
+    : { assigneeType: conv.assigneeType, assigneeId: conv.assigneeId };
   let landed: {
     status: string;
     assigneeType: string | null;
     assigneeId: number | null;
   } = {
     status: "open",
-    assigneeType: assigneeId !== null ? "User" : conv.assigneeType,
-    assigneeId: assigneeId ?? conv.assigneeId,
+    assigneeType: assigneeId !== null ? "User" : heldBefore.assigneeType,
+    assigneeId: assigneeId ?? heldBefore.assigneeId,
   };
   try {
     const { state } = await mirrorConsoleWrite(
@@ -2080,7 +2167,11 @@ export async function handoffConversation(
       // fallback would stamp a person onto a conversation that has none.
       {
         status: "open",
-        ...(assigneeId !== null ? { assigneeType: "User", assigneeId } : {}),
+        ...(assigneeId !== null
+          ? { assigneeType: "User", assigneeId }
+          : automatic
+            ? heldBefore
+            : {}),
       },
       // NO MARK, and it costs nothing here: this action hands the conversation to a PERSON, so the
       // fence the mark feeds is never reached — `conversationOwnershipNow` answers "not ours" first.
@@ -2093,7 +2184,9 @@ export async function handoffConversation(
     // is Chatwoot's answer and not this call's argument.
     landed = {
       status: state?.status ?? "open",
-      assigneeId: state ? state.assigneeId : (assigneeId ?? conv.assigneeId),
+      assigneeId: state
+        ? state.assigneeId
+        : (assigneeId ?? heldBefore.assigneeId),
       // NOTE: `User` only where THIS call put one there. An untargeted handoff makes no assignment
       // request and the open toggle auto-assigns nobody (`docs/chatwoot.md`), so with no usable
       // post-write state the holder is the one the conversation already had.
@@ -2101,7 +2194,7 @@ export async function handoffConversation(
         ? state.assigneeType
         : assigneeId !== null
           ? "User"
-          : conv.assigneeType,
+          : heldBefore.assigneeType,
     };
     broadcastConversationEvent(tenantId, {
       conversationId: String(id),
@@ -2202,60 +2295,20 @@ export async function requireAnsweringResponder(
       "errors.returnAgentNoBot",
     );
   }
-  // NOTE: and a config that actually builds, asked with the runtime's own loader (`skipExperiment`, so
-  // the probe enrols the thread in no experiment). A 4xx `AppError` or the loader's `null` refuses;
-  // anything else (a credential that fails to decrypt) is rethrown, not read as a blip. The whole
-  // guard is in docs/chatwoot.md ("Nothing to hand back to").
+  // NOTE: and a config that actually builds. The verdict is held, not thrown at once, because the
+  // loader's `null` also covers an agent just switched off or flipped to monitoring; the reason is
+  // chosen after the last reading, in the order the operator can act on: off, then observes, then not
+  // runnable. The whole guard is in docs/chatwoot.md ("Nothing to hand back to").
   if (runnableFor) {
-    const cfg = await runScopedOn(base, ctx, (db) =>
-      loadAgentConfig(
-        db,
-        {
-          tenantId: requireTenant(ctx),
-          instanceId: chatwootInstanceId,
-          conversationId: runnableFor.conversationId,
-          agentId,
-          threadId: runnableFor.threadId,
-        },
-        { skipExperiment: true },
-      ),
-    ).catch((err) => {
-      if (err instanceof AppError && err.statusCode < 500) return null;
-      throw err;
-    });
-    // The model has to build too: any throw from this side-effect-free constructor is
-    // deterministic, so it refuses. The verdict is held, not thrown here, because the loader's `null`
-    // also covers an agent just switched off or flipped to monitoring; the reason is chosen after the
-    // last reading, in the order the operator can act on: off, then observes, then not runnable.
-    let notRunnable: string | null =
-      cfg === null ? "config did not load" : null;
-    if (cfg) {
-      try {
-        createChatModel({
-          provider: cfg.mc.provider,
-          model: cfg.mc.model,
-          apiKey: cfg.apiKey,
-          baseURL: cfg.credentialBaseUrl ?? cfg.mc.baseURL ?? undefined,
-          temperature: cfg.mc.temperature,
-        });
-      } catch (err) {
-        logger.warn(
-          { err },
-          "conversations: the responder's model could not be built before the hand-back",
-        );
-        notRunnable = "the model could not be built";
-      }
-    }
-    // NOTE: a key where the provider needs one, which the constructor does not check for every
-    // provider (the `ChatOpenAI`-based ones accept `apiKey: ""` and fail on the first request). The
-    // rule is `config-health.ts`'s (all but `openai-compatible`), asked of the RESOLVED key.
-    if (
-      cfg !== null &&
-      cfg.mc.provider !== "openai-compatible" &&
-      cfg.apiKey.trim() === ""
-    ) {
-      notRunnable = "the provider needs a key and the agent has none";
-    }
+    const notRunnable = await runScopedOn(base, ctx, (db) =>
+      whyNotRunnable(db, {
+        tenantId: requireTenant(ctx),
+        instanceId: chatwootInstanceId,
+        conversationId: runnableFor.conversationId,
+        agentId,
+        threadId: runnableFor.threadId,
+      }),
+    );
     // A `test` agent not activated here answers nothing either (`isTestSilenced`, through
     // `episodeTestActivatedAt` since a redirect pair's activation can live on the sibling). Asked
     // last, on a fresh read of the agent that also re-asks the switch and the mode, because the
@@ -2717,11 +2770,38 @@ export async function returnConversationToAgent(
   try {
     if (botCanTakeIt) {
       attempted = true;
-      assigned = await client.assignAgentBot(
-        conv.chatwootConversationId,
-        ourAgentBotId,
-        { asAdmin: true },
-      );
+      // An automatic hand-back asks Chatwoot to check the holder in the same write, so a person who
+      // took the conversation since the read above keeps it. A Chatwoot without that route gets the
+      // plain assignment, after one more read: the time between the two is all that is left open.
+      const transferred =
+        expectedStatus !== undefined &&
+        expectedStatus !== "resolved" &&
+        live !== null &&
+        (await client.transferToAgentBot(
+          conv.chatwootConversationId,
+          ourAgentBotId,
+          {
+            status: expectedStatus,
+            assigneeType: live.assigneeType,
+            assigneeId: live.assigneeId,
+          },
+        ));
+      if (!transferred && expectedStatus !== undefined) {
+        const again = await readHolder();
+        if (
+          again === null ||
+          again.status !== expectedStatus ||
+          holderOtherThan(again) !== null
+        )
+          throw new ChatwootStatusConflictError(conv.chatwootConversationId);
+      }
+      assigned = transferred
+        ? "bot"
+        : await client.assignAgentBot(
+            conv.chatwootConversationId,
+            ourAgentBotId,
+            { asAdmin: true },
+          );
       answered = true;
       handedToBot = assigned === "bot";
     }
@@ -2765,9 +2845,10 @@ export async function returnConversationToAgent(
     if (
       !answered &&
       !toggled &&
-      err instanceof ChatwootApiError &&
-      err.status >= 400 &&
-      err.status < 500
+      (err instanceof ChatwootStatusConflictError ||
+        (err instanceof ChatwootApiError &&
+          err.status >= 400 &&
+          err.status < 500))
     )
       throw err;
     // Once a bot assignment was sent, neither the holder nor the status is known to be what it was

@@ -4,6 +4,7 @@ import basePrisma from "@/api/lib/prisma";
 import type { AgentConfig } from "@/graph/prepare";
 import { auditedSection } from "@/graph/prompt-audit";
 import { formatParts, partsInTimezone } from "@/graph/time";
+import { CHATWOOT_ID_RANGE, inRange } from "@/lib/number-range";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { xmlAttr, xmlEscape } from "@/lib/xml";
 import {
@@ -55,6 +56,9 @@ export interface OtherInboxesDeps {
     instanceId: bigint,
   ) => Promise<ChatwootClient>;
   arm?: typeof armOtherInboxSummary;
+  // Takes each summary the block finds owed instead of arming it, for a caller that may still stand
+  // down before using the block. Run, it arms as the read would have.
+  defer?: (arm: () => Promise<void>) => void;
 }
 
 // The listing a turn is already waiting on, per key: two turns of the same contact at once (messages
@@ -109,13 +113,17 @@ export async function armOtherInboxSummary(p: {
   // The Chatwoot inbox the conversation is in, whose provider decides how its senders are named.
   chatwootInboxId: number;
   agentId: bigint;
+  // The conversation's `/reset` boundary the read that found the summary owed was made under, which
+  // the job compares with the boundary when it runs.
+  resetAtMessageId: number | null;
   runAt: Date;
   base?: PrismaClient;
 }): Promise<void> {
+  const dedupeKey = summaryDedupeKey(p.instanceId, p.conversationId);
   await enqueueJobUnlessClaimed({
     tenantId: p.tenantId,
     kind: "OTHER_INBOX_SUMMARY",
-    dedupeKey: summaryDedupeKey(p.instanceId, p.conversationId),
+    dedupeKey,
     runAt: p.runAt,
     rearm: "new-work",
     payload: {
@@ -123,10 +131,71 @@ export async function armOtherInboxSummary(p: {
       conversationId: p.conversationId,
       chatwootInboxId: p.chatwootInboxId,
       agentId: String(p.agentId),
+      resetAtMessageId: p.resetAtMessageId,
     },
-    leaveLaterRun: () => true,
+    // A later run armed under the same boundary, or before the boundary was carried, stays where
+    // the interval or a retry backoff put it, as main leaves every later run. Any other is replaced;
+    // an arm under an older boundary than the run's never gets here.
+    leaveLaterRun: (row) => {
+      const armed = pendingBoundary(row.payload);
+      return armed === "legacy" || armed === p.resetAtMessageId;
+    },
+    // Any pending run, due or not, read under the key's row lock: an arm under an older boundary
+    // than the run's enqueues nothing.
+    stillWanted: async (db) => {
+      const pending = await db.schedulerJob.findFirst({
+        where: {
+          tenantId: p.tenantId,
+          kind: "OTHER_INBOX_SUMMARY",
+          dedupeKey,
+          status: "PENDING",
+        },
+        select: { payload: true },
+      });
+      return (
+        !pending ||
+        armMayReplace(p.resetAtMessageId, pendingBoundary(pending.payload))
+      );
+    },
     base: p.base,
   });
+}
+
+// Whether an arm may re-arm a pending job: its boundary is the job's or newer. No boundary is the
+// oldest, and boundaries compare by message id. A job armed before the boundary was carried, or
+// whose boundary is not one, has no boundary to defend.
+function armMayReplace(
+  arm: number | null,
+  job: number | null | "legacy" | "invalid",
+): boolean {
+  if (job === "legacy" || job === "invalid") return true;
+  if (arm === null) return job === null;
+  return job === null || arm >= job;
+}
+
+// A pending job's boundary, telling a payload armed before the boundary was carried (no key) from
+// one whose key is not a boundary, which the job refuses as invalid.
+function pendingBoundary(
+  payload: unknown,
+): number | null | "legacy" | "invalid" {
+  if (
+    typeof payload === "object" &&
+    payload !== null &&
+    !("resetAtMessageId" in payload)
+  )
+    return "legacy";
+  const armed = armedBoundary(payload);
+  return armed === undefined ? "invalid" : armed;
+}
+
+// The boundary a summary job's payload was armed under: `undefined` for a payload armed before the
+// boundary was carried, and for one that is not a valid boundary.
+export function armedBoundary(payload: unknown): number | null | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined;
+  if (!("resetAtMessageId" in payload)) return undefined;
+  const v = (payload as { resetAtMessageId: unknown }).resetAtMessageId;
+  if (v === null) return null;
+  return typeof v === "number" && inRange(v, CHATWOOT_ID_RANGE) ? v : undefined;
 }
 
 type EntryContent =
@@ -356,12 +425,13 @@ export async function withOtherInboxesContext(
   }
 
   const arm = deps.arm ?? armOtherInboxSummary;
-  const armOnce = async (
+  const armNow = async (
     conversationId: number,
     chatwootInboxId: number,
     runAt: Date,
   ) => {
-    const key = `${args.tenantId}:${summaryDedupeKey(args.instanceId, conversationId)}`;
+    // The boundary is part of the key: an arm read before a `/reset` holds back no arm read after it.
+    const key = `${args.tenantId}:${summaryDedupeKey(args.instanceId, conversationId)}:${resets.get(conversationId) ?? ""}`;
     const last = armedAt.get(key);
     if (last !== undefined && now() - last < ARM_DEBOUNCE_MS) return;
     remember(armedAt, key, now());
@@ -372,6 +442,7 @@ export async function withOtherInboxesContext(
         conversationId,
         chatwootInboxId,
         agentId: cfg.agentId,
+        resetAtMessageId: resets.get(conversationId) ?? null,
         runAt,
         base,
       });
@@ -383,6 +454,39 @@ export async function withOtherInboxesContext(
         conversationId,
       );
     }
+  };
+  // A deferred arm runs later, and a `/reset` of the conversation in between retires its summary job:
+  // it arms only while the boundary is the one this read was made under, and an unreadable boundary
+  // leaves the summary to the next read.
+  const armOnce = async (
+    conversationId: number,
+    chatwootInboxId: number,
+    runAt: Date,
+  ) => {
+    if (!deps.defer) return armNow(conversationId, chatwootInboxId, runAt);
+    const boundary = resets.get(conversationId) ?? null;
+    deps.defer(async () => {
+      const row = await runScopedOn(base, sysCtx(args.tenantId), (db) =>
+        db.conversation.findFirst({
+          where: {
+            tenantId: args.tenantId,
+            chatwootInstanceId: args.instanceId,
+            chatwootConversationId: conversationId,
+          },
+          select: { resetAtMessageId: true },
+        }),
+      ).catch((err: unknown) => {
+        logger.warn(
+          { err },
+          "other-inboxes: could not read the reset boundary of conversation %d; leaving its summary owed",
+          conversationId,
+        );
+        return undefined;
+      });
+      if (row === undefined) return;
+      if ((row?.resetAtMessageId ?? null) !== boundary) return;
+      await armNow(conversationId, chatwootInboxId, runAt);
+    });
   };
 
   const entries = await Promise.all(

@@ -1,11 +1,12 @@
 import { Elysia, t } from "elysia";
-import { doc, errors } from "@/api/lib/openapi";
+import { doc, errors, NO_TENANT_SELECTOR } from "@/api/lib/openapi";
 import metricsPrisma from "@/api/lib/prisma-metrics";
 import { tRanged } from "@/api/lib/ranged";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
 import { requireDbId } from "@/lib/db-id";
 import { instanceIdentity } from "@/lib/instance";
+import { ALERT_CATEGORIES } from "@/modules/instance-health/categories";
 import {
   createInstanceAlertChannel,
   deleteInstanceAlertChannel,
@@ -30,6 +31,7 @@ import { INSTANCE_THRESHOLD_RANGES } from "@/modules/instance-health/signals";
 // a session or a fleet API key; a tenant principal is refused by the role gate and by the service.
 // The services throw these translationKeys; declared here for the API i18n extractor.
 // translate('errors.unknownInstanceSignal', 'Unknown instance signal: {{signal}}')
+// translate('errors.unknownInstanceAlertCategory', 'Unknown alert category: {{category}}')
 // translate('errors.instanceChannelNeedsUrl', 'This channel has no URL yet: set it before enabling or testing it')
 // translate('errors.alertChannelNotFound', 'Alert channel not found')
 // translate('errors.noUpdatableFields', 'No updatable fields provided')
@@ -56,6 +58,8 @@ export const instanceHealthController = new Elysia({
   tags: ["Instance health"],
 })
   .use(tenancyPlugin)
+  // A SUPER_ADMIN reads and tunes the instance itself: no tenant to pick.
+  .guard({ detail: NO_TENANT_SELECTOR })
   .get(
     "/",
     async ({ tenantContext }) => {
@@ -103,7 +107,7 @@ export const instanceHealthController = new Elysia({
       }),
       detail: doc(
         "Read the database screen",
-        "Returns the database's own figures: the two statement signals (timeouts per minute, slowest mean as a share of the budget) with their value, threshold and state against it; pg_stat_statements deltas over the window (top statements by total and by mean time, with calls, rows, the mean as a share of DB_TX_TIMEOUT_MS and a mean-time series; or, without the extension, how to enable it), the statements that hit their statement_timeout with the plan captured under the scope they ran in and the window's count of them, the size of the screen's tables and their growth, per table its size, growth, tuples, dead-row ratio, whether autovacuum is overdue and vacuum times, never-scanned indexes and the tables read most by sequential scan. Statement texts are normalized by Postgres ($N for every value).",
+        "The database's figures over the window: the two statement signals against their thresholds, the top statements from pg_stat_statements (or how to enable it) and the statements that hit `statement_timeout`, with their plans. Per table it gives size, growth, dead rows and vacuum state, plus never-scanned indexes and the tables most read by sequential scan. Statement texts are normalized by Postgres.",
       ),
       response: errors(401, 403, 422, 503),
     },
@@ -153,10 +157,15 @@ export const instanceHealthController = new Elysia({
           maxLength: 2048,
           description: "Delivery url; stored encrypted, returned only masked.",
         }),
+        categories: t.Optional(
+          t.Array(t.String(), {
+            description: `Categories this channel alerts on (${ALERT_CATEGORIES.join(", ")}): each one stands for its signals, including signals added to it later. With neither categories nor signals, the channel starts with every category but job_rates (the per-kind rates).`,
+          }),
+        ),
         signals: t.Optional(
           t.Array(t.String(), {
             description:
-              "Signals this channel alerts on; empty or absent means all.",
+              "Single signals this channel alerts on besides its categories. Signals with no categories means exactly those signals; an empty list with no categories means every signal.",
           }),
         ),
         secret: t.Optional(
@@ -204,9 +213,15 @@ export const instanceHealthController = new Elysia({
             description: "New delivery url.",
           }),
         ),
+        categories: t.Optional(
+          t.Array(t.String(), {
+            description: `Categories (${ALERT_CATEGORIES.join(", ")}). The selection is replaced as a whole: sending only categories clears the single signals, sending only signals clears the categories, and both empty means every signal.`,
+          }),
+        ),
         signals: t.Optional(
           t.Array(t.String(), {
-            description: "Replaces the signal allowlist; [] means all.",
+            description:
+              "Single signals taken besides the categories; see categories for how the selection is replaced.",
           }),
         ),
         secret: t.Optional(

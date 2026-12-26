@@ -7,6 +7,7 @@ import {
   hasNoConsoleControl,
   sentFromPatch,
   snoozedFollowUpStepField,
+  turnRulePatternField,
   UNDRAWN_TOOL_NOTES,
 } from "@/client/lib/editorRefusal";
 import { NATIVE_TOOL_NAMES } from "@/graph/tools/catalog";
@@ -46,12 +47,12 @@ function everyCappedPath(): string[] {
   return collectOversizedTextChanges(bag, undefined).map((o) => o.path);
 }
 
-// The thirteen native tools accept a note and the console draws three. The other ten can only have
+// Every native tool accepts a note and the console draws four. The others can only have
 // been written through REST or MCP, so a refusal about one has nowhere to send anybody, and saying
 // "go to the Tools tab" about a control that is not there is worse than saying nothing.
 
 describe("editorTargetFor", () => {
-  test("every capped field either has a place in the editor or is one of the ten with no control", () => {
+  test("every capped field either has a place in the editor or is one of the notes with no control", () => {
     // Every capped field with a textarea must be mapped, e.g. `availability.awayMessage` and
     // `contactAuth.denyMessage` on the Behavior tab; otherwise the warning says the console has no
     // field for it.
@@ -62,6 +63,26 @@ describe("editorTargetFor", () => {
     // `editorTargetFor` never consults that list, so this says the map's gaps are exactly the notes
     // the editor draws no field for, nothing more and nothing less.
     expect(unplaced.sort()).toEqual([...UNDRAWN_TOOL_NOTES].sort());
+  });
+
+  // The bug it catches: a rule's pattern the server refused had a mark and no place, so a save
+  // from another tab showed the sentence with no link to the rule.
+  test("a turn review rule's pattern lands on the Turn review section, from any tab", () => {
+    for (const field of [0, 7].map(turnRulePatternField))
+      expect(editorTargetFor(field, { guardrailsEnabled: true })).toEqual({
+        tab: "guardrails",
+        sectionId: "gr-turn-review",
+      });
+    // With the guardrails off the section is not drawn, and the jump goes to their switch.
+    expect(editorTargetFor(turnRulePatternField(0))).toEqual({
+      tab: "guardrails",
+      sectionId: "gr-model",
+    });
+    expect(
+      editorTargetFor("guardrails.turnReview.rules.0.note", {
+        guardrailsEnabled: true,
+      }),
+    ).toBeNull();
   });
 
   test("the two copy fields the customer reads land on their own sections", () => {
@@ -122,6 +143,18 @@ describe("editorTargetFor", () => {
     ).toEqual({ tab: "guardrails", sectionId: "gr-policy" });
   });
 
+  test("the follow-up model's key lands on the section that draws its picker", () => {
+    const at = (followUpEnabled: boolean, snoozedFollowUpEnabled: boolean) =>
+      editorTargetFor("settings.followUpModel.credentialRef", {
+        ladders: { followUpEnabled, snoozedFollowUpEnabled },
+      })?.sectionId;
+    expect([at(true, false), at(true, true), at(false, true)]).toEqual([
+      "proactive",
+      "proactive",
+      "snoozedFollowUp",
+    ]);
+  });
+
   test("a grant id is not an input, and is not placed", () => {
     // NOTE: `bigOrThrow` names five id fields, and every one is filled by a picker from the catalog
     // (ToolGrantsEditor builds each grant from `inst.id`). Nothing in the console types one, so the
@@ -161,8 +194,11 @@ function view(over: Partial<EditorControlsShown> = {}): EditorControlsShown {
     guardrailsGroundingModelShown: true,
     followUpEnabled: true,
     followUpSteps: 2,
+    turnRules: 0,
+    turnRulesShown: true,
     snoozedFollowUpEnabled: true,
     snoozedFollowUpSteps: [1, 2],
+    followUpModelShown: true,
     ...over,
   };
 }
@@ -172,13 +208,13 @@ describe("hasNoConsoleControl", () => {
     // NOTE: the claim has to be DERIVABLE, not inferred from this map having no entry: an absent
     // target would say `settings.modelFallback.model` or `observability.fullDetailUntil` can only be
     // changed through the API, about pickers that are on screen. `toolGuidance` is the one closed
-    // set: thirteen names in NATIVE_TOOL_NAMES, three drawn.
+    // set: every name in NATIVE_TOOL_NAMES, four drawn.
     for (const f of UNDRAWN_TOOL_NOTES) {
       expect(hasNoConsoleControl(f), f).toBe(true);
       // Both wire spellings, since the credential producer prefixes and the text one does not.
       expect(hasNoConsoleControl(`settings.${f}`), f).toBe(true);
     }
-    expect(UNDRAWN_TOOL_NOTES.length).toBe(NATIVE_TOOL_NAMES.length - 3);
+    expect(UNDRAWN_TOOL_NOTES.length).toBe(NATIVE_TOOL_NAMES.length - 4);
   });
 
   test("never for a value the console draws, mapped or not", () => {
@@ -288,6 +324,7 @@ describe("editorRefusalFields", () => {
         { modelFallbackChosen: false },
         ["settings.modelFallback.credentialRef"],
       ],
+      [{ followUpModelShown: false }, ["settings.followUpModel.credentialRef"]],
       [
         { followUpEnabled: false },
         [followUpStepField(0), followUpStepField(1)],
@@ -349,6 +386,33 @@ describe("editorRefusalFields", () => {
     expect(drawn).toContain(followUpStepField(0));
     expect(drawn).toContain(followUpStepField(1));
     expect(drawn).not.toContain(followUpStepField(2));
+  });
+
+  // The bug it catches: the server refused a rule's pattern under a name the editor did not
+  // know, so no tab was pointed at and the field stayed unmarked.
+  test("a turn review rule's pattern is a field the editor owns, drawn while the rules are", () => {
+    const shown = editorRefusalFields(
+      view({ tab: "guardrails", turnRules: 2, turnRulesShown: true }),
+    );
+    const names = [0, 1].map(turnRulePatternField);
+    expect(names).toEqual([
+      "guardrails.turnReview.rules.0.pattern",
+      "guardrails.turnReview.rules.1.pattern",
+    ]);
+    for (const name of names) {
+      expect(shown.owned).toContain(name);
+      expect(shown.drawn).toContain(name);
+    }
+    expect(shown.owned).not.toContain(turnRulePatternField(2));
+    // Owned and not drawn behind another tab, or with the rules hidden.
+    for (const hidden of [
+      view({ tab: "behavior", turnRules: 2 }),
+      view({ tab: "guardrails", turnRules: 2, turnRulesShown: false }),
+    ]) {
+      const f = editorRefusalFields(hidden);
+      expect(f.owned).toContain(names[0] as string);
+      expect(f.drawn).not.toContain(names[0] as string);
+    }
   });
 
   test("the snoozed follow-up notes stop where each cadence's step list does", () => {

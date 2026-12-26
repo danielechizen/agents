@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
+import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import { resetLandedAfter } from "@/graph/reset-episode";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
@@ -170,6 +171,45 @@ export async function advanceHandledWatermark(
   });
 }
 
+// What the conversation's own columns already decide about a claim, before any message row is read.
+// The claim asks it under the row lock and the read-only peek without one, so the two cannot disagree.
+function scalarClaimRefusal(
+  row: { claimed: number | null; handled: number | null; floor: number | null },
+  params: {
+    toMessageId: number;
+    maxHandledAllowed: number | null;
+    initiatedBy: "automatic" | "operator" | "transfer";
+  },
+  lowest: number,
+): "claimed" | "handled" | null {
+  // The per-message floor decides which era answers. At or below it no rows exist, so the
+  // scalars answer in full (which keeps a redelivery from before the table from being answered
+  // twice); above it the absence of a row is evidence, because every decision there writes one.
+  const reachesBelowFloor = row.floor === null || lowest <= row.floor;
+  const overturnsSilence = params.initiatedBy !== "automatic";
+  if (
+    reachesBelowFloor &&
+    row.claimed !== null &&
+    row.claimed >= params.toMessageId
+  ) {
+    return "claimed";
+  }
+  // NOTE: for the operator the ceiling also applies above the floor. The click ignores
+  // dispensals, so a skip recorded between its read of the mark and this claim would otherwise
+  // be walked over. Automatic callers get that protection from the claim rows and need only the
+  // below-floor check.
+  if (
+    (reachesBelowFloor || overturnsSilence) &&
+    params.initiatedBy !== "transfer" &&
+    row.handled !== null &&
+    (params.maxHandledAllowed === null ||
+      row.handled > params.maxHandledAllowed)
+  ) {
+    return "handled";
+  }
+  return null;
+}
+
 // The reply claim every posting path takes, so one set of messages has one winner. Not the watermark,
 // which also moves on deliberate skips and cannot say "did anything claim to answer this".
 //
@@ -194,6 +234,11 @@ export async function claimReplyBurst(params: {
   // is the closing line of a hand-over this turn completed: it overturns silences too, with no
   // handled ceiling, since the silence was the gate reading the conversation as the team's.
   initiatedBy: "automatic" | "operator" | "transfer";
+  // Messages this reply also answers without deciding the claim: an older message whose own turn
+  // stood down as superseded, whose words the newer turn's model read. Written CLAIMED in the same
+  // transaction once the claim is won, so a redelivery of one finds it answered. A message a row or a
+  // dispensal range already decides keeps that decision, and none is written at or below the floor.
+  alsoAnswers?: readonly number[];
   base?: PrismaClient;
 }): Promise<ReplyClaimOutcome> {
   const base = params.base ?? basePrisma;
@@ -228,30 +273,10 @@ export async function claimReplyBurst(params: {
       // NOTE: conversation deleted under a running turn: nothing may be posted for it.
       if (row === undefined) return { won: false, reason: "claimed" };
 
-      // The per-message floor decides which era answers. At or below it no rows exist, so the
-      // scalars answer in full (which keeps a redelivery from before the table from being answered
-      // twice); above it the absence of a row is evidence, because every decision there writes one.
       const floor = row.floor;
-      const reachesBelowFloor = floor === null || lowest <= floor;
       const overturnsSilence = params.initiatedBy !== "automatic";
-      if (reachesBelowFloor && row.claimed !== null) {
-        if (row.claimed >= params.toMessageId) {
-          return { won: false, reason: "claimed" };
-        }
-      }
-      // NOTE: for the operator the ceiling also applies above the floor. The click ignores
-      // dispensals, so a skip recorded between its read of the mark and this claim would otherwise
-      // be walked over. Automatic callers get that protection from the claim rows and need only the
-      // below-floor check.
-      if (
-        (reachesBelowFloor || overturnsSilence) &&
-        params.initiatedBy !== "transfer" &&
-        row.handled !== null &&
-        (params.maxHandledAllowed === null ||
-          row.handled > params.maxHandledAllowed)
-      ) {
-        return { won: false, reason: "handled" };
-      }
+      const refusal = scalarClaimRefusal(row, params, lowest);
+      if (refusal) return { won: false, reason: refusal };
 
       // Membership of the actual ids, not overlap with the interval they span: a burst is not
       // dense, so a range can intersect its hull without covering any member. Counted per message so
@@ -336,13 +361,137 @@ export async function claimReplyBurst(params: {
             : {}),
         },
       });
-      return { won: true };
+      const eraFloor = floor ?? Math.max(row.handled ?? 0, row.claimed ?? 0);
+      const extra = [...new Set(params.alsoAnswers ?? [])]
+        .filter((m) => m > eraFloor && !ids.includes(m))
+        .sort((a, b) => a - b);
+      if (extra.length === 0) return { won: true };
+      const also = await db.$queryRaw<Array<{ message_id: number }>>`
+          INSERT INTO "message_reply_claims"
+                 ("tenant_id", "conversation_id", "message_id", "reason")
+          SELECT ${params.tenantId}, ${params.conversationDbId}, m, 'CLAIMED'::"ReplyClaimReason"
+            FROM unnest(${extra}::int[]) AS m
+           WHERE NOT EXISTS (
+                   SELECT 1 FROM "message_reply_claims" r
+                    WHERE r."conversation_id" = ${params.conversationDbId}
+                      AND r."message_id" = m)
+             AND NOT EXISTS (
+                   SELECT 1 FROM "reply_dispensals" d
+                    WHERE d."conversation_id" = ${params.conversationDbId}
+                      AND m <= d."to_message_id"
+                      AND (d."from_message_id" IS NULL OR m > d."from_message_id"))
+           ORDER BY m
+              ON CONFLICT ("conversation_id", "message_id") DO NOTHING
+           RETURNING "message_id"`;
+      return also.length > 0
+        ? { won: true, alsoClaimed: also.map((r) => r.message_id) }
+        : { won: true };
     },
   ).catch((e): ReplyClaimOutcome => {
     if (e instanceof LostReplyClaim) {
       return { won: false, reason: partial ? "partial" : "claimed" };
     }
     throw e;
+  });
+}
+
+// What `claimReplyBurst` would answer now, without its lock or its insert: `loss` is the reason it would
+// report (null: it would win), `decided` how much of the burst the per-message rows its insert collides
+// with cover (`all`, `some` with every other member still open, `none`). A `CLAIMED` row was taken after
+// its turn read the message; a `DISPENSED` one was written by id by whatever decided not to answer it,
+// and counts only for an automatic caller, since the operator's click overturns it. It does not say the
+// thread holds the message, so `dispensedIds` names the members only such a row decides. The handled
+// mark and a dispensal range cover a span, so they never count. Only a loss is decisive: claims only
+// accumulate, and the real claim still settles a race. A read that fails is inconclusive.
+export async function peekReplyClaim(params: {
+  tenantId: bigint;
+  conversationDbId: bigint;
+  toMessageId: number;
+  maxHandledAllowed: number | null;
+  messageIds: readonly number[];
+  initiatedBy: "automatic" | "operator" | "transfer";
+  base?: PrismaClient;
+}): Promise<ReplyClaimPeek> {
+  const ids = [...new Set(params.messageIds)].sort((a, b) => a - b);
+  const lowest = ids[0];
+  if (lowest === undefined)
+    return { loss: "claimed", decided: "none", dispensedIds: [] };
+  const overturnsSilence = params.initiatedBy !== "automatic";
+  return runScopedOn(
+    params.base ?? basePrisma,
+    sysCtx(params.tenantId),
+    async (db): Promise<ReplyClaimPeek> => {
+      // One statement, so the floor and the rows come from one snapshot: a first claim landing
+      // between two reads would pair a stale null floor with its fresh row.
+      const each = await db.$queryRaw<
+        Array<{
+          claimed: number | null;
+          handled: number | null;
+          floor: number | null;
+          id: number;
+          replied: boolean;
+          held: boolean;
+          ranged: boolean;
+        }>
+      >`SELECT c."last_replied_message_id" AS "claimed",
+             c."last_handled_message_id" AS "handled",
+             c."reply_claim_floor_message_id" AS "floor",
+             m AS "id",
+             EXISTS (SELECT 1 FROM "message_reply_claims" r
+                      WHERE r."conversation_id" = c."id"
+                        AND r."message_id" = m
+                        AND r."reason" = 'CLAIMED'::"ReplyClaimReason") AS "replied",
+             EXISTS (SELECT 1 FROM "message_reply_claims" r
+                      WHERE r."conversation_id" = c."id"
+                        AND r."message_id" = m) AS "held",
+             EXISTS (SELECT 1 FROM "reply_dispensals" d
+                      WHERE d."conversation_id" = c."id"
+                        AND m <= d."to_message_id"
+                        AND (d."from_message_id" IS NULL OR m > d."from_message_id")) AS "ranged"
+        FROM "conversations" c
+       CROSS JOIN unnest(${ids}::int[]) AS m
+       WHERE c."id" = ${params.conversationDbId}`;
+      const row = each[0];
+      if (row === undefined)
+        return { loss: "claimed", decided: "none", dispensedIds: [] };
+      // The row the claim's insert collides with, the same predicate as its `ON CONFLICT`.
+      const rowRefuses = (m: (typeof each)[number]): boolean =>
+        overturnsSilence ? m.replied : m.held;
+      const open = (m: (typeof each)[number]): boolean =>
+        !m.held && !m.ranged && row.floor !== null && m.id > row.floor;
+      const decided: ReplyClaimPeek["decided"] = each.every(rowRefuses)
+        ? "all"
+        : each.some(rowRefuses) && each.every((m) => rowRefuses(m) || open(m))
+          ? "some"
+          : "none";
+      const dispensedIds = each
+        .filter((m) => rowRefuses(m) && !m.replied)
+        .map((m) => m.id);
+      const refusal = scalarClaimRefusal(row, params, lowest);
+      if (refusal) return { loss: refusal, decided, dispensedIds };
+      const dispensed = each.filter((m) => m.ranged).length;
+      if (!overturnsSilence && dispensed > 0) {
+        return {
+          loss: dispensed === ids.length ? "dispensed" : "partial",
+          decided,
+          dispensedIds,
+        };
+      }
+      const taken = each.filter(rowRefuses).length;
+      if (taken === 0) return { loss: null, decided: "none", dispensedIds: [] };
+      return {
+        loss: taken === ids.length ? "claimed" : "partial",
+        decided,
+        dispensedIds,
+      };
+    },
+  ).catch((err): ReplyClaimPeek => {
+    logger.warn(
+      { err },
+      "reply claim peek failed (conv=%s); the claim decides",
+      String(params.conversationDbId),
+    );
+    return { loss: null, decided: "none", dispensedIds: [] };
   });
 }
 
@@ -567,13 +716,25 @@ export function selectOpenMessages(
 }
 
 export type ReplyClaimOutcome =
-  | { won: true }
+  // `alsoClaimed`: the older messages this claim wrote, present only when there are any.
+  | { won: true; alsoClaimed?: number[] }
   | {
       won: false;
       // `partial`: part of the set was free and part was not. The refusal is still whole, but nothing
       // is coming for the unclaimed messages, so the flush reschedules on this reason and no other.
       reason: "claimed" | "handled" | "dispensed" | "partial";
     };
+
+export type ReplyClaimLoss = Extract<
+  ReplyClaimOutcome,
+  { won: false }
+>["reason"];
+
+export type ReplyClaimPeek = {
+  loss: ReplyClaimLoss | null;
+  decided: "all" | "some" | "none";
+  dispensedIds: number[];
+};
 
 // The rollback signal for the all-or-nothing insert above. A thrown error is what aborts the
 // interactive transaction; returning early would COMMIT the partial rows, which is the one outcome

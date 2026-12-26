@@ -2,10 +2,11 @@ import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import {
   AIMessage,
   type BaseMessage,
+  HumanMessage,
   type MessageContent,
   RemoveMessage,
   SystemMessage,
-  type ToolMessage,
+  ToolMessage,
 } from "@langchain/core/messages";
 import type {
   StructuredToolInterface,
@@ -31,6 +32,7 @@ import {
   type PermitWaitInfo,
   runModelCall,
 } from "@/graph/model-limit";
+import { quotedHistory } from "@/graph/quote";
 import { countMessageTokens } from "@/graph/token-count";
 import {
   USAGE_MODEL_METADATA_KEY,
@@ -42,6 +44,10 @@ import {
   providerFailure,
 } from "@/lib/provider-failure";
 import type { PermitClass } from "@/lib/semaphore";
+import {
+  boundToolDescription,
+  type TurnReviewFeedback,
+} from "@/modules/guardrails/turn-review";
 import { hiddenNotesOf, hiddenNotesThisTurn } from "./anthropic-progress-notes";
 import {
   clientToolsNode,
@@ -50,10 +56,25 @@ import {
 } from "./client-tools";
 import { setAsideContradictedHandoffs } from "./contradicted-handoff";
 import {
+  calledOffTerminator,
   calledOffToolResult,
+  callsRefusedByReview,
   droppedCallCount,
   droppedCallsStamp,
+  isJsonHeld,
+  isTurnRuleVeto,
+  markedDeclaredActed,
+  markedHandedBack,
+  markedJsonHeld,
+  markedNoEffect,
+  markedRuleRedo,
+  markedSetAside,
+  pairedResults,
+  TURN_RULE_NOTE_TAG,
+  turnReviewHeldToolResult,
+  wasHandedBack,
 } from "./markers";
+import { setAsideReviewedCalls } from "./reviewed-calls";
 import {
   admitRevisionCalls,
   type RevisionInfo,
@@ -67,15 +88,30 @@ import {
   SKIP_REPLY_TOOL,
   saysNothing,
   skipReplyRan,
+  writesJson,
 } from "./silence";
+import { inCallScope } from "./tools/call-scope";
+import type { NativeToolName, RagToolName } from "./tools/catalog";
 import {
   type CallReport,
   fenceReporterOf,
+  reportsNothingDone,
   withFenceReporter,
 } from "./tools/fence-report";
-import { isReadTool } from "./tools/reads";
+import { isMcpArgumentRefusal } from "./tools/mcp";
+import { isReadOnlyTool, isReadTool } from "./tools/reads";
+import { isSchemaRefusal } from "./tools/refusal-log";
+import {
+  carriesSensitiveTool,
+  markedSensitive,
+  SENSITIVE_KWARG,
+  sensitiveToolNames,
+  stepCallsSensitiveTool,
+} from "./tools/sensitive";
 import { unansweredInputs } from "./unanswered-inputs";
 
+// The node that marks history a sensitive tool names before the first model round (buildAgentGraph).
+export const SENSITIVE_HISTORY_NODE = "sensitive_history";
 // The second provider as the graph needs it: the built model plus the two labels that name it on
 // the usage row and the flow trail. Built and bounded by `prepare.buildModelAndGraph`; the node only
 // ever calls it.
@@ -86,6 +122,8 @@ export interface FallbackModel {
   // The deadline on each call to it. Absent means `PRIMARY_TIMEOUT_MS`, the ceiling its SDK is built
   // with, which the Google adapter drops and this race holds.
   deadlineMs?: number;
+  // Whether the agent's own model dials its vendor's fixed host (see `ModelFallback`).
+  primaryOnVendorHost: boolean;
 }
 
 // Minimal functional supervisor: an agent node over the persisted message history, with an
@@ -94,6 +132,12 @@ export interface FallbackModel {
 // each incoming message resumes the conversation. The system prompt is config (prepended per
 // turn), not part of the persisted history. Subgraphs (qualifier, proposal_writer, kanban_mover,
 // human_handoff) graft onto this skeleton in later increments.
+
+// A replacement the agent node decided, with the message it replaces as the node read it.
+export interface UnwrittenReplacement {
+  original: BaseMessage;
+  replacement: BaseMessage;
+}
 
 export interface BuildAgentGraphParams {
   model: BaseChatModel;
@@ -148,6 +192,13 @@ export interface BuildAgentGraphParams {
     dropped: number;
     tokens: number;
   }) => void;
+  // Fired on every model round with the history that round reads, after the ceiling: what the
+  // reply that round writes was generated from.
+  onHistoryRead?: (history: readonly BaseMessage[]) => void;
+  // Fired on every model round with the WHOLE thread as the checkpoint holds it, before the repair of
+  // dangling calls and the ceiling cut it: whether a reply the round reads quotes a sensitive result is
+  // decided from what the thread holds, not from the window (sensitive.ts, TurnValueLog).
+  onThreadRead?: (thread: readonly BaseMessage[]) => void;
   // Fired on the round that took unanswered tool calls out of the history (see
   // `repairDanglingToolCalls`), with how many. Once per repair: the repaired message is written back
   // to the thread, so no later round or turn finds the same calls again.
@@ -178,6 +229,10 @@ export interface BuildAgentGraphParams {
   // read around each tool step: a step that grew it was refused somewhere, and the turn goes on so
   // the model can see why. Absent reads as nothing refused.
   noEffectCount?: () => number;
+  // On such a turn, whether the answer it owes has left (a note turn's note, job.ts): until it has, a
+  // step of writes alone does not end the turn, since the model has yet to read what they returned
+  // and answer. Absent reads as answered.
+  answerSent?: () => boolean;
   // What the model is told about a spoken reply, asked on EVERY round: the notice's text while the
   // reply still goes as a voice note, null once it does not (the model chose text, or the customer
   // asked for text mid-turn), so no later round forbids the lists text was chosen to carry. It travels
@@ -208,10 +263,20 @@ export interface BuildAgentGraphParams {
   retrySilence?: () => boolean;
   // Fired once when that retry ran, with what the second answer did, for the turn's trail.
   onSilenceRetry?: (info: SilenceRetryInfo) => void;
+  // A reply may carry JSON (`limits.allowJsonReply`). Off, one that does is never delivered: it is
+  // asked again under the silence retry's budget, or emptied (`writesJson`).
+  allowJsonReply?: boolean;
+  // Fired each time a final answer carrying JSON is held back, retried or emptied, with the text held,
+  // so the caller can report it or send it where JSON is allowed.
+  onJsonHeldBack?: (text: string) => void;
   // The factual-grounding review (modules/guardrails/grounding-gate.ts), asked with the turn as it
   // would end: the history plus the final answer. A note back means "revise": the model is asked once
   // more with it, and only that second answer returns to the thread. Asked at most once per invocation.
-  reviewReply?: (turn: BaseMessage[], reply: string) => Promise<string | null>;
+  // The note's `instruction` is fixed text for a system message, its `feedback` is data sent apart.
+  reviewReply?: (
+    turn: BaseMessage[],
+    reply: string,
+  ) => Promise<TurnReviewFeedback | null>;
   // Asked when a note comes back: the rewrite may then call the plan's sources that are reads, up to
   // its cap, and what it writes is reviewed once by `review`. Absent or null, the rewrite runs without
   // tools and is not reviewed again.
@@ -219,10 +284,57 @@ export interface BuildAgentGraphParams {
   // Fired with the rewrite's text after a revise ("" when there is none), so the caller can stop a
   // refused draft that would otherwise be recovered and delivered.
   onReplyRevised?: (text: string) => void;
+  // Fired when the agent node throws after deciding replacements for messages already in the thread
+  // (a recovered draft a review refused, a JSON draft held back), each with the message it replaces
+  // as the checkpoint holds it: a node that throws writes nothing, so the caller writes them
+  // (`writeUnwrittenReplacements`), and no later invoke reads a refused draft as said.
+  onUnwrittenReplacements?: (drafts: UnwrittenReplacement[]) => void;
   // Whether the caller would deliver the reply written beside an earlier call when the turn ends on
   // an empty answer (the runtime's recovery). Absent means it would not, and that text is not
   // reviewed: only what goes out is.
   recoversReply?: () => boolean;
+  // The turn review (modules/guardrails/turn-review.ts). `reviewCall` is asked in the tools node for
+  // each write call of a step, before it runs: a note back answers the call without running it, and
+  // the turn goes on. `reviewTurnReply` is asked on the final answer, before `reviewReply`: a note
+  // back asks the model once more with it and the whole toolset, so it can make the call it skipped.
+  reviewCall?: (
+    turn: BaseMessage[],
+    call: { name: string; args: unknown; id?: string },
+    opts?: {
+      alongside?: { name: string; args: unknown }[];
+      // The call's place among the calls of its step, from 0.
+      index?: number;
+      // The calls of the step that may run, each with its place as written when known.
+      step?: readonly {
+        name: string;
+        args: unknown;
+        id?: string;
+        index?: number;
+      }[];
+      instructions?: string;
+      tools?: Readonly<Record<string, string>>;
+      readTools?: Readonly<Record<string, string>>;
+    },
+  ) => Promise<string | null>;
+  // Which write calls `reviewCall` wants to see, by name. Absent means every one. A call it does
+  // not want runs as a call of a turn with no review.
+  reviewsCall?: (name: string, turn: BaseMessage[]) => boolean;
+  // `canRedo: false` is the stalled exit, where no model call is left: a flagged reply then meets the
+  // fallback at once, and the note only says it was flagged.
+  reviewTurnReply?: (
+    turn: BaseMessage[],
+    reply: string,
+    opts?: {
+      canRedo: boolean;
+      callable?: readonly string[];
+      instructions?: string;
+      tools?: Readonly<Record<string, string>>;
+      readTools?: Readonly<Record<string, string>>;
+    },
+  ) => Promise<TurnReviewFeedback | null>;
+  // Whether the turn review held a step it could not judge (`onFailure: "hold"`): the tool node then
+  // runs nothing more and ends the round, so the caller hands the conversation over before any write.
+  turnReviewHalted?: () => boolean;
   // Tools the host application runs in the browser (see ./client-tools.ts). A call to one suspends
   // the turn instead of running. Absent on every path but the client channel.
   clientToolNames?: ReadonlySet<string>;
@@ -251,6 +363,10 @@ export interface SilenceRetryInfo {
 export const SILENCE_RETRY_MARK =
   "[Sistema] Este turno terminou sem mensagem para o cliente";
 
+// The opening of the instruction after a reply carrying JSON, for the same reason.
+export const JSON_REPLY_RETRY_MARK =
+  "[Sistema] Não é possível enviar JSON ao cliente";
+
 export const DEFAULT_MAX_TOOL_CALLS = 10;
 
 // LangGraph counts super-steps, not tool calls, and defaults to 25, so an operator budget (1-50) could
@@ -262,6 +378,13 @@ export function recursionLimitFor(maxToolCalls?: number): number {
   return Math.max(25, 2 * (maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS) + 4);
 }
 
+// The tools that take one target per call (one attribute, one scope of labels, one knowledge entry)
+// and where a repeat writes nothing twice, so an observer may be asked for another (`nothingLeft`).
+// A note is not one: a second one is there for the team to read.
+const ONE_TARGET_PER_CALL: ReadonlySet<string> = new Set<
+  NativeToolName | RagToolName
+>(["set_custom_attribute", "set_labels", "suggest_kb_entry"]);
+
 // Count tool executions since the last customer (Human) message: ToolMessages after the last
 // HumanMessage in the history. One per tool call the model issued and we ran this turn.
 function toolCallsSinceLastHuman(history: BaseMessage[]): number {
@@ -269,7 +392,7 @@ function toolCallsSinceLastHuman(history: BaseMessage[]): number {
   for (let i = history.length - 1; i >= 0; i--) {
     const t = history[i]?.getType();
     if (t === "human") break;
-    if (t === "tool") count++;
+    if (t === "tool" && !wasHandedBack(history[i] as BaseMessage)) count++;
   }
   return count;
 }
@@ -294,6 +417,10 @@ function turnBatches(history: BaseMessage[]): Batch[] {
   const out: Batch[] = [];
   let sawTool = false;
   let skipped = false;
+  // A rule of the turn review refused a call in a LATER step (`isTurnRuleVeto`): the customer is
+  // owed a reply from there on, so a `skip_reply` that ran before it no longer stands.
+  let owedLater = false;
+  let owedHere = false;
   for (let i = history.length - 1; i >= 0; i--) {
     const m = history[i];
     const t = m?.getType();
@@ -309,11 +436,19 @@ function turnBatches(history: BaseMessage[]): Batch[] {
       // turn with no text where the customer is waiting for one. `skipReplyRan` recognises our no-op
       // and nothing else, so anything unrecognised falls through to "answer them".
       if (skipReplyRan(m as Parameters<typeof skipReplyRan>[0])) skipped = true;
+      if (m && isTurnRuleVeto(m)) owedHere = true;
       continue;
     }
     // NOTE: the batch ends at the AI message that requested it; anything before is an earlier round.
     if (sawTool) {
-      out.push({ skipped, alone: onlySkipped(m), caller: m ?? null });
+      out.push({
+        skipped: skipped && !owedLater,
+        alone: onlySkipped(m),
+        caller: m ?? null,
+      });
+      // Also the redo of a reply a rule refused, which is the message that asked for this batch.
+      owedLater ||= owedHere || (!!m && isTurnRuleVeto(m));
+      owedHere = false;
       sawTool = false;
       skipped = false;
     }
@@ -438,17 +573,48 @@ function withoutDroppedItems(
 // `@langchain/openai`, with the reasoning that led only to them. The message is stamped with how many
 // went (see `onlySkipped`). Text beside the call and calls that did run stay; a message left with
 // neither is what `isEmptyAssistantTurn` keeps out of the prompt, reasoning and all.
-function withoutCalls(message: AIMessage, dropped: Set<string>): AIMessage {
-  const isDropped = (id: unknown) => typeof id === "string" && dropped.has(id);
+function withoutCalls(
+  message: AIMessage,
+  dropped: Set<string> | "all",
+): AIMessage {
+  const isDropped = (id: unknown) =>
+    dropped === "all" || (typeof id === "string" && dropped.has(id));
   const toolCalls = (message.tool_calls ?? []).filter((c) => !isDropped(c.id));
-  const content = Array.isArray(message.content)
-    ? (message.content.filter((b) => {
-        const block = b as { type?: unknown; id?: unknown };
-        const isCall =
-          block.type === "tool_use" ||
-          block.type === "tool_call" ||
-          block.type === "function_call";
-        return !(isCall && isDropped(block.id));
+  type Block = {
+    type?: unknown;
+    id?: unknown;
+    index?: unknown;
+    value?: Block;
+  };
+  // Anthropic's standard content wraps what it has no standard type for (an id-less `tool_use`, an
+  // argument delta) in a `non_standard` block that its adapter unwraps when replaying.
+  const inner = (b: Block): Block =>
+    b.type === "non_standard" && b.value ? b.value : b;
+  const droppedCall = (b: Block): boolean => {
+    const block = inner(b);
+    const isCall =
+      block.type === "tool_use" ||
+      block.type === "tool_call" ||
+      block.type === "tool_call_chunk" ||
+      block.type === "function_call";
+    return isCall && isDropped(block.id);
+  };
+  const blocks = Array.isArray(message.content)
+    ? (message.content as Block[])
+    : null;
+  // A streamed call's arguments arrive as `input_json_delta` blocks at the call's index, and go with
+  // it. With no call left they all go, since the standard content can carry a call without the index
+  // its delta keeps.
+  const droppedIndexes = new Set(
+    (blocks ?? []).filter(droppedCall).map((b) => inner(b).index),
+  );
+  const content = blocks
+    ? (blocks.filter((b) => {
+        const block = inner(b);
+        const deltaGone =
+          block.type === "input_json_delta" &&
+          (toolCalls.length === 0 || droppedIndexes.has(block.index));
+        return !droppedCall(b) && !deltaGone;
       }) as MessageContent)
     : message.content;
   const kwargs: Record<string, unknown> = { ...message.additional_kwargs };
@@ -466,7 +632,9 @@ function withoutCalls(message: AIMessage, dropped: Set<string>): AIMessage {
       isDropped,
     );
   }
-  Object.assign(kwargs, droppedCallsStamp(message, dropped.size));
+  const count =
+    dropped === "all" ? (message.tool_calls?.length ?? 0) : dropped.size;
+  if (count > 0) Object.assign(kwargs, droppedCallsStamp(message, count));
   return new AIMessage({
     ...(typeof message.id === "string" ? { id: message.id } : {}),
     content,
@@ -486,7 +654,13 @@ function withoutCalls(message: AIMessage, dropped: Set<string>): AIMessage {
 // The history with every unanswered call taken out, and the replacements that write it back. No
 // `REMOVE_ALL_MESSAGES`: like compaction, the repair names the messages it changes. A message with
 // no id cannot be replaced and is left alone; the reducer gives every stored message one.
-function repairDanglingToolCalls(messages: BaseMessage[]): {
+// `sensitiveNames`: a replacement of a step that asked for a sensitive tool keeps the mark, since
+// the text the repair keeps beside the call can repeat its arguments, and the name it removes was the
+// only sign of that on a call made before the tool was marked.
+function repairDanglingToolCalls(
+  messages: BaseMessage[],
+  sensitiveNames: ReadonlySet<string> = new Set(),
+): {
   messages: BaseMessage[];
   replacements: BaseMessage[];
   calls: number;
@@ -501,6 +675,8 @@ function repairDanglingToolCalls(messages: BaseMessage[]): {
     const original = messages[i] as AIMessage;
     if (typeof original.id !== "string") continue;
     const replacement = withoutCalls(original, dropped);
+    if (carriesSensitiveTool(original, sensitiveNames))
+      markedSensitive(replacement);
     repaired[i] = replacement;
     replacements.push(replacement);
     calls += dropped.size;
@@ -548,8 +724,14 @@ function onlySkipped(caller: BaseMessage | undefined): boolean {
 // which is what carries Anthropic's signed `thinking` / `redacted_thinking` through unchanged.
 function textlessContent(content: MessageContent): MessageContent {
   if (!Array.isArray(content)) return [];
+  // NOTE: every block `contentToText` reads is text, whatever its type (`output_text` from an
+  // OpenAI-compatible adapter): the delivery reads them all, so all of them go. A signed thinking
+  // block carries no `text` and stays.
   return content.filter(
-    (b) => typeof b !== "string" && (b as { type?: unknown }).type !== "text",
+    (b) =>
+      typeof b !== "string" &&
+      (b as { type?: unknown }).type !== "text" &&
+      !(b && typeof b === "object" && "text" in b),
   ) as MessageContent;
 }
 
@@ -583,12 +765,12 @@ function textlessResponseMetadata(
 
 // The last word of a silent turn, taken out here instead of being the model's to withhold: the turn
 // does not end ON the decision, so the posted message is whatever the model wrote in the round after.
-// Removes the TEXT and nothing else, as `silenceNarration` does: `thinking` blocks are signed protocol
-// data, and usage is what the turn is billed by.
+// Removes the TEXT, as `silenceNarration` does: `thinking` blocks are signed protocol data, and usage
+// is what the turn is billed by. It carries no calls either: the message it is handed ends the turn,
+// so a call on it (one a provider returned to an agent with no tools) never ran, and every copy of it
+// goes through `withoutCalls`, since a call left without its result is refused on the next turn.
 function withoutText(message: BaseMessage): BaseMessage {
-  const ai = message as AIMessage;
-  // NOTE: no tool calls carried, unlike `silenceNarration`: this is only handed the message that ENDS
-  // the turn, which requests none, so the difference is unreachable and not written.
+  const ai = withoutCalls(message as AIMessage, "all");
   return new AIMessage({
     ...(typeof ai.id === "string" ? { id: ai.id } : {}),
     content: textlessContent(ai.content),
@@ -637,6 +819,51 @@ function textlessCopy(ai: AIMessage, id: string): AIMessage {
 
 // The reply `replyWrittenThisTurn` would recover, taken out of the thread once a factual-grounding
 // revise replaced it, so the refused draft is neither delivered nor read by the next turn as said.
+// A batch's results in the order the model wrote its calls: answers for the calls set aside (a veto,
+// a refused revision call, a contradicted handoff) and the results of the calls that ran. A call
+// with no id is answered with `""`, so its result is found by name, and a list built as "set aside
+// first, then ran" would hand an admitted call the veto of its namesake (`pairedResults`). Anything
+// left unmatched keeps its place at the end.
+function inCallOrder(
+  state: { messages: BaseMessage[] },
+  ranView: { messages: BaseMessage[] },
+  aside: readonly BaseMessage[],
+  results: readonly BaseMessage[],
+): BaseMessage[] {
+  const calls =
+    (state.messages.at(-1) as AIMessage | undefined)?.tool_calls ?? [];
+  const ranCalls =
+    (ranView.messages.at(-1) as AIMessage | undefined)?.tool_calls ?? [];
+  const pools = { aside: [...aside], ran: [...results] };
+  const out: BaseMessage[] = [];
+  for (const c of calls) {
+    const pool = ranCalls.includes(c) ? pools.ran : pools.aside;
+    const answers = (m: BaseMessage, byName: boolean) => {
+      if (m.getType() !== "tool") return false;
+      const r = m as ToolMessage;
+      if (!c.id) return !r.tool_call_id && r.name === c.name;
+      return r.tool_call_id === c.id && (!byName || r.name === c.name);
+    };
+    // By id and name first: the answers set aside are pooled by kind of refusal, so a repeated id
+    // alone could hand a call another call's answer.
+    let k = pool.findIndex((m) => answers(m, true));
+    if (k < 0) k = pool.findIndex((m) => answers(m, false));
+    if (k >= 0) out.push(...pool.splice(k, 1));
+  }
+  return [...out, ...pools.aside, ...pools.ran];
+}
+
+// The thread as the reducer will leave it once `replaced` is returned: each replacement takes the
+// place of the message with its id.
+function withReplaced(
+  messages: BaseMessage[],
+  replaced: readonly BaseMessage[],
+): BaseMessage[] {
+  if (replaced.length === 0) return messages;
+  const byId = new Map(replaced.map((m) => [m.id, m]));
+  return messages.map((m) => (m.id && byId.get(m.id)) || m);
+}
+
 function recoveredDraftRemoved(messages: BaseMessage[]): BaseMessage[] {
   const draft = recoveredDraftOf(messages);
   return draft ? [draft.textless] : [];
@@ -749,25 +976,111 @@ export function buildAgentGraph({
   maxHistoryTokens,
   historyDates,
   onHistoryTrim,
+  onHistoryRead,
+  onThreadRead,
   onDanglingToolCalls,
   onUnansweredInputs,
   onContradictedHandoff,
   stillWanted,
   noReplyChannel,
   noEffectCount,
+  answerSent,
   spokenNotice,
   standingNotices,
   primaryDeadlineMs,
   signal: jobSignal,
   retrySilence,
   onSilenceRetry,
+  allowJsonReply = false,
+  onJsonHeldBack,
   reviewReply,
   revisionPlan,
   onReplyRevised,
+  onUnwrittenReplacements,
   recoversReply,
+  reviewCall,
+  reviewsCall,
+  reviewTurnReply,
+  turnReviewHalted,
   clientToolNames,
 }: BuildAgentGraphParams) {
   const hasTools = !!tools && tools.length > 0;
+  // A final answer carrying JSON the agent may not send. Not one that also calls: its text is not the
+  // reply, the round after the calls writes that. With no tools bound there is no such round, and a
+  // call a provider returns anyway ends the turn, so its text is the final answer.
+  const heldJson = (m: BaseMessage): boolean =>
+    !allowJsonReply &&
+    (((m as AIMessage).tool_calls?.length ?? 0) === 0 || !hasTools) &&
+    writesJson(contentToText(m.content));
+  // The reply written beside an earlier call, as delivery would recover it.
+  const recoverable = (messages: BaseMessage[]): string =>
+    replyWrittenThisTurn(messages, { blockJson: !allowJsonReply });
+  // Each draft held back is reported once, by message id, however many readers ask about it.
+  const reportedJson = new Set<string>();
+  const reportJsonHeld = (m: BaseMessage) => {
+    if (m.id) {
+      if (reportedJson.has(m.id)) return;
+      reportedJson.add(m.id);
+    }
+    logger.warn("graph: a reply carrying JSON was held back from the customer");
+    onJsonHeldBack?.(contentToText(m.content));
+  };
+  // The draft written beside an earlier call that the recovery would deliver, when it carries JSON
+  // the agent may not send: reported, and its copy without the text (`markedJsonHeld`) kept in
+  // `held` to take its place in the thread. It was never sent, so the next turn must not read it as
+  // said, and the mark keeps an older draft from being recovered in its place. Asked only where a
+  // recovery is actually attempted: the turn ends with nothing written, or the silence retry is
+  // weighed, so a draft a later answer superseded is no hold-back.
+  const holdJsonDraft = (
+    view: BaseMessage[],
+    held: Map<string, BaseMessage>,
+  ): BaseMessage | null => {
+    if (allowJsonReply || !recoversReply?.()) return null;
+    const m = recoveredReplyMessage(view, true);
+    if (!m || !writesJson(contentToText(m.content))) return null;
+    reportJsonHeld(m);
+    if (typeof m.id !== "string") return null;
+    const copy = held.get(m.id) ?? markedJsonHeld(textlessCopy(m, m.id));
+    held.set(m.id, copy);
+    return copy;
+  };
+  // The final answer as it may go out: JSON the agent may not send and filler (`—`) are the empty
+  // answer for every reader, retried like one, recovered over like one, never delivered. JSON first,
+  // since a cut object (`{"`) is filler too and would go unreported.
+  const deliverable = (m: BaseMessage): BaseMessage => {
+    if (heldJson(m)) {
+      reportJsonHeld(m);
+      return withoutText(m);
+    }
+    return fillerOnly(m) ? withoutText(m) : m;
+  };
+  // What the turn review judges against: the instructions this graph gave the model for the step
+  // (its system prompt, MCP server instructions included, the spoken-reply notice of that round and
+  // the turn's standing notices, such as a document waiting on approval), not only the agent's stored
+  // prompt. Set again on every model call (`stepInstructions`). The budget wrap-ups are left out:
+  // they pace the turn, they are not rules a step can break.
+  const stepInstructions = (notice: readonly string[]) =>
+    [systemPrompt, ...notice, ...(standingNotices ?? [])]
+      .filter((t) => t.trim())
+      .join("\n\n");
+  let reviewInstructions = stepInstructions([]);
+  let reviewInstructionsThisRound = reviewInstructions;
+  // The tools the round that wrote the reply could call, when the tool-call limit left fewer.
+  let reviewCallable: readonly string[] | undefined;
+  // The tools this graph binds, each as the model reads it: what the operator wrote on a tool
+  // reaches the reviewer through the very text the agent got, and a tool left out is not described.
+  // Built only when a review can read them. The read-only tools are described too, apart: never
+  // reviewed (the exemption is at the tool node), but their notes are rules all the same.
+  const described = (readOnly: boolean): Record<string, string> =>
+    reviewCall || reviewTurnReply
+      ? Object.fromEntries(
+          (tools ?? [])
+            .filter((t) => isReadOnlyTool(t) === readOnly)
+            .map((t) => [t.name, boundToolDescription(t)]),
+        )
+      : {};
+  const reviewTools = described(false);
+  const reviewReadTools = described(true);
   const llm = hasTools ? (model.bindTools?.(tools) ?? model) : model;
   // Bound to the SAME toolset, or the fallback would answer a question the primary was asked
   // with tools it cannot call; the tool-call budget below counts calls, not models.
@@ -817,6 +1130,10 @@ export function buildAgentGraph({
   // the answer that ends it. `admitted` is the call ids the tool node may run from the latest round.
   let revision: {
     note: string;
+    feedback: string;
+    // The message the data follows, fixed on the rewrite's first round: a later round keeps the data
+    // before the calls the rewrite made, as the model first read it.
+    anchor?: string | null;
     plan: RevisionPlan | null;
     tools: StructuredToolInterface[];
     attempts: number;
@@ -832,6 +1149,13 @@ export function buildAgentGraph({
     onToolLimit?.(info);
   };
 
+  // The replacements the running agent node has decided so far, read by its failure path.
+  let unwritten: () => BaseMessage[] = () => [];
+  // Whether a model answer of the running node asked for a sensitive tool, in any form (an unparsed
+  // call in `invalid_tool_calls` included). A review can refuse that draft and keep only a redo or a
+  // rewrite that names no tool, whose text can still repeat the arguments: every assistant message
+  // the node writes then keeps the mark (`markingSensitiveCalls`).
+  let nodeAskedSensitive = false;
   const agentNodeBody = async (state: typeof MessagesAnnotation.State) => {
     // Exactly one system message, and it must be first: prepend the configured prompt and drop
     // any that leaked into the history (a nudge persisted as a SystemMessage). Google rejects a second
@@ -850,6 +1174,7 @@ export function buildAgentGraph({
       onHistoryTrim,
       historyDates,
     );
+    onHistoryRead?.(history);
 
     // Tool-call budget for this turn. Hard limit reached: invoke the RAW model (no tools bound),
     // so the response carries no tool_calls and toolsCondition routes to END. Approaching it (N-2):
@@ -873,6 +1198,59 @@ export function buildAgentGraph({
     // seen: on a PARALLEL batch the calling message is not the end of the turn, and a companion's
     // extra round would leave it standing. Undelivered either way: the runtime posts the LAST message.
     const narration = staySilent ? silenceNarration(history) : [];
+    // The drafts this round held back for carrying JSON (`holdJsonDraft`), by id, and an update's
+    // removals with them in place: the held copy wins over any other copy of the same draft.
+    const heldDrafts = new Map<string, BaseMessage>();
+    const withHeld = (removed: readonly BaseMessage[]): BaseMessage[] => [
+      ...removed.filter(
+        (m) => typeof m.id !== "string" || !heldDrafts.has(m.id),
+      ),
+      ...heldDrafts.values(),
+    ];
+    // The recovered drafts a review refused this round, each as the copy that takes its place.
+    let draftRemoved: BaseMessage[] = [];
+    unwritten = () => withHeld(draftRemoved);
+    // The reviewer reads the thread the call reviews read, not the window the model got: `view` starts
+    // with `history`, a suffix of `full`, so the trimmed front goes back ahead of it, and the customer
+    // messages of the turn (`customerTurn`) come from the same untrimmed thread for both reviews.
+    const dropped = full.length - history.length;
+    const reviewed = (view: BaseMessage[]) =>
+      dropped > 0 ? [...full.filter((_, i) => i < dropped), ...view] : view;
+    // The turn review of the text headed for delivery, the one place it is asked. Every path that
+    // can leave a reply for the runtime ends here exactly once with its final text: the final
+    // answer, a silence retry and a redo (the loop below, `canRedo`), the draft the runtime recovers
+    // beside an earlier call (the loop, and the stall exit with no redo), and a factual-grounding
+    // rewrite (`askRevision`, no redo). With no redo, a flagged text meets the gate's fallback. The
+    // fallback itself is the operator's own text and is not reviewed.
+    // `thisRound`: the text is the answer of this round, or of its redo (bound the same), so the
+    // round's tools and limit apply. A draft recovered from an earlier call and a rewrite were not.
+    const reviewHeadedOut = async (
+      view: BaseMessage[],
+      text: string,
+      canRedo: boolean,
+      thisRound = false,
+      // Where the turn would end with no reply at all, the review is asked with the empty text too:
+      // a rule that sent the reply back does not let its redo end in silence.
+      orSilence = false,
+      // The tools the call that wrote the text was bound with, when they are not the round's: a
+      // grounding rewrite's sources, or none.
+      callable?: readonly string[],
+    ): Promise<TurnReviewFeedback | null> =>
+      reviewTurnReply && !noReplyChannel && !silentTurn && (text || orSilence)
+        ? reviewTurnReply(reviewed(view), text, {
+            canRedo,
+            ...(callable
+              ? { callable }
+              : thisRound && reviewCallable
+                ? { callable: reviewCallable }
+                : {}),
+            instructions: thisRound
+              ? reviewInstructionsThisRound
+              : reviewInstructions,
+            tools: reviewTools,
+            readTools: reviewReadTools,
+          })
+        : null;
     // The turn ends where the information ends, in three cases. A lone `skip_reply` asked for
     // again right after one adds nothing a further round could act on (see `reaffirmedSilenceAlone`).
     // A turn that decided silence alone and spent its budget can neither act nor speak, so a model call
@@ -887,20 +1265,37 @@ export function buildAgentGraph({
       (silentTurn && hardLimit)
     ) {
       if (hardLimit) reportToolLimit({ maxToolCalls: max, toolCalls });
+      // A JSON draft is held back before the review is asked, so a review that flags the silence
+      // or throws still leaves its line.
+      holdJsonDraft(history, heldDrafts);
+      // Every reader of this exit reads the thread without the held draft.
+      const seen = withReplaced(history, withHeld([]));
+      // The turn review of that same recovered reply, first: with no model call left to redo it, a
+      // flagged one meets the fallback, and its draft leaves the thread.
+      const turnFlagged = !!(await reviewHeadedOut(
+        seen,
+        recoversReply?.() ? customerFacingReply(recoverable(seen)).text : "",
+        false,
+        false,
+        true,
+      ));
+      if (turnFlagged) draftRemoved = recoveredDraftRemoved(seen);
       // The reply the runtime may still recover from beside an earlier call, reviewed here too: with
       // no model call left to rewrite it, a revise reads as an empty rewrite.
       const recovered =
+        !turnFlagged &&
         reviewReply &&
         !replyRevised &&
         !noReplyChannel &&
         !silentTurn &&
         recoversReply?.()
-          ? customerFacingReply(replyWrittenThisTurn(history)).text
+          ? customerFacingReply(recoverable(seen)).text
           : "";
       if (reviewReply && recovered) {
-        const note = await reviewReply(history, recovered);
+        const note = await reviewReply(seen, recovered);
         if (note) {
           replyRevised = true;
+          draftRemoved = recoveredDraftRemoved(seen);
           onReplyRevised?.("");
         }
       }
@@ -908,13 +1303,13 @@ export function buildAgentGraph({
       if (revision) {
         const r = revision;
         revision = null;
-        await r.plan?.review(history, "", r.info);
+        await r.plan?.review(seen, "", r.info);
         onReplyRevised?.("");
       }
       return {
         messages: [
           ...narration,
-          ...(replyRevised && recovered ? recoveredDraftRemoved(history) : []),
+          ...withHeld(draftRemoved),
           ...(stalled ? dropRepeatedBatch(history) : []),
           new AIMessage(""),
         ],
@@ -941,14 +1336,24 @@ export function buildAgentGraph({
     // is no longer true there; without its own instruction a model mid-plan writes its next step as
     // text, and that text is the reply. No handoff is offered: no tool can perform it on this call.
     // A turn that just chose silence keeps `skip_reply` on this round and is left as it was.
+    // A turn that still owes its answer writes it as text, which its caller files (job.ts).
     const capText = noReplyChannel
-      ? `[Sistema] Você usou as ${max} ferramentas permitidas neste turno e não há mais ferramentas disponíveis. Encerre sem escrever nada.`
+      ? answerSent && !answerSent()
+        ? `[Sistema] Você usou as ${max} ferramentas permitidas neste turno e não há mais ferramentas disponíveis. Escreva agora, como texto, a resposta à equipe com as informações que já tem.`
+        : `[Sistema] Você usou as ${max} ferramentas permitidas neste turno e não há mais ferramentas disponíveis. Encerre sem escrever nada.`
       : `[Sistema] Você usou as ${max} ferramentas permitidas neste turno e não há mais ferramentas disponíveis. Sua próxima mensagem vai ao cliente exatamente como você escrever: responda com as informações que já tem e, se faltar algo, diga ao cliente o que falta.`;
     const toldOfCap = hardLimit && !staySilent;
     // The spoken-reply notice rides with the wrap-up, first. Only the callers that deliver a reply
     // which can be spoken pass one, so an observation never carries it.
     const noticeText = spokenNotice?.()?.trim();
     const notice = noticeText ? [noticeText] : [];
+    reviewInstructions = stepInstructions(notice);
+    // The limit's instruction is one this round's text is judged with: it told the model to answer
+    // as is. A draft recovered from an earlier round was written without it.
+    reviewInstructionsThisRound = stepInstructions([
+      ...notice,
+      ...(toldOfCap ? [capText] : []),
+    ]);
     const lateTexts = [
       ...notice,
       ...(standingNotices ?? []),
@@ -980,6 +1385,8 @@ export function buildAgentGraph({
       hardLimit && staySilent
         ? (tools ?? []).filter((t) => t.name === SKIP_REPLY_TOOL)
         : [];
+    // The reviewer is told the round's tools when the limit took them away.
+    reviewCallable = hardLimit ? silenceOnly.map((t) => t.name) : undefined;
     // What the HARD LIMIT invokes: the raw model, or the raw model with only that one tool bound.
     const capped =
       silenceOnly.length > 0
@@ -997,9 +1404,10 @@ export function buildAgentGraph({
       ? history.map((m) => narration.find((n) => n.id === m.id) ?? m)
       : history;
     // Dated on the way out; the window above already counted each message with its date.
-    const shown = historyDates
-      ? datedHistory(sent, historyDates.timezone)
-      : sent;
+    // ...and with the agent's own quotes shown as a customer's are (./quote.ts).
+    const shown = quotedHistory(
+      historyDates ? datedHistory(sent, historyDates.timezone) : sent,
+    );
     const messages = [new SystemMessage(prompt), ...shown, ...wrapUp];
     // The SAME question, to the other provider, when there is one. Same messages and same prompt:
     // this is not a second, cheaper attempt, it is the attempt the customer is waiting for.
@@ -1007,6 +1415,7 @@ export function buildAgentGraph({
       fallback && fallbackLlm
         ? {
             labels: { provider: fallback.provider, model: fallback.modelId },
+            primaryOnVendorHost: fallback.primaryOnVendorHost,
             // The same ceiling the fallback's SDK is given, held by the race on an adapter that drops it.
             deadlineMs: fallback.deadlineMs ?? PRIMARY_TIMEOUT_MS,
             run: (deadline: AbortSignal) => {
@@ -1040,6 +1449,15 @@ export function buildAgentGraph({
     // retry below asks it a second time, with different messages, under the same rules. `bound`
     // replaces the turn's toolset: the raw model, or the sources, for the factual-grounding rewrite.
     const ask = async (
+      msgs: BaseMessage[],
+      bound?: Bound,
+    ): Promise<BaseMessage> => {
+      const answer = await askModel(msgs, bound);
+      if (stepCallsSensitiveTool(answer, sensitiveNames))
+        nodeAskedSensitive = true;
+      return answer;
+    };
+    const askModel = async (
       msgs: BaseMessage[],
       bound?: Bound,
     ): Promise<BaseMessage> => {
@@ -1100,6 +1518,7 @@ export function buildAgentGraph({
                 labels: second.labels,
                 run: second.run,
                 deadlineMs: second.deadlineMs,
+                primaryOnVendorHost: second.primaryOnVendorHost,
                 // NOTE: after the job's deadline no fallback starts (see `second.run`), so there is no
                 // failover to report and no failed provider: the primary failed on the job's deadline.
                 onFallback: ({
@@ -1136,13 +1555,53 @@ export function buildAgentGraph({
       );
     };
 
+    // The request with late instructions after the history (or inside the one system prompt where
+    // a late system message is refused), over the history with the flagged drafts taken out.
+    // `feedback` is data about the step (the turn reviewer's reason and the refused draft): it goes
+    // after the history as a fenced message of its own, never into a system message, whose text the
+    // model obeys; only the fixed `extra` instructions do.
+    const requestWith = (
+      extra: readonly string[],
+      removed: readonly BaseMessage[],
+      feedback?: string,
+      anchor?: string | null,
+    ): BaseMessage[] => {
+      const view = withReplaced(shown, removed);
+      const at = anchor ? view.findIndex((m) => m.id === anchor) : -1;
+      const anchored = at >= 0 && at < view.length - 1;
+      // A thread that ends on the customer's message (the refused draft left out) gets a fixed
+      // assistant turn before the data, in this request only: chat templates that require the roles
+      // to alternate refuse two user turns in a row. Joining the data to the customer's message
+      // instead was measured on gpt-4.1-mini to be obeyed as the customer's request.
+      const data = feedback
+        ? [
+            ...((anchored ? view[at] : view.at(-1)) instanceof HumanMessage
+              ? [new AIMessage(REFUSED_TURN_MARK)]
+              : []),
+            new HumanMessage(feedback),
+          ]
+        : [];
+      const body = anchored
+        ? [...view.slice(0, at + 1), ...data, ...view.slice(at + 1), ...wrapUp]
+        : [...view, ...wrapUp, ...data];
+      return lateSystemAccepted
+        ? [
+            new SystemMessage(prompt),
+            ...body,
+            ...extra.map((t) => new SystemMessage(t)),
+          ]
+        : [new SystemMessage([prompt, ...extra].join("\n\n")), ...body];
+    };
     // One round of the factual-grounding rewrite. The note travels like the silence retry's
     // instruction, on every round, so it is in front of the model when it writes the answer. Calls go
     // to the tool node only while the cap has room; the first `room` of a batch are offered, and of
     // those only the sources run (`setAsideRevisionCalls`). A call written with no round left is
     // dropped, and the text beside it is the rewrite.
+    // `removed`: the drafts this round took out of the thread (a recovered draft the turn review or
+    // grounding refused), so the rewrite does not read them back as its own earlier answer.
     const askRevision = async (
       r: NonNullable<typeof revision>,
+      removed: readonly BaseMessage[] = [],
     ): Promise<BaseMessage> => {
       // Bounded by the turn's own budget too: the rewrite's calls are the turn's calls.
       const room = r.plan
@@ -1157,10 +1616,10 @@ export function buildAgentGraph({
               : undefined,
           }
         : { primary: model, fallback: fallback?.model };
+      if (r.anchor === undefined)
+        r.anchor = withReplaced(shown, removed).at(-1)?.id ?? null;
       let res = await ask(
-        lateSystemAccepted
-          ? [...messages, new SystemMessage(r.note)]
-          : [new SystemMessage(`${prompt}\n\n${r.note}`), ...shown, ...wrapUp],
+        requestWith([r.note], removed, r.feedback, r.anchor),
         bound,
       );
       const usage = (res as AIMessage).usage_metadata;
@@ -1181,55 +1640,175 @@ export function buildAgentGraph({
         res = textOnly(res);
       }
       // NOTE: a rewrite that is only a `—` is no rewrite, for the callbacks below and for the thread.
-      if (fillerOnly(res)) res = withoutText(res);
+      res = deliverable(res);
       const reply = customerFacingReply(contentToText(res.content)).text;
       revision = null;
-      await r.plan?.review([...history, res], reply, r.info);
+      // The rewrite is the text headed out. A flagged one meets the turn review's fallback, which
+      // wins at delivery, so grounding does not review a text nobody reads.
+      // The reviewers read the thread the rewrite was asked from, with the held drafts out of it.
+      const seen = withReplaced([...history, res], withHeld(removed));
+      const flagged = !!(await reviewHeadedOut(
+        seen,
+        reply,
+        false,
+        false,
+        false,
+        canCall ? r.tools.map((t) => t.name) : [],
+      ));
+      // A review that held returns no note but hands the conversation over: no re-review either.
+      if (!flagged && !turnReviewHalted?.())
+        await r.plan?.review(seen, reply, r.info);
       onReplyRevised?.(reply);
       return res;
     };
-    if (revision) return { messages: [await askRevision(revision)] };
+    if (revision) {
+      const res = await askRevision(revision);
+      // NOTE: a rewrite that ends with nothing written after a source call: a JSON draft beside that
+      // call is held here, the way a single-round rewrite's is below.
+      if (
+        ((res as AIMessage).tool_calls?.length ?? 0) === 0 &&
+        saidNothing(res)
+      )
+        holdJsonDraft([...history, res], heldDrafts);
+      return { messages: [...heldDrafts.values(), res] };
+    }
 
-    let response = await ask(messages);
-    // NOTE: the unexplained silence, asked once more. Only a final answer that says nothing: nothing
-    // to read (`saysNothing`), no calls, in a turn that declared no silence (`calledSkipThisTurn` covers the round right after
-    // the decision too), whose reply the model did not already write beside a tool call (that one is
-    // delivered as is), and not at the hard limit, where the model runs without the tools the
-    // instruction names. The caller's predicate is asked last, at the moment it would run: it knows
-    // what this node cannot (a transfer that completed, something already delivered).
-    if (
-      retrySilence &&
-      !silenceRetried &&
-      !noReplyChannel &&
-      !hardLimit &&
-      saidNothing(response) &&
-      !calledSkipThisTurn(history) &&
-      replyWrittenThisTurn([...history, response]) === "" &&
-      retrySilence()
-    ) {
+    // The unexplained silence, asked once more per turn, a blank turn-review redo included. Only an
+    // answer that says nothing (`saysNothing`) or carries JSON the agent may not send, with no calls,
+    // in a turn that declared no silence (`calledSkipThisTurn`), not at the hard limit, where the tools
+    // the instruction names are gone, and, for a silence only, with no reply written beside a tool call
+    // on `view` (the thread as delivery reads it). JSON is the final text, so nothing recovers over
+    // it. The caller's predicate is asked last: it knows what this node cannot (a completed
+    // transfer). `asked`, `removed` and `feedback` are the request the blank answer came from: a
+    // redo's note, the drafts it took out and the reviewer's data travel into the retry too.
+    const retryIfSilent = async (
+      answer: BaseMessage,
+      view: BaseMessage[],
+      asked: readonly string[] = [],
+      removed: readonly BaseMessage[] = [],
+      feedback?: string,
+    ): Promise<BaseMessage> => {
+      const wroteJson = heldJson(answer);
+      // A draft beside an earlier call that carries JSON is no reply to recover: held back now, so
+      // a retry that fails still leaves the line, and out of the retry's request, so the model is
+      // not shown as said what never went out.
+      const jsonDraft =
+        !wroteJson && saidNothing(answer)
+          ? holdJsonDraft(view, heldDrafts)
+          : null;
+      const retryRemoved = jsonDraft ? [...removed, jsonDraft] : removed;
+      if (
+        !retrySilence ||
+        silenceRetried ||
+        noReplyChannel ||
+        hardLimit ||
+        !(wroteJson || saidNothing(answer)) ||
+        calledSkipThisTurn(history) ||
+        (!wroteJson && recoverable(view) !== "") ||
+        !retrySilence()
+      )
+        return answer;
       silenceRetried = true;
       const canSkip = (tools ?? []).some((t) => t.name === SKIP_REPLY_TOOL);
-      const text = silenceRetryText(
-        canSkip,
-        hiddenNotesThisTurn(history).length > 0,
-      );
+      if (wroteJson) reportJsonHeld(answer);
+      const text = wroteJson
+        ? JSON_REPLY_RETRY_TEXT
+        : silenceRetryText(canSkip, hiddenNotesThisTurn(history).length > 0);
       // It travels where the tool budget's wrap-up does, for the same reasons: after the history
       // as a system message where every destination keeps one there, inside the one system prompt
       // everywhere else, and in a human message never. The empty answer is NOT sent back: it said
       // nothing, and an empty assistant turn is the shape some providers refuse. Neither is persisted:
       // only the second answer returns to the thread.
-      const retried = lateSystemAccepted
-        ? [...messages, new SystemMessage(text)]
-        : [new SystemMessage(`${prompt}\n\n${text}`), ...shown, ...wrapUp];
-      response = await ask(retried);
-      onSilenceRetry?.({ outcome: silenceRetryOutcome(response) });
+      const again = await ask(
+        requestWith([...asked, text], retryRemoved, feedback),
+      );
+      onSilenceRetry?.({
+        // NOTE: JSON written again is not delivered either, so it is the empty answer.
+        outcome: heldJson(again) ? "empty" : silenceRetryOutcome(again),
+      });
+      return again;
+    };
+    const first = await ask(messages);
+    let response = await retryIfSilent(first, [...history, first]);
+    // NOTE: from here on a `—` or JSON the agent may not send is the empty answer: the review below
+    // must not take it as a candidate.
+    response = deliverable(response);
+    // The turn review of the final answer, before the factual-grounding one. A note asks the model
+    // again with the whole toolset, so a reply that promised a transfer can now make it. A redone
+    // reply is reviewed again until the gate's attempts are spent. The reply under review is the one
+    // that would go out: the final text, or, when that is empty, the one the runtime recovers
+    // (`replyWrittenThisTurn`). INVARIANT: every review reads the thread as delivery will
+    // (`deliveredView`, the flagged drafts taken out), so whatever the runtime recovers in the end is
+    // a reply some review saw, and an older draft a removal uncovers is reviewed next.
+    // The drafts held back for JSON count as removed for every view and request of the round.
+    const deliveredView = () =>
+      withReplaced([...history, response], withHeld(draftRemoved));
+    // A turn about to end with nothing written: a JSON draft the recovery would deliver is held back
+    // before any review reads the turn, so its line survives a review that redoes or throws.
+    const holdIfSilent = () => {
+      if (
+        ((response as AIMessage).tool_calls?.length ?? 0) === 0 &&
+        saidNothing(response)
+      )
+        holdJsonDraft(deliveredView(), heldDrafts);
+    };
+    // A rule refused a reply of this round and nothing has gone out since: it stays so through a
+    // redo the model reviewer asks for, since the debt is settled only when both checks pass.
+    let ruleRefused = false;
+    while (reviewTurnReply && !noReplyChannel && !silentTurn) {
+      if (((response as AIMessage).tool_calls?.length ?? 0) > 0) break;
+      const own = contentToText(response.content).trim();
+      holdIfSilent();
+      const view = deliveredView();
+      const recovered = !own && recoversReply?.() ? recoverable(view) : "";
+      const draft = customerFacingReply(own || recovered).text;
+      const note = await reviewHeadedOut(view, draft, true, !!own, true);
+      if (!note) break;
+      ruleRefused ||= note.instruction.includes(`<${TURN_RULE_NOTE_TAG}>`);
+      if (!own && recovered)
+        draftRemoved = [...draftRemoved, ...recoveredDraftRemoved(view)];
+      // The review was an awaited model call: a turn lost meanwhile is called off here, with the
+      // flagged draft already out and nothing generated, on the marker `turnWasCalledOff` reads, so
+      // an owner back by delivery cannot recover the refused text.
+      if (await turnLost()) {
+        logger.info(
+          "graph: the turn was called off during the turn review of its reply, so no redo was asked",
+        );
+        return {
+          messages: [
+            ...narration,
+            ...withHeld(draftRemoved),
+            calledOffTerminator(),
+          ],
+        };
+      }
+      const redo = await ask(
+        requestWith([note.instruction], withHeld(draftRemoved), note.feedback),
+      );
+      response = await retryIfSilent(
+        redo,
+        withReplaced([...history, redo], withHeld(draftRemoved)),
+        [note.instruction],
+        withHeld(draftRemoved),
+        note.feedback,
+      );
+      response = deliverable(response);
+      if (((response as AIMessage).tool_calls?.length ?? 0) > 0) {
+        // The redo goes on with a call while a RULE's refusal is open, and what it wrote beside
+        // the call is a reply the customer is owed: marked, so a `skip_reply` from before it stops
+        // standing for the review and the delivery of the rounds to come (`isTurnRuleVeto`).
+        const redone = ruleRefused ? markedRuleRedo(response) : response;
+        return {
+          messages: [...narration, ...withHeld(draftRemoved), silenced(redone)],
+        };
+      }
     }
-    // NOTE: from here on a `—` is the empty answer: the review below must not take it as a candidate.
-    if (fillerOnly(response)) response = withoutText(response);
     // The factual-grounding review's candidate, on a turn that answers somebody and did not decide
     // silence: the final text, or, when that is empty, the reply written beside an earlier call that
     // the runtime recovers and delivers (`replyWrittenThisTurn`). A revise note travels like the
     // silence retry's instruction, with the draft quoted inside it rather than sent as an assistant turn.
+    holdIfSilent();
+    const groundingView = deliveredView();
     const candidate =
       reviewReply &&
       !replyRevised &&
@@ -1238,18 +1817,18 @@ export function buildAgentGraph({
       ((response as AIMessage).tool_calls?.length ?? 0) === 0
         ? customerFacingReply(
             contentToText(response.content).trim() ||
-              (recoversReply?.()
-                ? replyWrittenThisTurn([...history, response])
-                : ""),
+              (recoversReply?.() ? recoverable(groundingView) : ""),
           ).text
         : "";
-    let draftRemoved: BaseMessage[] = [];
     if (reviewReply && candidate) {
-      const note = await reviewReply([...history, response], candidate);
+      const note = await reviewReply(groundingView, candidate);
       if (note) {
         replyRevised = true;
         if (!contentToText(response.content).trim())
-          draftRemoved = recoveredDraftRemoved([...history, response]);
+          draftRemoved = [
+            ...draftRemoved,
+            ...recoveredDraftRemoved(groundingView),
+          ];
         const plan = revisionPlan?.() ?? null;
         const sources = plan
           ? revisionTools(
@@ -1261,11 +1840,12 @@ export function buildAgentGraph({
         revision = {
           note:
             plan && sources.length > 0
-              ? `${note}\n\n${revisionToolsNote(
+              ? `${note.instruction}\n\n${revisionToolsNote(
                   sources.map((t) => t.name),
                   plan.maxToolCalls,
                 )}`
-              : note,
+              : note.instruction,
+          feedback: note.feedback,
           plan,
           tools: sources,
           attempts: 0,
@@ -1278,16 +1858,23 @@ export function buildAgentGraph({
             outputTokens: 0,
           },
         };
-        response = await askRevision(revision);
+        response = await askRevision(revision, withHeld(draftRemoved));
       }
     }
-    return { messages: [...narration, ...draftRemoved, silenced(response)] };
+    // A rewrite that ended with nothing written, the last place the recovery would be asked.
+    holdIfSilent();
+    return {
+      messages: [...narration, ...withHeld(draftRemoved), silenced(response)],
+    };
   };
 
   // The node as the graph runs it. A model call ended by the job's deadline fails with whatever
   // the provider layer made of the abort ("timeout", or "provider error"); the run is reported with
   // the job's own error instead, which is ours to publish and names the deadline.
   const agentNode = async (state: typeof MessagesAnnotation.State) => {
+    // The thread as the checkpoint holds it, before the repair below takes out a dangling call whose
+    // name may be the only sign that a reply beside it quotes a sensitive tool's arguments.
+    onThreadRead?.(state.messages);
     try {
       // Before anything reads the history, so the budget, the window and the provider all see the
       // repaired one. The replacements go FIRST in the update: the body can replace the same message
@@ -1298,6 +1885,7 @@ export function buildAgentGraph({
         gone.size === 0
           ? state.messages
           : state.messages.filter((m) => !gone.has(m.id as string)),
+        sensitiveNames,
       );
       if (repair.replacements.length === 0 && gone.size === 0)
         return await agentNodeBody(state);
@@ -1320,6 +1908,22 @@ export function buildAgentGraph({
         ],
       };
     } catch (err) {
+      // Each rebuilt on the message as the CHECKPOINT holds it, the state this node was given, not
+      // the dangling-call repaired copy the body read: nothing of the repair was written, and a
+      // result for a dropped call may land before the caller writes. So only the text goes, and the
+      // next node repairs a call still unanswered when it reads.
+      const replacements = unwritten().flatMap((replacement) => {
+        const original = state.messages.find((m) => m.id === replacement.id);
+        if (!original || typeof original.id !== "string") return [];
+        const copy = textlessCopy(original as AIMessage, original.id);
+        return [
+          {
+            original,
+            replacement: isJsonHeld(replacement) ? markedJsonHeld(copy) : copy,
+          },
+        ];
+      });
+      if (replacements.length > 0) onUnwrittenReplacements?.(replacements);
       if (jobSignal?.aborted && jobSignal.reason instanceof Error) {
         throw jobSignal.reason;
       }
@@ -1332,33 +1936,158 @@ export function buildAgentGraph({
   let calledOffAtTools = false;
   // Once per turn as well: the step just run ended an observation (see `endsOnWrites`).
   let endedOnWrites = false;
-  const toolNode = hasTools ? new ToolNode(tools) : null;
+  // Each tool behind a delegate that answers arguments its schema rejects (the typed
+  // `ToolInputParsingException`, thrown before any handler runs) with the text `ToolNode` would write,
+  // marked as never run (`isSchemaRefusal`), and an MCP tool's arguments the adapter refused before
+  // sending them (`isMcpArgumentRefusal`). Any other error, a server's or its response's included,
+  // stays `ToolNode`'s, a result whose effect is unknown.
+  const unparsedRefused = (
+    t: StructuredToolInterface,
+  ): StructuredToolInterface => {
+    const d = Object.create(t) as StructuredToolInterface;
+    d.invoke = (async (input: unknown, config?: ToolRunnableConfig) => {
+      try {
+        // A call that reports it did nothing keeps that fact on its own result, which otherwise
+        // reads as an ordinary answer. Heard inside this one invocation (call-scope.ts): a report
+        // on the call's config (fence-report.ts), passed on to a listener already there, or a
+        // handler's `onNoEffect`.
+        const outer = fenceReporterOf(config);
+        // The operator's own declaration that this call acted (an HTTP tool's `actedWhen`), kept
+        // on its result for the turn review the same way.
+        let declared: string | null = null;
+        const { value, didNothing, failed, handedBack } = await inCallScope(
+          (mark) =>
+            t.invoke(
+              input as never,
+              withFenceReporter(config ?? {}, (r: CallReport, callId) => {
+                if (reportsNothingDone(r)) mark();
+                if ("declaredActed" in r) declared = r.declaredActed;
+                outer?.(r, callId);
+              }),
+            ),
+        );
+        const withFacts = <M extends BaseMessage>(m: M): M => {
+          const noted = didNothing ? markedNoEffect(m) : m;
+          const kept = handedBack ? markedHandedBack(noted) : noted;
+          return declared !== null && !didNothing
+            ? markedDeclaredActed(kept, declared)
+            : kept;
+        };
+        // A failure with no call id to answer comes back as bare text (failure.ts), which
+        // `ToolNode` would wrap as an ordinary result: wrapped here as the error it is, with the
+        // fact that it did nothing when it said so.
+        if (failed && typeof value === "string") {
+          const failure = new ToolMessage({
+            status: "error",
+            content: value,
+            name: t.name,
+            tool_call_id: "",
+          });
+          return didNothing ? markedNoEffect(failure) : failure;
+        }
+        if (!didNothing && declared === null) return value;
+        if (ToolMessage.isInstance(value)) return withFacts(value);
+        // A call with no id comes back as bare text, which `ToolNode` would wrap after this point:
+        // wrapped here, the way it does, so the fact has a result to stay on.
+        return typeof value === "string"
+          ? withFacts(
+              new ToolMessage({
+                content: value,
+                name: t.name,
+                tool_call_id: "",
+              }),
+            )
+          : value;
+      } catch (e) {
+        if (!isSchemaRefusal(e) && !isMcpArgumentRefusal(e)) throw e;
+        return markedSetAside(
+          new ToolMessage({
+            status: "error",
+            content: `Error: ${(e as Error).message}\n Please fix your mistakes.`,
+            name: t.name,
+            tool_call_id: (input as { id?: string } | null)?.id ?? "",
+          }),
+        );
+      }
+    }) as StructuredToolInterface["invoke"];
+    return d;
+  };
+  const toolNode = hasTools
+    ? new ToolNode((tools ?? []).map(unparsedRefused))
+    : null;
+  // A call to a name the toolset lacks never reached a handler: `ToolNode` answers it, read here
+  // against the toolset itself, never by the answer's text.
+  const unknownToolAnswer = (m: BaseMessage): boolean =>
+    m.getType() === "tool" &&
+    (m as ToolMessage).status === "error" &&
+    !toolsByName.has(String((m as ToolMessage).name));
+  const runTools = async (
+    view: typeof MessagesAnnotation.State,
+    config: ToolRunnableConfig,
+  ): Promise<{ messages: BaseMessage[] }> => {
+    // biome-ignore lint/style/noNonNullAssertion: hasTools is what built it.
+    const out = await toolNode!.invoke(view, config);
+    for (const m of out.messages as BaseMessage[])
+      if (unknownToolAnswer(m)) markedSetAside(m);
+    return out;
+  };
   const toolsByName = new Map((tools ?? []).map((t) => [t.name, t]));
+  // A call the turn review judges: one to a tool of the set that can change something, so every
+  // tool but the read-only ones (`isReadOnlyTool`: an HTTP GET, an effect-free tool, a utility
+  // native). An MCP or integration tool is reviewed: nothing says it only reads. A name the toolset
+  // does not have is answered with an error by `ToolNode`, so there is nothing to judge.
+  const isWriteName = (name: string): boolean => {
+    const t = toolsByName.get(name);
+    return t !== undefined && !isReadOnlyTool(t);
+  };
 
-  // An observation ends after a step of writes alone, every one accepted: its client is muted, so the
-  // closing model call could only write text nobody receives, and it resends the whole window to do
-  // it. A read in the step keeps the call (its result is what the next step acts on), and so does any
-  // call that failed or was refused, so the model can see why and fix it. A name the toolset does not
-  // have is answered with an error, which keeps the call too. A responder always goes on: its last
-  // message is the reply.
+  // Whether a step of writes leaves an observation nothing to go on for. A model may call one tool at
+  // a time, so a write that was accepted does not say the prompt was done. What does: the budget is
+  // spent, the model declared it was done (`skip_reply`), or the step called every tool that can
+  // change something. A tool of `ONE_TARGET_PER_CALL` says nothing about its next target.
+  const canChange = (tools ?? [])
+    .map((t) => t.name)
+    .filter((name) => name !== SKIP_REPLY_TOOL && isWriteName(name));
+  const nothingLeft = (
+    calls: readonly { name: string }[],
+    toolCalls: number,
+  ): boolean => {
+    const called = new Set(calls.map((c) => c.name));
+    return (
+      toolCalls >= max ||
+      called.has(SKIP_REPLY_TOOL) ||
+      canChange.every(
+        (name) => called.has(name) && !ONE_TARGET_PER_CALL.has(name),
+      )
+    );
+  };
+
+  // An observation ends after a step of writes alone, every one accepted, when nothing is left that
+  // the model could still ask for (`nothingLeft`): its client is muted, so the closing model call
+  // could only write text nobody receives, and it resends the whole window to do it. A read in the
+  // step keeps the call (its result is what the next step acts on), and so does any call that failed
+  // or was refused, so the model can see why and fix it. A name the toolset does not have is answered
+  // with an error, which keeps the call too. A responder always goes on: its last message is the reply.
   const endsOnWrites = (
-    calls: { name: string; id?: string }[],
+    step: AIMessage,
     results: BaseMessage[],
     refused: boolean,
+    toolCalls: number,
   ): boolean => {
+    const calls = step.tool_calls ?? [];
     if (!noReplyChannel || refused || calls.length === 0) return false;
+    // A note turn has its own end: the note it owes.
+    if (answerSent ? !answerSent() : !nothingLeft(calls, toolCalls))
+      return false;
     const writes = calls.every((c) => {
       const t = toolsByName.get(c.name);
       return t !== undefined && !isReadTool(t);
     });
     if (!writes) return false;
-    const answered = new Map(
-      results
-        .filter((m) => m.getType() === "tool")
-        .map((m) => [(m as ToolMessage).tool_call_id, m as ToolMessage]),
-    );
+    // The shared pairing, so a call repeating another's id still reads its own result.
+    const answered = pairedResults([step, ...results]);
     return calls.every((c) => {
-      const r = c.id ? answered.get(c.id) : undefined;
+      const r = answered.get(c);
       return r !== undefined && r.status !== "error";
     });
   };
@@ -1374,12 +2103,17 @@ export function buildAgentGraph({
   const refuseCalledOffCalls = async (
     state: typeof MessagesAnnotation.State,
   ): Promise<{ messages: BaseMessage[] } | null> => {
-    if (!stillWanted && !jobSignal) return null;
+    if (!(await turnLost())) return null;
     // No guard on an empty list: `toolsCondition` routes here only when the last message is an
     // assistant turn carrying tool calls.
     const last = state.messages.at(-1);
     const calls =
       last?.getType() === "ai" ? ((last as AIMessage).tool_calls ?? []) : [];
+    return refuseBatch(calls);
+  };
+  // Whether the turn is no longer this invoke's: the fence says so, or the job's deadline passed.
+  const turnLost = async (): Promise<boolean> => {
+    if (!stillWanted && !jobSignal) return false;
     const fenceSays = !stillWanted
       ? true
       : await stillWanted().catch((err) => {
@@ -1391,11 +2125,19 @@ export function buildAgentGraph({
         });
     // A run its job's deadline ended is called off like any other, and it is read AFTER the
     // fence, whose reads are the stretch a deadline can fire in.
-    const wanted = fenceSays && !jobSignal?.aborted;
-    if (wanted) return null;
+    return !(fenceSays && !jobSignal?.aborted);
+  };
+  // `held`: a turn review that held refused the batch. The turn is not called off (the caller still
+  // owns it and hands it over), so its results carry their own marker, never `called_off`.
+  const refuseBatch = (
+    calls: Parameters<typeof calledOffToolResult>[0][],
+    held = false,
+  ): { messages: BaseMessage[] } => {
     calledOffAtTools = true;
     logger.info(
-      "graph: the turn was called off mid-invoke, so %d tool call(s) were refused instead of run",
+      held
+        ? "graph: the turn review held, so %d tool call(s) were refused instead of run"
+        : "graph: the turn was called off mid-invoke, so %d tool call(s) were refused instead of run",
       calls.length,
     );
     // NOTE: and an empty assistant turn after them. The runtime reads the reply off the LAST message
@@ -1404,13 +2146,105 @@ export function buildAgentGraph({
     // answers TRUE again once an agent is re-enabled), so the empty terminator, the one the silence
     // protocol ends on, makes the refusal unpostable by construction.
     return {
-      messages: [...calls.map(calledOffToolResult), new AIMessage("")],
+      messages: [
+        ...calls.map(held ? turnReviewHeldToolResult : calledOffToolResult),
+        held ? new AIMessage("") : calledOffTerminator(),
+      ],
     };
   };
 
-  const builder = new StateGraph(MessagesAnnotation)
-    .addNode("agent", agentNode)
-    .addEdge(START, "agent");
+  // Every answer to a sensitive tool's call carries the mark (sensitive.ts, SENSITIVE_KWARG):
+  // its result, a refusal, a review's veto. A later turn replays them from the checkpoint, and the
+  // mark is what tells the trace to hide them when the toolset no longer names the tool.
+  const sensitiveNames = sensitiveToolNames(tools);
+  const markingSensitiveAnswers =
+    <S extends typeof MessagesAnnotation.State, C>(
+      node: (state: S, config: C) => Promise<{ messages: BaseMessage[] }>,
+    ) =>
+    async (state: S, config: C): Promise<{ messages: BaseMessage[] }> => {
+      const out = await node(state, config);
+      if (sensitiveNames.size === 0) return out;
+      const last = state.messages.at(-1);
+      const calls =
+        last?.getType() === "ai" ? ((last as AIMessage).tool_calls ?? []) : [];
+      const ids = new Set(
+        calls
+          .filter((c) => sensitiveNames.has(c.name) && c.id)
+          .map((c) => c.id as string),
+      );
+      for (const m of out.messages) {
+        if (m.getType() !== "tool") continue;
+        const t = m as ToolMessage;
+        if (sensitiveNames.has(String(t.name)) || ids.has(t.tool_call_id))
+          markedSensitive(t);
+      }
+      return out;
+    };
+
+  // And the step that ASKS for a sensitive tool carries the mark too: it is checkpointed before the
+  // tools node runs, so a turn cut off in between leaves its arguments in the thread with no answer
+  // to carry the mark. Any form of the call counts (a provider block, an unparsed call), since some
+  // never get an answer at all.
+  const markingSensitiveCalls =
+    <S, U extends { messages?: BaseMessage[] }>(
+      node: (state: S) => Promise<U>,
+    ) =>
+    async (state: S): Promise<U> => {
+      nodeAskedSensitive = false;
+      const out = await node(state);
+      if (sensitiveNames.size === 0 || !Array.isArray(out?.messages))
+        return out;
+      for (const m of out.messages) {
+        if (m.getType() !== "ai") continue;
+        if (nodeAskedSensitive || stepCallsSensitiveTool(m, sensitiveNames))
+          markedSensitive(m);
+      }
+      return out;
+    };
+
+  // A step or a result the thread holds unmarked that a tool marked sensitive NOW names (a call made
+  // before the operator switched the flag on) is written back with the mark, by a node of its own
+  // ahead of the first model round: its checkpoint is written before the model is asked, so the
+  // marks survive a round that fails, on every path that runs the graph. A later turn may no longer
+  // have the name (renamed, grant removed) and would read the call as plain history. Only on a graph
+  // that binds a sensitive tool.
+  const markSensitiveHistory = async (
+    state: typeof MessagesAnnotation.State,
+  ) => {
+    const marked = state.messages
+      .filter(
+        (m) =>
+          m.additional_kwargs?.[SENSITIVE_KWARG] !== true &&
+          typeof m.id === "string" &&
+          (m.getType() === "ai"
+            ? stepCallsSensitiveTool(m, sensitiveNames)
+            : m.getType() === "tool" &&
+              sensitiveNames.has(String((m as ToolMessage).name))),
+      )
+      .map(markedSensitive);
+    // Nothing to mark is no update at all: an empty `messages` still counts as a write of the
+    // channel, and the checkpointer would store the whole thread again on every turn.
+    return marked.length > 0 ? { messages: marked } : {};
+  };
+
+  const builder = new StateGraph(MessagesAnnotation).addNode(
+    "agent",
+    markingSensitiveCalls(agentNode),
+  );
+  // A resumed client-tool turn re-enters at `client_tools`, not at START, so it goes back through
+  // the marking node too: a tool switched to sensitive while the turn waited for the browser has
+  // its earlier calls marked before the model reads them.
+  // NOTE: the cast is only for the builder's node-name type, which the conditional `addNode` above
+  // does not widen; the node exists whenever the name is chosen.
+  const afterClientTools = (
+    sensitiveNames.size > 0 ? SENSITIVE_HISTORY_NODE : "agent"
+  ) as "agent";
+  if (sensitiveNames.size > 0)
+    builder
+      .addNode(SENSITIVE_HISTORY_NODE, markSensitiveHistory)
+      .addEdge(START, SENSITIVE_HISTORY_NODE)
+      .addEdge(SENSITIVE_HISTORY_NODE, "agent");
+  else builder.addEdge(START, "agent");
 
   if (hasTools) {
     builder
@@ -1419,79 +2253,167 @@ export function buildAgentGraph({
       // one the next tool added would simply not have.
       .addNode(
         "tools",
-        async (
-          state: typeof MessagesAnnotation.State,
-          config: ToolRunnableConfig,
-        ) => {
-          const refused = await refuseCalledOffCalls(state);
-          if (refused) return refused;
-          // During the factual-grounding rewrite only the calls its round admitted run, and the rest
-          // are refused here, client calls included: one left in the batch would suspend the turn.
-          const aside = revision
-            ? setAsideRevisionCalls(state, revision.admitted)
-            : null;
-          if (revision && aside) {
-            revision.info.toolCalls += aside.ran.length;
-            revision.info.tools.push(...aside.ran);
-            revision.info.refused.push(...aside.refused);
-          }
-          if (aside && !aside.view) return { messages: aside.answers };
-          const asideAnswers = aside?.answers ?? [];
-          const serverView = withServerCallsOnly(
-            aside?.view ?? state,
-            clientNames,
-          );
-          if (!serverView) return { messages: asideAnswers };
-          // A fence that refused a call says so on the call's config, not in its result
-          // (fence-report.ts); heard here, and passed on to a reporter already there.
-          let fenced = false;
-          const outer = fenceReporterOf(config);
-          const heard = noReplyChannel
-            ? withFenceReporter(config, (r: CallReport) => {
-                if (!("committed" in r)) fenced = true;
-                outer?.(r);
-              })
-            : config;
-          const before = noEffectCount?.() ?? 0;
-          const contradicted = setAsideContradictedHandoffs(serverView);
-          if (!contradicted) {
-            // biome-ignore lint/style/noNonNullAssertion: hasTools is what built it.
-            const ran = await toolNode!.invoke(serverView, heard);
-            const last = serverView.messages.at(-1) as AIMessage;
-            const nothingWritten = (noEffectCount?.() ?? 0) > before;
-            if (
-              endsOnWrites(
-                last.tool_calls ?? [],
-                ran.messages,
-                fenced || nothingWritten,
-              )
-            ) {
-              endedOnWrites = true;
-              // The empty terminator the called-off path ends on, for the same reason: the runtime
-              // reads the turn's text off the LAST message, which must not be a tool result.
-              return { messages: [...ran.messages, new AIMessage("")] };
+        markingSensitiveAnswers(
+          async (
+            state: typeof MessagesAnnotation.State,
+            config: ToolRunnableConfig,
+          ) => {
+            const refused = await refuseCalledOffCalls(state);
+            if (refused) return refused;
+            // During the factual-grounding rewrite only the calls its round admitted run, and the rest
+            // are refused here, client calls included: one left in the batch would suspend the turn.
+            const aside = revision
+              ? setAsideRevisionCalls(state, revision.admitted)
+              : null;
+            if (revision && aside) {
+              revision.info.toolCalls += aside.ran.length;
+              revision.info.tools.push(...aside.ran);
+              revision.info.refused.push(...aside.refused);
             }
-            return asideAnswers.length
-              ? { messages: [...asideAnswers, ...ran.messages] }
-              : ran;
-          }
-          // A handoff set aside is a call that did not run, so the turn goes on.
-          onContradictedHandoff?.({ calls: contradicted.answers.length });
-          // biome-ignore lint/style/noNonNullAssertion: hasTools is what built it.
-          const ran = await toolNode!.invoke(contradicted.view, heard);
-          return {
-            messages: [
-              ...asideAnswers,
-              ...contradicted.answers,
-              ...ran.messages,
-            ],
-          };
-        },
+            if (aside && !aside.view) return { messages: aside.answers };
+            const asideAnswers = aside?.answers ?? [];
+            const serverView = withServerCallsOnly(
+              aside?.view ?? state,
+              clientNames,
+            );
+            if (!serverView) return { messages: asideAnswers };
+            // A fence that refused a call says so on the call's config, not in its result
+            // (fence-report.ts); heard here, and passed on to a reporter already there.
+            let fenced = false;
+            const outer = fenceReporterOf(config);
+            const heard = noReplyChannel
+              ? withFenceReporter(config, (r: CallReport) => {
+                  if (!("committed" in r) && !("declaredActed" in r))
+                    fenced = true;
+                  outer?.(r);
+                })
+              : config;
+            const before = noEffectCount?.() ?? 0;
+            const contradicted = setAsideContradictedHandoffs(serverView);
+            // A handoff set aside is a call that did not run, so the turn goes on.
+            if (contradicted)
+              onContradictedHandoff?.({ calls: contradicted.answers.length });
+            // The turn review's veto, on what is left to run. A revision round runs only the sources it
+            // admitted, which are reads, so it has nothing to review.
+            let reviewsRan = false;
+            const judged = contradicted?.view ?? serverView;
+            // A call's place in the step as the model wrote it: the view may have dropped some.
+            const written =
+              (state.messages.at(-1) as AIMessage).tool_calls ?? [];
+            const shown =
+              (judged.messages.at(-1) as AIMessage | undefined)?.tool_calls ??
+              [];
+            const reviewed =
+              reviewCall && !revision
+                ? await setAsideReviewedCalls(
+                    judged,
+                    (name) =>
+                      isWriteName(name) &&
+                      (reviewsCall?.(name, judged.messages) ?? true),
+                    (turn, call, o) => {
+                      reviewsRan = true;
+                      const index = written.indexOf(
+                        shown[o.index] as (typeof written)[number],
+                      );
+                      return reviewCall(turn, call, {
+                        ...o,
+                        // Each call of the step with its place as written, for a verdict given
+                        // while the step is read whole.
+                        step: o.step.map((c) => {
+                          const at = written.indexOf(c);
+                          return at >= 0 ? { ...c, index: at } : c;
+                        }),
+                        index: index >= 0 ? index : undefined,
+                        instructions: reviewInstructions,
+                        tools: reviewTools,
+                        readTools: reviewReadTools,
+                      });
+                    },
+                    turnLost,
+                    turnReviewHalted,
+                  )
+                : null;
+            // A turn lost between two reviews refuses the whole batch on that read, as called off: a
+            // later read that says wanted again must not run the writes no review saw.
+            if (reviewed === "lost")
+              return refuseBatch(
+                (state.messages.at(-1) as AIMessage).tool_calls ?? [],
+              );
+            // The reviews are awaited model calls, so ownership is read again before anything runs, and
+            // a review that held ends the round with every call refused: the caller hands over next.
+            // A batch halted mid-way reads ownership once: a turn lost during that review is called
+            // off, so a stale turn applies no fallback.
+            if (reviewed === "halted") {
+              const last = state.messages.at(-1) as AIMessage;
+              return refuseBatch(last.tool_calls ?? [], !(await turnLost()));
+            }
+            if (reviewCall && !revision && turnReviewHalted?.()) {
+              const last = state.messages.at(-1) as AIMessage;
+              return refuseBatch(last.tool_calls ?? [], true);
+            }
+            // A batch with no write had no review, so nothing was awaited since the read above.
+            if (reviewsRan) {
+              const late = await refuseCalledOffCalls(state);
+              if (late) return late;
+            }
+            if (!contradicted && !reviewed) {
+              const ran = await runTools(serverView, heard);
+              const last = serverView.messages.at(-1) as AIMessage;
+              const nothingWritten = (noEffectCount?.() ?? 0) > before;
+              const toolCalls = toolCallsSinceLastHuman([
+                ...state.messages,
+                ...ran.messages,
+              ]);
+              if (
+                endsOnWrites(
+                  last,
+                  ran.messages,
+                  fenced || nothingWritten,
+                  toolCalls,
+                )
+              ) {
+                endedOnWrites = true;
+                // The empty terminator the called-off path ends on, for the same reason: the runtime
+                // reads the turn's text off the LAST message, which must not be a tool result.
+                return { messages: [...ran.messages, new AIMessage("")] };
+              }
+              return asideAnswers.length
+                ? {
+                    messages: inCallOrder(
+                      state,
+                      serverView,
+                      asideAnswers,
+                      ran.messages,
+                    ),
+                  }
+                : ran;
+            }
+            // biome-ignore lint/style/noNonNullAssertion: one of the two set something aside.
+            const view = (reviewed ?? contradicted)!.view;
+            const left = (view.messages.at(-1) as AIMessage).tool_calls ?? [];
+            const ran =
+              left.length > 0
+                ? await runTools(view, heard)
+                : { messages: [] as BaseMessage[] };
+            return {
+              messages: inCallOrder(
+                state,
+                view,
+                [
+                  ...asideAnswers,
+                  ...(contradicted?.answers ?? []),
+                  ...(reviewed?.answers ?? []),
+                ],
+                ran.messages,
+              ),
+            };
+          },
+        ),
       )
       // NOTE: built on every graph so the edges type-check, and unreachable without client tools:
       // with an empty set no call is ever pending for it.
       .addNode("client_tools", clientToolsNode(clientNames))
-      .addEdge("client_tools", "agent")
+      .addEdge("client_tools", afterClientTools)
       // toolsCondition routes to "tools" when the last AIMessage has tool calls, else to END.
       .addConditionalEdges("agent", toolsCondition)
       .addConditionalEdges(
@@ -1510,7 +2432,7 @@ export function buildAgentGraph({
     // to, `getState` drops it, and a turn still waiting for the browser reads as abandoned.
     builder
       .addNode("client_tools", clientToolsNode(clientNames))
-      .addEdge("client_tools", "agent")
+      .addEdge("client_tools", afterClientTools)
       .addConditionalEdges(
         "agent",
         (state: typeof MessagesAnnotation.State) =>
@@ -1544,25 +2466,48 @@ export function lastAssistantText(messages: BaseMessage[]): string {
 // answer was delivered then) has text, or when the turn called `skip_reply`: a declared silence is
 // never overridden, and it is read from the CALL, since a refused `skip_reply` still meant silence.
 // The LAST earlier text wins: it is the latest thing the model meant to say.
-export function replyWrittenThisTurn(messages: BaseMessage[]): string {
-  const m = recoveredReplyMessage(messages);
-  return m ? contentToText(m.content).trim() : "";
+export function replyWrittenThisTurn(
+  messages: BaseMessage[],
+  // Blocked unless the caller says the agent allows JSON, the side that never delivers it.
+  { blockJson = true }: { blockJson?: boolean } = {},
+): string {
+  const m = recoveredReplyMessage(messages, blockJson);
+  const text = m ? contentToText(m.content).trim() : "";
+  // NOTE: JSON the agent may not send is no reply to recover, whichever message wrote it.
+  return blockJson && writesJson(text) ? "" : text;
 }
 
 // The message whose text `replyWrittenThisTurn` recovers, the one place that choice is made, so the
 // draft a revise takes out is the same message the recovery would have delivered.
-function recoveredReplyMessage(messages: BaseMessage[]): AIMessage | null {
+// `jsonIsText`: a cut object (`{"`) reads as written, not as filler, so it is the draft found and
+// stops the scan the way a whole object does.
+function recoveredReplyMessage(
+  messages: BaseMessage[],
+  jsonIsText = false,
+): AIMessage | null {
+  // A `skip_reply` the turn review vetoed declared no silence (see `calledSkipThisTurn`).
+  const refused = callsRefusedByReview(sinceLastHuman(messages));
   let found: AIMessage | null = null;
+  // A rule's veto later in the turn supersedes a `skip_reply` before it (`turnBatches`): what was
+  // written after that skip is recovered, and nothing from before it.
+  let owedLater = false;
   for (let i = messages.length - 2; i >= 0; i--) {
     const m = messages[i];
     if (!m) continue;
     if (m.getType() === "human") break;
+    if (isTurnRuleVeto(m)) owedLater = true;
     if (m.getType() !== "ai") continue;
     const ai = m as AIMessage;
-    if ((ai.tool_calls ?? []).some((c) => c.name === SKIP_REPLY_TOOL))
-      return null;
+    if (
+      (ai.tool_calls ?? []).some(
+        (c) => c.name === SKIP_REPLY_TOOL && !refused.has(c),
+      )
+    )
+      return owedLater ? found : null;
     if (found) continue;
-    const last = lastWritten(ai);
+    // A draft held back for carrying JSON was the latest thing written: nothing older stands in.
+    if (isJsonHeld(ai)) return null;
+    const last = lastWritten(ai, jsonIsText);
     if (last === "text") found = ai;
     // NOTE: a note the provider hid (./anthropic-progress-notes) is the latest thing the model meant
     // to say, and nothing can deliver it, so a preamble before it ("vou buscar") is no reply.
@@ -1572,24 +2517,33 @@ function recoveredReplyMessage(messages: BaseMessage[]): AIMessage | null {
 }
 
 // What an assistant message wrote last, in block order: text a person can read (a `—` is not), a
-// note the provider hid, or neither.
-function lastWritten(ai: AIMessage): "text" | "note" | null {
+// note the provider hid, or neither. What follows the last hidden note is read as one string, the
+// way the delivery joins it (`contentToText` skips the blocks that carry no text), so a cut object
+// split across blocks reads as written when `jsonIsText` says JSON counts.
+function lastWritten(
+  ai: AIMessage,
+  jsonIsText = false,
+): "text" | "note" | null {
+  const written = (t: string) =>
+    !saysNothing(t) || (jsonIsText && writesJson(t));
   if (!Array.isArray(ai.content))
-    return saysNothing(contentToText(ai.content)) ? null : "text";
-  const hides = hiddenNotesOf(ai).length > 0;
-  for (let i = ai.content.length - 1; i >= 0; i--) {
-    const b = ai.content[i] as { type?: unknown; thinking?: unknown };
-    if (
-      hides &&
-      b?.type === "thinking" &&
-      typeof b.thinking === "string" &&
-      b.thinking.trim()
-    )
-      return "note";
-    if (!saysNothing(contentToText([ai.content[i]] as MessageContent)))
-      return "text";
-  }
-  return null;
+    return written(contentToText(ai.content)) ? "text" : null;
+  let note = -1;
+  if (hiddenNotesOf(ai).length > 0)
+    for (let i = ai.content.length - 1; i >= 0; i--) {
+      const b = ai.content[i] as { type?: unknown; thinking?: unknown };
+      if (
+        b?.type === "thinking" &&
+        typeof b.thinking === "string" &&
+        b.thinking.trim()
+      ) {
+        note = i;
+        break;
+      }
+    }
+  if (written(contentToText(ai.content.slice(note + 1) as MessageContent)))
+    return "text";
+  return note >= 0 ? "note" : null;
 }
 
 // The retry of an unexplained silence, the helpers the agent node asks.
@@ -1618,20 +2572,32 @@ function fillerOnly(m: BaseMessage): boolean {
 // `replyWrittenThisTurn`: an earlier "ok" answered with `skip_reply` is in this thread, and a
 // decision taken then says nothing about now. Read from the CALL, the conservative side: a refused
 // `skip_reply` is still the model choosing to say nothing, and a retry would argue with it.
+// A `skip_reply` the turn review vetoed is not one: the reviewer rejected that silence.
 function calledSkipThisTurn(history: BaseMessage[]): boolean {
+  const refused = callsRefusedByReview(sinceLastHuman(history));
+  // Superseded by a rule's veto after it, as in `recoveredReplyMessage`.
+  let owedLater = false;
   for (let i = history.length - 1; i >= 0; i--) {
     const m = history[i];
     if (!m) continue;
     if (m.getType() === "human") return false;
+    if (isTurnRuleVeto(m)) owedLater = true;
     if (m.getType() !== "ai") continue;
     if (
       ((m as AIMessage).tool_calls ?? []).some(
-        (c) => c.name === SKIP_REPLY_TOOL,
+        (c) => c.name === SKIP_REPLY_TOOL && !refused.has(c),
       )
     )
-      return true;
+      return !owedLater;
   }
   return false;
+}
+
+// The messages after the last human one: this turn's, as the readers above bound it.
+function sinceLastHuman(history: BaseMessage[]): BaseMessage[] {
+  return history.slice(
+    history.findLastIndex((m) => m.getType() === "human") + 1,
+  );
 }
 
 // Both exits, named, and the second one is the point: most of these silences follow a thank-you and
@@ -1641,6 +2607,10 @@ function calledSkipThisTurn(history: BaseMessage[]): boolean {
 // to name, and a turn that stays empty after it ends empty.
 // After a hidden note (./anthropic-progress-notes) the model believes it already answered, so the
 // instruction says the earlier text never reached the customer and asks for the message in full.
+// The assistant turn a redo request carries between the customer's message and the reviewer's data.
+const REFUSED_TURN_MARK =
+  "[resposta recusada pela revisão, não enviada ao cliente]";
+
 function silenceRetryText(canSkip: boolean, noteHidden: boolean): string {
   if (noteHidden)
     return `${SILENCE_RETRY_MARK}. O texto que você escreveu antes de chamar ferramentas não é entregue: o cliente ainda não recebeu nada neste turno. Escreva agora, por inteiro, a mensagem que ele deve receber.${canSkip ? " Se de fato não há nada a dizer (um agradecimento, um ok), chame `skip_reply` com o motivo." : ""}`;
@@ -1648,6 +2618,9 @@ function silenceRetryText(canSkip: boolean, noteHidden: boolean): string {
     ? `${SILENCE_RETRY_MARK} e sem \`skip_reply\`, e um turno assim deixa o cliente sem saber se foi atendido. Decida agora, uma coisa só: se a última mensagem do cliente pede ou espera algo de você, responda; se não há nada a dizer (um agradecimento, um ok, uma despedida), chame \`skip_reply\` com o motivo. Não escreva só para não ficar em silêncio.`
     : `${SILENCE_RETRY_MARK}. Decida agora: se a última mensagem do cliente pede ou espera algo de você, responda; se não há nada a dizer, encerre sem escrever nada.`;
 }
+
+// The model may have written a call out instead of making it, and only it knows which was meant.
+const JSON_REPLY_RETRY_TEXT = `${JSON_REPLY_RETRY_MARK}, e a sua resposta não foi entregue. Se a intenção era executar uma ferramenta, tente novamente chamando a ferramenta.`;
 
 // A batch that CONTAINS `skip_reply` is a declared silence, alone or beside other calls (a model
 // declares it next to `resolve_conversation`). Read here from the call, because the tool has not run

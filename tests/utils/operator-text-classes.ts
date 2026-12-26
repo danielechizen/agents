@@ -18,6 +18,9 @@ export const NAMES_AGENT_TOOLS = [
   // SITE carries the interpolation even though only one direction ever reaches it.
   "guardrails.*.generationPrompt",
   "handoff.instructions",
+  // NOTE: When to send to one destination of the closed list, read by the tool-calling model in the
+  // handoff tool's description.
+  "handoff.destinations[*].description",
   "kanban.instructions",
   "toolGuidance.*",
   // NOTE: The notice the agent reads on an audio turn and the note on reply_as_text, both read by the
@@ -31,6 +34,7 @@ export const NAMES_AGENT_TOOLS = [
 // that migration was right not to read them, and its test asks only for the sites it could meet. The
 // NEXT rename of a native is written after them and has to cover them like the rest of the class.
 export const NEWER_THAN_THE_LAST_RENAME = [
+  "handoff.destinations[*].description",
   "tts.spokenNoticeText",
   "tts.textChoiceNote",
 ];
@@ -41,7 +45,13 @@ export const NEWER_THAN_THE_LAST_RENAME = [
 // separates it from the two guardrail prompts above, which no `has tools` test can tell apart.
 // The snoozed ladder's step instructions are the same kind: its turn is bound no tools at all
 // (`holder: "snoozed-human"` in `src/graph/nudge.ts`), so a tool name there names nothing it can call.
+// The grounding reviewer's business scope is read by a reviewer with no tools, and it says what counts
+// as general guidance about the business, not what the agent may call.
 export const NO_TOOL_MEANING = [
+  "guardrails.factualGrounding.scopeGuidance",
+  // NOTE: A destination's name is the Chatwoot team's or agent's own, the value the model passes; a
+  // tool name there names a team, not a tool.
+  "handoff.destinations[*].name",
   "snoozedFollowUp.cadences[*].steps[*].instructions",
   "vision.extractionPrompt",
 ];

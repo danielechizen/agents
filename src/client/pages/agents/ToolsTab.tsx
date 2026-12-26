@@ -4,6 +4,7 @@ import {
   Plug,
   Puzzle,
   ShieldCheck,
+  Table2,
   Webhook,
   Wrench,
 } from "lucide-react";
@@ -13,10 +14,12 @@ import {
   ChoiceCheckModelField,
   choiceCheckBlocksSave,
 } from "./ChoiceCheckModelField";
+import type { ConversationPriorityState } from "./ConversationPriorityFields";
 import type { CrossInboxCaseState } from "./CrossInboxCaseFields";
 import type { ChoiceCheckState } from "./choiceCheckFormState";
 import { assembledToolNames, guardableToolsOf } from "./guardableTools";
 import type { AgentModelSource } from "./modelOverrideForm";
+import type { ConditionAttributes } from "./PromptConditions";
 import type { ResolveConversationState } from "./ResolveConversationFields";
 import { SectionNav } from "./SectionNav";
 import type { SendImageState } from "./SendImageFields";
@@ -52,11 +55,18 @@ interface ToolsTabProps {
   setHandoff: React.Dispatch<React.SetStateAction<HandoffUiState>>;
   kanbanInstructions: string;
   setKanbanInstructions: (v: string) => void;
+  kanbanRequireBasis: boolean;
+  setKanbanRequireBasis: (v: boolean) => void;
   customAttributeInstructions: string;
   crossInboxCase: CrossInboxCaseState;
   setCrossInboxCase: React.Dispatch<React.SetStateAction<CrossInboxCaseState>>;
+  // The attributes this agent selects in Data in context: a condition in a case text that reads
+  // another is refused on save, so the editor marks it first.
+  conditionAttributes?: ConditionAttributes;
   sendImage: SendImageState;
   setSendImage: React.Dispatch<React.SetStateAction<SendImageState>>;
+  conversationPriority: ConversationPriorityState;
+  setConversationPriority: (v: ConversationPriorityState) => void;
   resolveConversation: ResolveConversationState;
   setResolveConversation: React.Dispatch<
     React.SetStateAction<ResolveConversationState>
@@ -118,6 +128,7 @@ interface ToolsTabProps {
 
 export function ToolsTab({
   agentId,
+  conditionAttributes,
   observing,
   voice,
   decides,
@@ -131,11 +142,15 @@ export function ToolsTab({
   setHandoff,
   kanbanInstructions,
   setKanbanInstructions,
+  kanbanRequireBasis,
+  setKanbanRequireBasis,
   customAttributeInstructions,
   crossInboxCase,
   setCrossInboxCase,
   sendImage,
   setSendImage,
+  conversationPriority,
+  setConversationPriority,
   resolveConversation,
   setResolveConversation,
   refusals,
@@ -216,6 +231,11 @@ export function ToolsTab({
       icon: Puzzle,
       label: t("editor.tools.integrations", "Integrations"),
     },
+    {
+      id: "tools-tables",
+      icon: Table2,
+      label: t("editor.tools.tables", "Tables"),
+    },
     // NOTE: the index has to agree with what the editor DRAWS: a watcher has no Documents block
     // (its tools deliver to the customer), and a nav entry with no target scrolls nowhere.
     ...(observing || voice
@@ -258,6 +278,7 @@ export function ToolsTab({
         <div className="flex min-w-0 grow flex-col gap-4">
           <ToolGrantsEditor
             agentId={agentId}
+            conditionAttributes={conditionAttributes}
             observing={observing}
             voice={voice}
             decides={decides}
@@ -271,11 +292,15 @@ export function ToolsTab({
             setHandoff={setHandoff}
             kanbanInstructions={kanbanInstructions}
             setKanbanInstructions={setKanbanInstructions}
+            kanbanRequireBasis={kanbanRequireBasis}
+            setKanbanRequireBasis={setKanbanRequireBasis}
             customAttributeInstructions={customAttributeInstructions}
             crossInboxCase={crossInboxCase}
             setCrossInboxCase={setCrossInboxCase}
             sendImage={sendImage}
             setSendImage={setSendImage}
+            conversationPriority={conversationPriority}
+            setConversationPriority={setConversationPriority}
             resolveConversation={resolveConversation}
             setResolveConversation={setResolveConversation}
             refusals={refusals}

@@ -5,10 +5,12 @@ import {
   Calculator,
   CheckCircle2,
   Clock,
+  Flag,
   FolderInput,
   Image as ImageIcon,
   LayoutGrid,
   type LucideIcon,
+  MessageSquareQuote,
   Mic,
   Smile,
   SquarePen,
@@ -27,12 +29,14 @@ export const NATIVE_TOOL_ICONS: Record<string, LucideIcon> = {
   private_note: StickyNote,
   set_custom_attribute: Tag,
   set_labels: Tags,
+  set_conversation_priority: Flag,
   resolve_conversation: CheckCircle2,
   kanban_move_card: LayoutGrid,
   update_kanban_task: SquarePen,
   set_voice_preference: Mic,
   update_contact: UserRoundPen,
   react_to_message: Smile,
+  quote_message: MessageSquareQuote,
   send_image: ImageIcon,
   open_case_in_inbox: FolderInput,
   skip_reply: BellOff,
@@ -84,6 +88,18 @@ export function nativeToolMeta(name: string, t: TFunction): NativeToolMeta {
         description: t(
           "nativeTools.set_labels.desc",
           "Set which labels (tags) the conversation carries, adding and removing in one write (vip, urgent, lead…).",
+        ),
+      };
+    case "set_conversation_priority":
+      return {
+        icon,
+        label: t(
+          "nativeTools.set_conversation_priority.label",
+          "Set conversation priority",
+        ),
+        description: t(
+          "nativeTools.set_conversation_priority.desc",
+          "Mark the conversation urgent, high, medium or low (or clear it), so the team can sort and filter its queue by priority.",
         ),
       };
     case "resolve_conversation":
@@ -138,6 +154,15 @@ export function nativeToolMeta(name: string, t: TFunction): NativeToolMeta {
         description: t(
           "nativeTools.react_to_message.desc",
           "React to the customer's last message with an emoji (WhatsApp reaction).",
+        ),
+      };
+    case "quote_message":
+      return {
+        icon,
+        label: t("nativeTools.quote_message.label", "Quote a message"),
+        description: t(
+          "nativeTools.quote_message.desc",
+          "Reply quoting a message of the conversation (official WhatsApp API), e.g. to ask for the tap on a reminder's button.",
         ),
       };
     case "send_image":

@@ -1,11 +1,18 @@
 import type { PrismaClient } from "@/../generated/prisma/client";
 import type { Locale } from "@/api/lib/i18n";
 import logger from "@/api/lib/logger";
+import basePrisma from "@/api/lib/prisma";
 import { canonicalVaultRef, formatVaultRef } from "@/client/lib/credentialRef";
 import { readModelFallbackConfig } from "@/graph/fallback-settings";
+import { loadToolSelections } from "@/graph/tools/assemble";
 import { readChoiceCheckConfig } from "@/graph/tools/choice-check-settings";
+import {
+  configNativeNames,
+  grantedToolNames,
+  selectionsFor,
+} from "@/graph/tools/name-owners";
 import { requireDbId } from "@/lib/db-id";
-import type { TenantContext } from "@/lib/tenancy";
+import { runScopedOn, type ScopedDb, type TenantContext } from "@/lib/tenancy";
 import {
   type ConfigIssue,
   computeConfigIssues,
@@ -26,16 +33,18 @@ import { readSchedule } from "@/modules/business-hours/service";
 import { readChannelRedirectConfig } from "@/modules/channel-redirect/service";
 import { readOutOfOfficeInboxes } from "@/modules/chatwoot/management";
 import { readContactAuthConfig } from "@/modules/contact-auth/settings";
+import { readFollowUpModelConfig } from "@/modules/followups/model-settings";
 import {
   GUARDRAIL_HEALTH_WINDOW_HOURS,
   guardrailHealthWindowStart,
   readGuardrailHealth,
 } from "@/modules/guardrails/health";
 import {
-  guardrailCredentialRef,
+  guardrailsHealthInput,
   readGuardrailsConfig,
 } from "@/modules/guardrails/settings";
 import { readMemoryConfig } from "@/modules/memory/settings";
+import { decidesByRules } from "@/modules/observe/settings";
 import { readKnowledgeConfig } from "@/modules/rag/review-settings";
 import { readSttConfig } from "@/modules/stt/settings";
 import { getTenantSettings } from "@/modules/tenant-settings/service";
@@ -65,7 +74,12 @@ export interface AgentConfigHealthIssue {
   // The credential exists and is filled, and its TYPE cannot serve this field. Its own state, not a
   // third spelling of the two above: the fix is to pick a different credential.
   wrongKind?: boolean;
+  // The credential is filled and the current ENCRYPTION_KEY cannot decrypt it: its secret has to be
+  // entered again (`vaultId` names the entry).
+  undecryptable?: boolean;
   vaultId?: string;
+  // For an `mcpCredential` issue: the connection whose credential cannot be read.
+  mcpConnectionName?: string;
   knowledgeBaseId?: string;
   knowledgeBaseName?: string;
   // For a `textCap` issue: which field, what it holds, and what the reader keeps.
@@ -94,6 +108,29 @@ export interface AgentConfigHealth {
   counts: Record<ConfigIssueSeverity, number>;
   issues: AgentConfigHealthIssue[];
   unchecked: UncheckedCheck[];
+}
+
+// The enabled MCP connections this agent is granted tools of, with their credential refs: what the
+// turn dials (`loadToolSelections`), read without decrypting anything.
+async function grantedMcpCredentials(
+  db: ScopedDb,
+  agentId: bigint,
+): Promise<{ name: string; credentialRef: string }[]> {
+  const rows = await db.agentToolSelection.findMany({
+    where: { agentId, source: "MCP" },
+    select: {
+      enabledTools: true,
+      mcpServerConnection: {
+        select: { name: true, credentialRef: true, enabled: true },
+      },
+    },
+  });
+  return rows.flatMap((r) => {
+    const conn = r.mcpServerConnection;
+    if (!conn?.enabled || !conn.credentialRef || r.enabledTools.length === 0)
+      return [];
+    return [{ name: conn.name, credentialRef: conn.credentialRef }];
+  });
 }
 
 function str(v: unknown): string {
@@ -140,7 +177,7 @@ export async function readAgentConfigHealth(
   const refFacts = new Map(
     vault.map((e) => [
       formatVaultRef(e.id),
-      { kind: e.kind, valueFitsKind: e.valueFitsKind },
+      { kind: e.kind, valueFitsKind: e.valueFitsKind, readable: e.readable },
     ]),
   );
   // The DIALABLE one, not the stored one. `listVaultInfos` reports the row as it is, so the
@@ -173,17 +210,38 @@ export async function readAgentConfigHealth(
   const memory = readMemoryConfig(settings);
   const redirect = readChannelRedirectConfig(settings);
 
-  const [tenantSettings, knowledgeBasesNeedingIndex, schedule] =
-    await Promise.all([
-      getTenantSettings(ctx, base),
-      // Not `getAgentToolSelections`: that view is the editor's, and it loads the tenant's entire
-      // tool catalog to draw a page. This reading happens on every agent write now, so it asks for
-      // the two facts it uses instead (see the header on the function).
-      listKnowledgeBasesNeedingIndex(ctx, agentId, base),
-      agent.businessHoursId
-        ? readSchedule(ctx, agent.businessHoursId, base)
-        : Promise.resolve(null),
-    ]);
+  // The grants a Decisions rule is checked against, read only for an agent that decides by rules.
+  const byRules = decidesByRules({ mode: agent.mode, settings });
+  const [
+    tenantSettings,
+    knowledgeBasesNeedingIndex,
+    schedule,
+    granted,
+    mcpConnections,
+  ] = await Promise.all([
+    getTenantSettings(ctx, base),
+    // Not `getAgentToolSelections`: that view is the editor's, and it loads the tenant's entire
+    // tool catalog to draw a page. This reading happens on every agent write now, so it asks for
+    // the two facts it uses instead (see the header on the function).
+    listKnowledgeBasesNeedingIndex(ctx, agentId, base),
+    agent.businessHoursId
+      ? readSchedule(ctx, agent.businessHoursId, base)
+      : Promise.resolve(null),
+    byRules
+      ? runScopedOn(base ?? basePrisma, ctx, async (db) =>
+          grantedToolNames(
+            selectionsFor(
+              { mode: agent.mode, settings },
+              await loadToolSelections(db, agentId),
+            ),
+            configNativeNames(tts),
+          ),
+        )
+      : Promise.resolve(null),
+    runScopedOn(base ?? basePrisma, ctx, (db) =>
+      grantedMcpCredentials(db, agentId),
+    ),
+  ]);
 
   // The two readings that leave this process. Settled rather than awaited together so one failure
   // costs its own check and not the whole answer — and it is REPORTED, because both of them fail as
@@ -252,6 +310,9 @@ export async function readAgentConfigHealth(
     savedChoiceCheckCredentialBaseURL: vaultBaseUrl(
       readChoiceCheckConfig(settings).credentialRef,
     ),
+    savedFollowUpModelCredentialBaseURL: vaultBaseUrl(
+      readFollowUpModelConfig(settings).credentialRef,
+    ),
     sttEnabled: stt.enabled,
     sttCredentialRef: stt.credentialRef ?? "",
     ttsMode: tts.mode,
@@ -276,8 +337,10 @@ export async function readAgentConfigHealth(
     contactAuthIncludeMessageText: contactAuth.includeMessageText,
     contactAuthHandoffEnabled: contactAuth.handoffEnabled,
     contactAuthDenyMessage: contactAuth.denyMessage ?? "",
-    guardrailsEnabled: guardrails.enabled,
-    guardrailsCredentialRef: guardrailCredentialRef(guardrails) ?? "",
+    ...guardrailsHealthInput(guardrails, {
+      parent: vaultBaseUrl(guardrails.credentialRef),
+      own: vaultBaseUrl(guardrails.factualGrounding.credentialRef),
+    }),
     guardrailsFailures: guardrailHealth?.failures,
     guardrailsLastFailureAt: guardrailHealth?.lastAt,
     pendingRefs,
@@ -285,12 +348,17 @@ export async function readAgentConfigHealth(
     refFacts,
     knowledgeBasesNeedingIndex,
     embeddingCredentialRef: tenantSettings.embedding.credentialRef ?? "",
+    langfuseCredentialRef: tenantSettings.langfuse.enabled
+      ? (tenantSettings.langfuse.credentialRef ?? "")
+      : "",
+    mcpConnections,
     redirectEnabled: redirect.enabled,
     redirectEntryInboxId:
       redirect.entryInboxId === null ? "" : String(redirect.entryInboxId),
     redirectWidgetInboxId: redirect.widgetInboxId,
     outOfOfficeInboxes: outOfOffice,
     savedSchedule: schedule,
+    decisionsGrantedTools: granted,
   });
 
   // A voice agent answers calls only (VOICE_AGENT_ISSUES says which warnings still apply to it).
@@ -323,7 +391,11 @@ export async function readAgentConfigHealth(
       ...(issue.pending ? { pending: true } : {}),
       ...(issue.unresolved ? { unresolved: true } : {}),
       ...(issue.wrongKind ? { wrongKind: true } : {}),
+      ...(issue.undecryptable ? { undecryptable: true } : {}),
       ...(issue.vaultId ? { vaultId: issue.vaultId } : {}),
+      ...(issue.mcpConnectionName
+        ? { mcpConnectionName: issue.mcpConnectionName }
+        : {}),
       ...(issue.knowledgeBaseId
         ? { knowledgeBaseId: issue.knowledgeBaseId }
         : {}),

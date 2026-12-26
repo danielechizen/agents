@@ -52,6 +52,11 @@ export function importWarningMessage(
         "The bundle carried more than {{max}} labels the agent may add, so {{count}} of them were dropped on import.",
         { ...p, count: importWarningCount(p) },
       );
+    case "handoffDestinationsCleared":
+      return t(
+        "editor.importWarning.handoffDestinationsCleared",
+        "The handoff destinations the AI could choose are teams and agents of the installation the bundle came from, so the list was cleared and the AI sees the live list. Pick the destinations here to restrict it again.",
+      );
     case "otherInboxesCleared":
       return t(
         "editor.importWarning.otherInboxesCleared",
@@ -132,6 +137,18 @@ export function importWarningMessage(
         'Tool "{{name}}" asks for the HTTP method {{method}}, which is not one this platform sends, so the tool was not imported. The rest of the agent was.',
         p,
       );
+    case "httpToolProactiveUnusable":
+      return t(
+        "editor.importWarning.httpToolProactiveUnusable",
+        'Tool "{{name}}" uses proactive.<field> in a way this platform cannot read, so the tool was not imported. The rest of the agent was.',
+        p,
+      );
+    case "httpToolSecretUnusable":
+      return t(
+        "editor.importWarning.httpToolSecretUnusable",
+        'Tool "{{name}}" reads its credential in a way the credential it was matched to cannot serve (a single secret from a credential with several fields, or a field from one without fields), so the tool was not imported. The rest of the agent was.',
+        p,
+      );
     case "httpToolUrlTemplateUnusable":
       return t(
         "editor.importWarning.httpToolUrlTemplateUnusable",
@@ -154,6 +171,12 @@ export function importWarningMessage(
       return t(
         "editor.importWarning.httpToolReused",
         'Tool "{{name}}" already existed and was reused; check it is right.',
+        p,
+      );
+    case "httpToolReusedNotSensitive":
+      return t(
+        "editor.importWarning.httpToolReusedNotSensitive",
+        'Tool "{{name}}" was marked sensitive in the bundle, but the tool it reused here is not, so its arguments and result can be recorded when tool values are logged or Langfuse receives content. Turn on Sensitive data in that tool if they should stay out.',
         p,
       );
     case "httpToolRenamed":
@@ -290,6 +313,66 @@ export function importWarningMessage(
         'Document template "{{name}}" was not found, so its grant was skipped.',
         p,
       );
+    case "dataTableGrantNotFound":
+      return t(
+        "editor.importWarning.dataTableGrantNotFound",
+        'Table "{{name}}" was not found, so its grant was skipped.',
+        p,
+      );
+    case "dataTableIncompatible":
+      return t(
+        "editor.importWarning.dataTableIncompatible",
+        'Table "{{name}}" was not granted: a table with the same identifier is already here, without these columns or with another type in them ({{columns}}).',
+        p,
+      );
+    case "dataTableInvalid":
+      return t(
+        "editor.importWarning.dataTableInvalid",
+        'Table "{{name}}" could not be imported: {{reason}}',
+        p,
+      );
+    case "dataTableRenamed":
+      return t(
+        "editor.importWarning.dataTableRenamed",
+        'Table "{{name}}" was imported as "{{renamed}}", because this account already has a table with that name.',
+        p,
+      );
+    case "dataTableReused":
+      return t(
+        "editor.importWarning.dataTableReused",
+        'Table "{{name}}" already existed and was reused with the rows it has here; check it is right.',
+        p,
+      );
+    case "dataTableReusedDiffers":
+      return t(
+        "editor.importWarning.dataTableReusedDiffers",
+        'Table "{{name}}" already existed and was reused with the rows it has here. These columns are not the same as in the file: {{columns}}.',
+        p,
+      );
+    case "dataTableReusedNotSensitive":
+      return t(
+        "editor.importWarning.dataTableReusedNotSensitive",
+        'Table "{{name}}" was marked sensitive in the file, but the one reused here is not, so what the agent looks up can be recorded in the logs and in Langfuse. Turn on Sensitive content in that table if it should stay out.',
+        p,
+      );
+    case "dataTableReusedOff":
+      return t(
+        "editor.importWarning.dataTableReusedOff",
+        'Table "{{name}}" is off in this account, so the agent does not look it up. Turn it on in the table to use it.',
+        p,
+      );
+    case "dataTableRowsRefused":
+      return t(
+        "editor.importWarning.dataTableRowsRefused",
+        'Table "{{name}}" was imported empty, because its rows could not be: {{reason}}',
+        p,
+      );
+    case "dataTableToolNameTaken":
+      return t(
+        "editor.importWarning.dataTableToolNameTaken",
+        'Table "{{name}}" was not imported: the tool name {{tool}} it needs is already used by another tool.',
+        p,
+      );
     case "documentTemplateReused":
       return t(
         "editor.importWarning.documentTemplateReused",
@@ -342,6 +425,12 @@ export function importWarningMessage(
       return t(
         "editor.importWarning.codeToolReused",
         'Code tool "{{name}}" already existed and was reused; check it is right.',
+        p,
+      );
+    case "codeToolReusedNotSensitive":
+      return t(
+        "editor.importWarning.codeToolReusedNotSensitive",
+        'Code tool "{{name}}" was marked sensitive in the bundle, but the code tool it reused here is not, so its arguments and result can be recorded when tool values are logged or Langfuse receives content. Turn on Sensitive data in that tool if they should stay out.',
         p,
       );
     case "codeGrantNotFound":

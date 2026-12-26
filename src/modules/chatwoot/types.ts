@@ -7,6 +7,7 @@
 
 import type { AdditionalContactField } from "@/modules/chatwoot/contact-fields";
 import type { UnreadFile } from "@/modules/vision/unread";
+import type { AdReferral } from "./ad-referral";
 
 export type ChatwootStatus = "open" | "pending" | "resolved" | "snoozed";
 export type ChatwootAssigneeType = "User" | "AgentBot" | "Team";
@@ -69,6 +70,10 @@ export interface NormalizedChatwootMessage {
   // The id of the message this one quotes/replies-to (content_attributes.in_reply_to), so the agent
   // gets the referenced context. Resolved against the conversation history when available.
   inReplyTo?: number | null;
+  // content_attributes.button_reply: the customer tapped a button of the quoted message (a template's
+  // quick reply, an interactive button or a list row) rather than typing. `id` is the button's payload,
+  // which WhatsApp fills with the title when the template set none. Null on a typed message.
+  buttonReply?: { type: string; id: string; title: string } | null;
   // True when this message is an emoji reaction (content_attributes.is_reaction). `content` is the
   // emoji and `inReplyTo` points at the reacted-to message. Rendered as a context marker for the agent.
   isReaction?: boolean;
@@ -84,6 +89,9 @@ export interface NormalizedChatwootMessage {
   // The email's Subject header, from `content_attributes.email.subject`. Only a mailbox writes that
   // bag, so its presence is the channel gate. Null on every other channel.
   emailSubject?: string | null;
+  // The Click-to-WhatsApp ad or post the contact came from, from `content_attributes.referral`. Null
+  // on every message that followed no ad click.
+  adReferral?: AdReferral | null;
   // Chatwoot blob URLs of the images a mailbox kept inside the email body instead of attaching them.
   // Empty on every other channel.
   emailBodyImages?: string[];
@@ -94,6 +102,9 @@ export interface NormalizedChatwootMessage {
   // the status becomes `failed` and clears it on every other transition, so its presence IS the
   // failure signal (`status` itself is not in the webhook payload). Null when absent or empty.
   externalError?: string | null;
+  // The message's delivery status (`sent`, `delivered`, `read`, `failed`) when the payload carries
+  // one. Null when it does not, which is the common case: the failure is read off `externalError`.
+  deliveryStatus?: string | null;
   // content_attributes.fazer_ai_reply_text: the whole reply an audio reply of ours was cut from, when
   // the speech left something out. Null everywhere else.
   replyText?: string | null;
@@ -105,6 +116,9 @@ export interface NormalizedChatwootMessage {
   // content_attributes.fazer_ai_platform_sent: the platform posted this on the admin token, so the
   // user Chatwoot names as sender is not a person typing.
   platformSent?: boolean;
+  // The engine's own activity note (`content_attributes.fazer_ai_activity`), whoever it is
+  // attributed to: never something a person said.
+  activityNote?: boolean;
   // Filled by the eager STT pass (NOT from the payload): the audio transcription, used by the direct
   // (no-debounce) path. The debounce flush instead reads it back from the attachment meta on re-fetch.
   transcribedText?: string | null;
@@ -118,6 +132,8 @@ export interface NormalizedChatwootMessage {
   attachmentsUnread?: number | null;
   // Which of those files the pass tried, with the name and why each was not read.
   unreadFiles?: UnreadFile[] | null;
+  // Filled by the eager STT pass: the voice note's download failed on something that may pass.
+  transcriptionUnavailable?: boolean;
   // Filled by the eager vision pass: it went through the email body's images, so the second call
   // site of this delivery does not download them again.
   bodyRead?: boolean;

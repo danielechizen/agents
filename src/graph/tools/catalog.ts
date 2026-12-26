@@ -8,12 +8,14 @@ export const NATIVE_TOOL_NAMES = [
   "private_note",
   "set_custom_attribute",
   "set_labels",
+  "set_conversation_priority",
   "resolve_conversation",
   "kanban_move_card",
   "update_kanban_task",
   "set_voice_preference",
   "update_contact",
   "react_to_message",
+  "quote_message",
   "send_image",
   "open_case_in_inbox",
   "skip_reply",
@@ -40,11 +42,52 @@ export function currentNativeToolName(name: string): string {
 
 // A name in the list above is RESERVED: the assembly drops any other tool that claims it
 // (unique-names.ts), the HTTP tool writers refuse it, and an import renames a bundled tool that
-// carries it. None of those reaches a row written BEFORE the name was native, so a name added here
-// ships with a `*_rename_http_tools_named_after_natives` migration moving such rows to the first free
-// `<name>_N` (enforced by tests/prisma/native-tool-names-renamed-by-migration.test.ts).
+// carries it. None of those reaches a row written BEFORE the name was native: the boot moves such
+// rows to the first free `<name>_N`, with every setting naming them, for each name in this list
+// (src/modules/tool-definitions/reserve-native-names.ts). Adding a name here is the whole change.
 export function isNativeToolName(name: string): name is NativeToolName {
   return (NATIVE_TOOL_NAMES as readonly string[]).includes(name);
+}
+
+// The tools of each integration pack, by catalog type: the names its `toolSpecs` declare, kept here
+// without the pack so a reader shared with the browser can tell a pack tool from an operator's. A
+// test holds this equal to every registered pack. A pack's names are NOT reserved: an operator's
+// tool can carry one, so a name alone never says which source built the tool.
+export const TOOLPACK_TOOL_NAMES = {
+  ASAAS: [
+    "asaas_payment_link_create",
+    "asaas_create_pix_charge",
+    "asaas_payment_status",
+  ],
+  GOOGLE_CALENDAR: [
+    "calendar_list_events",
+    "calendar_check_availability",
+    "calendar_create_event",
+    "calendar_update_event",
+    "calendar_cancel_event",
+    "calendar_confirm_appointment",
+  ],
+  GOOGLE_DRIVE: ["drive_find_file", "drive_send_file"],
+  GOOGLE_SHEETS: ["sheets_append_row", "sheets_find_rows", "sheets_update_row"],
+  LEAF_ADMIN: [
+    "leaf_lookup_customer",
+    "leaf_connection_status",
+    "leaf_open_invoices",
+    "leaf_second_copy",
+    "leaf_extend_connection",
+    "leaf_clear_mac",
+    "leaf_disconnect",
+  ],
+  RESEND: ["resend_send_email", "resend_email_status"],
+} as const satisfies Record<string, readonly string[]>;
+export type ToolpackCatalogType = keyof typeof TOOLPACK_TOOL_NAMES;
+
+// The pack that declares this tool name, or null.
+export function toolpackOfToolName(name: string): ToolpackCatalogType | null {
+  for (const [type, names] of Object.entries(TOOLPACK_TOOL_NAMES))
+    if ((names as readonly string[]).includes(name))
+      return type as ToolpackCatalogType;
+  return null;
 }
 
 // Native tools split into two families: `conversation` tools act on the current Chatwoot
@@ -58,12 +101,14 @@ export const NATIVE_TOOL_CATEGORY: Record<NativeToolName, NativeToolCategory> =
     private_note: "conversation",
     set_custom_attribute: "conversation",
     set_labels: "conversation",
+    set_conversation_priority: "conversation",
     resolve_conversation: "conversation",
     kanban_move_card: "conversation",
     update_kanban_task: "conversation",
     set_voice_preference: "conversation",
     update_contact: "conversation",
     react_to_message: "conversation",
+    quote_message: "conversation",
     send_image: "conversation",
     open_case_in_inbox: "conversation",
     skip_reply: "conversation",
@@ -91,6 +136,32 @@ export const UTILITY_NATIVE_TOOL_NAMES = NATIVE_TOOL_NAMES.filter(
 export const CONVERSATION_NATIVE_TOOL_NAMES = NATIVE_TOOL_NAMES.filter(
   (n) => NATIVE_TOOL_CATEGORY[n] === "conversation",
 );
+
+// What `set_conversation_priority` takes: Chatwoot's conversation priorities, and `none`, which
+// clears it. Also the entries of `settings.setConversationPriority.allowed`.
+export const CONVERSATION_PRIORITY_VALUES = [
+  "urgent",
+  "high",
+  "medium",
+  "low",
+  "none",
+] as const;
+export type ConversationPriorityValue =
+  (typeof CONVERSATION_PRIORITY_VALUES)[number];
+// What that tool reports per call: the priority asked for and whether the allowed list let it through.
+export type PriorityCallReporter = (call: {
+  priority: ConversationPriorityValue;
+  outcome: "set" | "refused";
+}) => void;
+
+// What handoff_to_human reports when the operator's closed list of destinations decided where a call
+// went: the destination the model named (null when it named none), and where the conversation went.
+// `fallback` is the list's default; `routing` is Chatwoot's own, when the list has no default.
+export type HandoffDestinationReporter = (call: {
+  asked: string | null;
+  outcome: "chosen" | "fallback" | "routing";
+  destination: { kind: "agent" | "team"; id: number; name: string } | null;
+}) => void;
 
 // The tool that opens the customer's case in another inbox.
 export const OPEN_CASE_TOOL_NAME = "open_case_in_inbox";

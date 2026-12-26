@@ -1,6 +1,11 @@
 import { Elysia, t } from "elysia";
 import { currentLocale } from "@/api/lib/i18n";
-import { doc, errors } from "@/api/lib/openapi";
+import {
+  binaryResponse,
+  doc,
+  errors,
+  successResponses,
+} from "@/api/lib/openapi";
 import { parseQueryText } from "@/api/lib/query-filters";
 import { confirmStepUp, STEP_UP_PASSWORD_DESCRIPTION } from "@/api/lib/step-up";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
@@ -33,6 +38,11 @@ import {
 } from "@/modules/agents/service";
 import { exportAgent, importAgent } from "@/modules/agents/transfer";
 import { listOutOfOfficeInboxes } from "@/modules/chatwoot/management";
+import {
+  previewAgentStop,
+  releaseStoppedAgent,
+} from "@/modules/conversations/held-preview";
+import { DATA_TABLE_LIMITS } from "@/modules/data-tables/limits";
 import { readAgentFullDetailUsage } from "@/modules/flowlog/full-detail";
 import {
   GUARDRAIL_HEALTH_WINDOW_HOURS,
@@ -83,6 +93,13 @@ import { setUpAgentCalls } from "@/modules/voice-call/setup";
 // translate('errors.modelConfigPromptCache1hAnthropicOnly', '{{field}} "1h" is only supported on the "anthropic" provider, not "{{provider}}": its usage does not say which writes were 1h, so they could not be priced')
 // translate('errors.modelConfigConversationTtlAfterPrefix', 'promptCacheConversationTtl "{{conversationTtl}}" needs promptCacheTtl "{{prefixTtl}}": a longer cache TTL cannot follow a shorter one')
 // translate('errors.modelConfigValidatorSaid', '{{path}}: the validator answered "{{detail}}"')
+// translate('errors.promptConditionSyntax', '{{field}}, line {{line}}: a conditional block is malformed or not closed. To write {% as text, put a space between the two characters.')
+// translate('errors.promptConditionTag', '{{field}}, line {{line}}: the tag {{name}} is not allowed. Conditional blocks take only if, elsif, else and unless, closed by endif or endunless.')
+// translate('errors.promptConditionExpression', '{{field}}, line {{line}}: a condition cannot use filters (|), ranges or brackets. Compare a name with a value, as in contato.plano == "pro".')
+// translate('errors.promptConditionVariable', '{{field}}, line {{line}}: {{name}} is not a name a condition can read. Use contato.<key>, conversa.<key>, hoje, agora, canal or dentro_do_horario.')
+// translate('errors.promptConditionAttribute', '{{field}}, line {{line}}: {{name}} is not selected in Data in context. Select the attribute there, or remove it from the condition.')
+// translate('errors.promptConditionUnavailable', '{{field}}, line {{line}}: {{name}} has no value in this text. A WhatsApp template only knows hoje and agora.')
+// translate('errors.promptConditionLimit', '{{field}}: more than {{max}} conditional tags.')
 // translate('errors.promptTooLong', 'System prompt is too long: {{len}} characters (limit {{max}}).')
 // translate('errors.providerModelsFailed', '{{provider}} refused the list request (status {{status}}).')
 // translate('errors.providerListUnexpectedResponse', '{{provider}} answered the list request in an unexpected format.')
@@ -119,6 +136,11 @@ import { setUpAgentCalls } from "@/modules/voice-call/setup";
 // translate('errors.settingsExpectedLessThan', 'a number less than {{max}}')
 // translate('errors.settingsExpectedPattern', 'a value matching {{pattern}}')
 // translate('errors.settingsExpectedValid', 'a valid value')
+// translate('errors.settingsExpectedMaxChars', 'a text of at most {{max}} characters')
+// translate('errors.settingsExpectedNotEmpty', 'a text that is not empty')
+// translate('errors.settingsExpectedRegex', 'a regular expression that compiles')
+// translate('errors.settingsExpectedHttpUrl', 'an http(s) URL')
+// translate('errors.settingsExpectedTurnRuleTool', 'a product tool, or one of your HTTP tools that declares when it acted')
 // translate('errors.unknownSettingsField', 'Unknown field `{{field}}`: it no longer exists, so it is not stored. Remove it from the request.')
 // translate('errors.debugWindowTooLong', 'The log debug mode can be armed for at most {{hours}}h at a time.')
 // translate('errors.invalidToolPrecondition', '`{{tool}}` has an invalid precondition: every condition is a customer choice or names an attribute scope and key, and a list holds 1 to 10 conditions.')
@@ -339,10 +361,11 @@ const ToolGrantBody = t.Object({
       t.Literal("INTEGRATION"),
       t.Literal("DOCUMENT"),
       t.Literal("CODE"),
+      t.Literal("DATA_TABLE"),
     ],
     {
       description:
-        "Grant source: NATIVE (built-in tools), RAG (knowledge bases), HTTP (custom tool), MCP (MCP server connection), INTEGRATION (integration instance), DOCUMENT (document template), or CODE (operator-authored code tool).",
+        "Grant source: NATIVE (built-in tools), RAG (knowledge bases), HTTP (custom tool), MCP (MCP server connection), INTEGRATION (integration instance), DOCUMENT (document template), CODE (operator-authored code tool), or DATA_TABLE (data table the agent looks up).",
     },
   ),
   toolDefinitionId: t.Optional(
@@ -374,6 +397,12 @@ const ToolGrantBody = t.Object({
       description: "Code tool id (BigInt string) for CODE grants, or null.",
     }),
   ),
+  dataTableId: t.Optional(
+    t.Union([t.String(), t.Null()], {
+      description:
+        "Data table id (BigInt string) for DATA_TABLE grants, or null.",
+    }),
+  ),
   knowledgeBaseIds: t.Optional(
     t.Array(t.String(), {
       description:
@@ -388,6 +417,8 @@ const ToolGrantBody = t.Object({
   ),
 });
 
+// translate('errors.agentImportTimedOut', 'The import ran out of time and nothing was imported. The file may be too large, or another change to the tables of this account was still running. Try again in a moment. If it repeats, export the agent without the rows of its tables.')
+// translate('errors.agentExportTableRows', 'The tables of this agent hold {{rows}} rows and {{bytes}} bytes, and a file carries up to {{maxRows}} rows and {{maxBytes}} bytes. Export without the rows and take them in CSV.')
 export const agentsController = new Elysia({
   prefix: "/v1/agents",
   tags: ["Agents"],
@@ -476,7 +507,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Get agent",
-        "Returns a single agent by id. `agent.settings` is the bag as stored, which is what a PATCH sends back. `effective.limits` is what the runtime enforces: the stored execution limits with every absent or `null` field read as its default (`maxToolCalls` 10, `maxHistoryTokens` null = no ceiling, `retrySilence` true, `maxTurnsPerHour` 60, `maxProactivePerDay` 10; a stored `0` on the last two means no limit). It is read-only: do not send it back.",
+        "Returns one agent, with `agent.settings` as stored, which a PATCH sends back. `effective.limits`, read-only, is what the runtime enforces, an absent or `null` field read as its default: `maxToolCalls` 10, `maxHistoryTokens` none, `retrySilence` true, `allowJsonReply` false, `maxTurnsPerHour` 60 and `maxProactivePerDay` 10. A stored `0` on the last two means no limit.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -504,7 +535,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Get guardrail health",
-        "Counts the guardrail analyses that could not run for this agent in the recent window, with the most recent one and the error it carried. A check counted here judged nothing: the screening let the message through by default (`onFailure: pass`), or held it and asked for a hand-over under `onFailure: hold`. It does not follow that the turn went out unscreened: the other direction may still have screened it, and a split output analysis can carry an error from one half and a violation from the other.",
+        "Counts the guardrail analyses that could not run for this agent in the recent window, with the most recent one and its error. A check counted here judged nothing, but the other direction may still have screened the turn, and a split output analysis can carry an error from one half and a violation from the other.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -531,7 +562,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Get agent configuration health",
-        'The configuration warnings the agent editor shows, computed server-side over the SAVED agent: a feature switched on with no credential, a credential referenced but never filled, a credential the vault no longer holds, two settings that cancel each other out, and text past the cap its reader keeps. Each issue carries a `severity` — `blocking` (the agent does not answer, or answers without a protection whose switch reads "on"), `degraded` (it answers, and a feature that is on does not run) or `advisory` (nothing is off; the operator has a choice to make) — plus the same sentence the console shows, in the language of Accept-Language. `unchecked` names the live readings this call did not take (Chatwoot, guardrail health), because both of those fail as an empty result that reads exactly like a clean one — an empty `unchecked` is what makes a clean answer trustworthy. Shape: `{ agentId, agentName, healthy, counts, issues[], unchecked[] }`, where `healthy` is true when no blocking and no degraded issue is live.',
+        "The configuration warnings the agent editor shows, for the saved agent. Shape: `{ agentId, agentName, healthy, counts, issues[], unchecked[] }`. Each issue has a `severity` (`blocking`, `degraded` or `advisory`) and the console's sentence, `healthy` means no blocking or degraded issue, and a clean answer counts only with an empty `unchecked` (live readings not taken).",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -556,7 +587,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Get the agent's full-detail usage",
-        "What this agent keeps of its turns' full detail (`settings.observability.fullDetailRetentionDays`, every tool result and the audited system prompt whole, beside the log lines cut at 2,000 characters) and what that is using now. `retentionDays` is the setting (null = off), `effectiveDays` the days a line written now is kept (the setting, capped by `FLOWLOG_RETENTION_DAYS`), `lines` the log lines whose full text is still kept, and `bytes` what the distinct texts they point to take on disk, compressed. A text identical across lines is stored once, and one shared with another agent counts for both. Read the texts themselves on `GET /api/v1/conversations/:id` (`trail[].fullOutput`).",
+        "What this agent keeps of its turns' full detail, and the disk it uses. `retentionDays` is the setting (null = off), `effectiveDays` the days a new line is kept (capped by `FLOWLOG_RETENTION_DAYS`), `lines` the lines whose full text is kept and `bytes` the compressed size of their distinct texts, a text shared with another agent counted for both.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -581,7 +612,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Estimate the agent's call floor",
-        'An ESTIMATE, in tokens, of what every model call of the saved agent sends before the first line of history: its instructions, what the runtime appends to them (the knowledge-base grounding rules, the MCP server block) and each granted tool\'s schema, largest first. A heuristic count that can run low against what a provider bills. What only a conversation supplies (contact attributes, appointments, other-inbox context, per-turn notices) is not in it, so it is a floor, not the size of a call. An agent that observes with the decisions engine never sends this prompt and answers `{ engine: "decisions" }` with no numbers. Shape: `{ engine: "llm", instructions, instructionsAdded, instructionsAddedBy{ grounding, mcp }, tools[{ name, category, estimatedTokens }], total }`.',
+        'An estimate, in tokens, of what every model call of the saved agent sends before any history: `{ engine: "llm", instructions, instructionsAdded, instructionsAddedBy, tools[], total }`, tools largest first, each with `name`, `category` and `estimatedTokens`. It is a floor, since a conversation adds more. An agent on the decisions engine answers `{ engine: "decisions" }`.',
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -607,7 +638,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Estimate the call floor of an unsaved tool set",
-        "The same estimate as `GET /v1/agents/{id}/call-floor`, measured with the given grants (and settings, when sent) in place of the saved ones, so an editor can show what saving them would send. Nothing is written. The grants are validated as `PUT /v1/agents/{id}/tool-selections` validates them; a grant pointing at something this tenant does not have counts as absent, as it would at runtime.",
+        "The same estimate as `GET /v1/agents/{id}/call-floor`, with the given grants and settings in place of the saved ones, so an editor can show what saving them would send. Nothing is written. The grants are validated as `PUT /v1/agents/{id}/tool-selections` does, and one pointing at something the tenant lacks counts as absent.",
       ),
       response: errors(400, 401, 403, 404, 422),
       requireRole: "TENANT_ADMIN",
@@ -668,7 +699,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Check and sync the agent's calls",
-        "Over the SAVED agent: resolves the key of the voice provider `settings.calls.provider` names (ElevenLabs Agents, the only one today; for it the audio replies' ElevenLabs key also serves), checks it can run that provider's agents, and creates or updates the agent that carries this agent's WhatsApp calls on the customer's account there, writing its id to `settings.calls.providerAgentId`. Answers `{ ok: true, providerAgentId }`, or `{ ok: false, problem, detail }` with problem one of `disabled`, `no_credential`, `credential_unusable`, `invalid_key`, `missing_permission` (a text-to-speech-only key), `unreachable`, `sync_failed`. Every call runs the same sync as it opens; this is what the console runs after a save, so a bad key shows on the screen rather than on the first call.",
+        "Checks the key of the voice provider `settings.calls.provider` names, and creates or updates the provider agent that carries this agent's WhatsApp calls, writing its id to `settings.calls.providerAgentId`. It answers `{ ok: true, providerAgentId }` or `{ ok: false, problem, detail }`, with `problem` one of `disabled`, `no_credential`, `credential_unusable`, `invalid_key`, `missing_permission`, `unreachable` or `sync_failed`.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -728,7 +759,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "List inboxes that answer out of hours",
-        'The agent\'s bound inboxes whose Chatwoot inbox-level out-of-office reply is configured (working hours enabled AND a message set), read live from Chatwoot. Chatwoot\'s schedule is keyed on the day of the week alone, so it cannot express the dated closures this product\'s business hours can: the two calendars disagree on holidays by construction. An inbox on an unreachable Chatwoot account is omitted rather than reported, so an empty list means "nothing found", not "nothing to find".',
+        "The agent's bound inboxes whose Chatwoot out-of-office reply is configured (working hours on and a message set), read live from Chatwoot, whose weekly schedule cannot express this product's dated closures. An inbox on an unreachable Chatwoot account is left out, so an empty list means nothing was found, not that there is nothing to find.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -775,7 +806,7 @@ export const agentsController = new Elysia({
             AGENT_MODES.map((m) => t.Literal(m)),
             {
               description:
-                "Operating mode: 'test' stays silent in a conversation until the customer sends /teste; 'production' answers normally; 'monitoring' receives and remembers every message and never answers.",
+                "Operating mode: 'test' stays silent in a conversation until the customer sends /teste or /test; 'production' answers normally; 'monitoring' receives and remembers every message and never answers.",
             },
           ),
         ),
@@ -877,7 +908,7 @@ export const agentsController = new Elysia({
         enabled: t.Optional(
           t.Boolean({
             description:
-              "Whether the agent is active and may handle conversations.",
+              "Whether the agent is active and may handle conversations. Switching it off opens the conversations its bot was holding for the team, in the background (GET /v1/agents/{id}/held-conversations says how many), and while it is off a customer's message opens the conversation without a reply. Switching it on takes none of them back.",
           }),
         ),
         // NOTE: derived from the mode set, not spelled out: a hand-written copy here would drift
@@ -887,7 +918,7 @@ export const agentsController = new Elysia({
             AGENT_MODES.map((m) => t.Literal(m)),
             {
               description:
-                "Operating mode: 'test' stays silent in a conversation until the customer sends /teste; 'production' answers normally; 'monitoring' receives and remembers every message and never answers.",
+                "Operating mode: 'test' stays silent in a conversation until the customer sends /teste or /test; 'production' answers normally; 'monitoring' receives and remembers every message and never answers.",
             },
           ),
         ),
@@ -936,10 +967,56 @@ export const agentsController = new Elysia({
         settingsMode: t.Optional(
           t.Literal("replace", {
             description:
-              'A `settings` bag REPLACES the column, so every block it omits is deleted. Omit this field and a bag that would drop blocks the agent has configured is refused with 400, naming them; send `"replace"` to say the bag is complete and the omitted blocks are meant to go. A caller that meant to change one block sends the stored bag with that block changed (GET /v1/agents/{id} answers it).',
+              "Says the `settings` bag is complete. The bag REPLACES the stored one, so every block it omits is deleted: without this field, a write that would drop blocks the agent has configured is refused with 400, naming them. To change one block, send the stored bag (GET /v1/agents/{id} answers it) with that block changed.",
           }),
         ),
       }),
+    },
+  )
+  .get(
+    "/:id/held-conversations",
+    async ({ tenantContext, params }) => ({
+      instance: instanceIdentity,
+      held: await previewAgentStop(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      ),
+    }),
+    {
+      requireRole: "TENANT_ADMIN",
+      detail: doc(
+        "Preview stopping an agent",
+        "How many conversations its bot is holding, which switching the agent off or deleting it opens for the team. Changes nothing.",
+      ),
+      params: t.Object({
+        id: t.String({
+          description: "Agent id, a BigInt encoded as a decimal string.",
+        }),
+      }),
+      response: errors(400, 401, 403, 404),
+    },
+  )
+  .post(
+    "/:id/held-conversations/release",
+    async ({ tenantContext, params }) => ({
+      instance: instanceIdentity,
+      held: await releaseStoppedAgent(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      ),
+    }),
+    {
+      requireRole: "TENANT_ADMIN",
+      detail: doc(
+        "Release a stopped agent's conversations",
+        "Opens for the team the conversations an agent that is already off is still holding, in the background, and answers how many (`held` is null when they could not be counted). Switching an agent off does this by itself.",
+      ),
+      params: t.Object({
+        id: t.String({
+          description: "Agent id, a BigInt encoded as a decimal string.",
+        }),
+      }),
+      response: errors(400, 401, 403, 404, [409, "The agent is on."]),
     },
   )
   // Deleting an agent destroys its brain (prompt, grants, behavior) and detaches its inboxes, HARD
@@ -965,7 +1042,7 @@ export const agentsController = new Elysia({
     {
       detail: doc(
         "Delete agent",
-        "Deletes an agent by id. Requires re-typing the agent name and the current password (step-up).",
+        "Deletes an agent by id. The conversations its bot was holding are opened for the team, in the background. Requires re-typing the agent name and the current password (step-up).",
       ),
       response: errors(400, 401, 403, 404, 422),
       requireRole: "TENANT_ADMIN",
@@ -1030,6 +1107,7 @@ export const agentsController = new Elysia({
           // `?documents=true` additionally bundles the KB documents' source text (re-indexed at the
           // destination). Data-bearing; only meaningful alongside components.
           includeDocuments: query.documents === "true",
+          includeTableRows: query.tableRows === "true",
         },
       ),
     }),
@@ -1038,7 +1116,7 @@ export const agentsController = new Elysia({
         "Export agent config",
         "Exports the agent's full configuration as a portable, secret-free JSON.",
       ),
-      response: errors(400, 401, 403, 404),
+      response: errors(400, 401, 403, 404, 409),
       requireRole: "TENANT_ADMIN",
       params: t.Object({
         id: t.String({
@@ -1049,13 +1127,18 @@ export const agentsController = new Elysia({
         components: t.Optional(
           t.String({
             description:
-              "When 'true', include full component definitions (HTTP tools, MCP servers, integrations, KB metadata).",
+              "When 'true', include full component definitions (HTTP tools, MCP servers, integrations, data table columns, KB metadata).",
           }),
         ),
         documents: t.Optional(
           t.String({
             description:
               "When 'true' (with components), also bundle the source text of every knowledge-base document so it can be re-indexed at the destination. The file becomes data-bearing.",
+          }),
+        ),
+        tableRows: t.Optional(
+          t.String({
+            description: `When 'true' (with components), also bundle every row of the data tables the agent looks up, in every column. The file becomes data-bearing. Refused (409) past ${DATA_TABLE_LIMITS.bundleRows} rows across the tables.`,
           }),
         ),
       }),
@@ -1077,7 +1160,7 @@ export const agentsController = new Elysia({
         "Import agent config",
         "Recreates an agent (disabled) from an exported config, resolving references by name.",
       ),
-      response: errors(400, 401, 403, 404, 422),
+      response: errors(400, 401, 403, 404, 409, 422),
       requireRole: "TENANT_ADMIN",
       body: t.Object({
         export: t.Unknown({
@@ -1508,10 +1591,18 @@ export const agentsController = new Elysia({
       });
     },
     {
-      detail: doc(
-        "Stream playground media",
-        "Streams a persisted playground blob (recorded audio, TTS reply, or uploaded file) for in-app playback.",
-      ),
+      detail: {
+        ...doc(
+          "Stream playground media",
+          "Streams a persisted playground blob (recorded audio, TTS reply, or uploaded file) for in-app playback.",
+        ),
+        ...successResponses({
+          200: binaryResponse(
+            "The blob's bytes, in the type it was stored with.",
+            ["*/*"],
+          ),
+        }),
+      },
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
       params: t.Object({

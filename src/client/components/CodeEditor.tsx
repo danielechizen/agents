@@ -29,7 +29,7 @@ import { CodeMirrorField } from "./CodeMirrorField";
 // "The code tool editor".
 
 // The context descriptions as they reach the POPUP, which is console text and therefore bilingual.
-// Twelve static `t()` calls rather than one keyed by `v.name`: a computed key is invisible to
+// Static `t()` calls rather than one keyed by `v.name`: a computed key is invisible to
 // `bun i18n:extract`, which deletes every key it cannot see, and it is refused by
 // `no-dynamic-i18n-key`. Same shape as `nativeTools.ts`, for the same reason. The English defaults
 // are the vocabulary's own sentences and a test holds the two equal, so this copy cannot drift from
@@ -79,6 +79,10 @@ function contextDescriptions(t: TFunction): Record<string, string> {
     agent_name: t(
       "codeTools.completion.context.agent_name",
       "The agent's name. The one value that is always present.",
+    ),
+    proactive: t(
+      "codeTools.completion.context.proactive",
+      "The data your system sent with the latest proactive message of this conversation that the customer can still answer and that carries every field the code names. Name each field in the code (context.proactive.order_id): only those are here. Without such a message the code does not run.",
     ),
     conversationAttributes: t(
       "codeTools.completion.context.conversationAttributes",
@@ -351,12 +355,16 @@ export function isMacLike(
 // effect below, which also runs on mount, so the build-time copy never serves a completion and a
 // difference between the two sites is invisible to every test. One function makes them the same by
 // construction.
-function completionExt(names: string[], t: TFunction): Extension {
+function completionExt(
+  names: string[],
+  t: TFunction,
+  offersProactive: boolean,
+): Extension {
   return [
     autocompletion({
       // `override` REPLACES the language's sources, so `localCompletionSource` is composed back in
       // here: without it the operator's own `const` is in scope for the parser and in no list.
-      override: [sourceFor(names, t), localCompletionSource],
+      override: [sourceFor(names, t, offersProactive), localCompletionSource],
       icons: false,
     }),
     // The hover closes over the same two values the sources do, so it rides in the same compartment
@@ -436,6 +444,7 @@ function inNotCode(ctx: CompletionContext): boolean {
 export function sourceFor(
   argumentNames: readonly string[],
   t: TFunction,
+  offersProactive = true,
 ): (ctx: CompletionContext) => CompletionResult | null {
   return (ctx) => {
     if (inNotCode(ctx)) return null;
@@ -449,7 +458,10 @@ export function sourceFor(
       const path = dotted.text.trimStart().startsWith("context")
         ? "context"
         : "input";
-      const options = completionsFor(path, argumentNames, t);
+      // Only the OFFER goes: the hover still explains a `context.proactive` already in the body.
+      const options = completionsFor(path, argumentNames, t).filter(
+        (c) => offersProactive || path !== "context" || c.label !== "proactive",
+      );
       if (options.length === 0) return null;
       // The replaced range starts after the LAST dot, so accepting a completion never eats the
       // `context.` the operator already typed. A name that is not an identifier is the exception,
@@ -487,6 +499,8 @@ export interface CodeEditorProps {
   // The names declared in the arguments panel, so `input.` completes to what the operator just
   // declared rather than to what was last saved.
   argumentNames?: readonly string[];
+  // Whether `context.proactive` is offered: only where proactive messages are in use (docs/ui.md).
+  offersProactive?: boolean;
   maxLength?: number;
   placeholder?: string;
   minHeight?: string;
@@ -499,6 +513,7 @@ export function CodeEditor({
   value,
   onChange,
   argumentNames = [],
+  offersProactive = false,
   maxLength,
   placeholder,
   minHeight = "18rem",
@@ -517,12 +532,12 @@ export function CodeEditor({
   const extensions = useMemo(
     () => [
       javascript(),
-      completionExt(names, t),
+      completionExt(names, t, offersProactive),
       // NOTE: its own keymap, ahead of the field's defaults, because that is the precedence the
       // shell gives a caller's extensions.
       keymap.of([...SHOW_SCOPE_KEYS]),
     ],
-    [namesKey, i18n.language],
+    [namesKey, i18n.language, offersProactive],
   );
   const cap = useMemo(
     () =>

@@ -1,8 +1,12 @@
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import type { AgentToolSource, Prisma } from "@/../generated/prisma/client";
+import logger from "@/api/lib/logger";
 import type { ScopedDb } from "@/lib/tenancy";
+import { readColumns } from "@/modules/data-tables/columns";
+import { agentColumns } from "@/modules/data-tables/lookup";
 import type { DocumentField } from "@/modules/documents/blocks";
 import { parseTemplateContent } from "@/modules/documents/validate";
+import { operatorToolRef } from "@/modules/guardrails/settings";
 import type { IntegrationSelection } from "@/modules/integrations/toolpacks";
 import { readMcpHeaders } from "@/modules/mcp-connections/headers";
 import { isManagedOAuthKind } from "@/modules/vault/secret-types";
@@ -10,8 +14,9 @@ import {
   dialableBaseUrl,
   formatVaultRef,
   readVaultRefId,
-  tryResolveVaultEntry,
+  resolveVaultEntryForTurn,
 } from "@/modules/vault/service";
+import type { DataTableSelection } from "./data-tables";
 import type { DocumentSelection } from "./documents";
 import { buildHttpTool, type HttpToolDef, type HttpToolDeps } from "./http";
 import type { McpSelection } from "./mcp";
@@ -35,6 +40,8 @@ export interface RagConfig {
 }
 
 export interface LoadedHttpToolDef {
+  // The row: who owns the name (`toolNameOwners`), and what a rule's trigger state is keyed by.
+  id: bigint;
   name: string;
   description: string | null;
   method: string;
@@ -67,6 +74,8 @@ export interface LoadedHttpToolDef {
   // What this tool's response declares about an appointment, or null when it declares nothing.
   // Required for the same reason as `expectedStatuses`.
   appointment: unknown;
+  // How its response says the call acted, for a turn review rule, or null.
+  actedWhen?: unknown;
   // What this tool's response should look like by the time it reaches the model. Required for the
   // same reason as the two above.
   outputSchema: unknown;
@@ -80,16 +89,22 @@ export interface LoadedHttpToolDef {
   // Whether a clip of this tool's response is written at `info` instead of paging. Required for the
   // same reason: a forgotten column would read as "alert", which is the default and fails silently.
   silenceTruncationAlert: boolean;
+  // Whether nothing the tool is handed or answers is recorded. Required for the same
+  // reason: a forgotten column would read as "record", and that one fails toward leaking.
+  sensitive: boolean;
 }
 
 // An operator-authored code tool, as the turn builds it (tools/code.ts). Required fields for the
 // same reason `LoadedHttpToolDef` keeps them required: the `select` below enumerates the columns.
 export interface LoadedCodeToolDef {
+  // The row, as `LoadedHttpToolDef.id`.
+  id: bigint;
   name: string;
   description: string;
   inputSchema: unknown;
   code: string;
   silenceTruncationAlert: boolean;
+  sensitive: boolean;
 }
 
 export interface AgentToolSelections {
@@ -107,6 +122,8 @@ export interface AgentToolSelections {
   // Fail-closed like HTTP/MCP/integration/RAG: a document template the agent was not granted is
   // never exposed, so no agent gains a tool that hands out priced paperwork on upgrade.
   documentSelections: DocumentSelection[];
+  // Fail-closed like the rest. A table that is off, or shows the agent no column, is not here.
+  dataTableSelections: DataTableSelection[];
 }
 
 // THE PRECEDENCE WHEN TWO TOOLS CLAIM ONE NAME: `namespacedToolName` gives the plain name to the
@@ -123,6 +140,7 @@ const GRANT_ORDER: Prisma.AgentToolSelectionOrderByWithRelationInput[] = [
   { toolDefinitionId: "asc" },
   { codeToolDefinitionId: "asc" },
   { documentTemplateId: "asc" },
+  { dataTableId: "asc" },
 ];
 
 // The grant rows in assembly order: source first, then the source's NAME for the two sources that can
@@ -154,6 +172,7 @@ const GRANT_SELECT = {
   knowledgeBaseIds: true,
   toolDefinition: {
     select: {
+      id: true,
       name: true,
       description: true,
       method: true,
@@ -169,10 +188,12 @@ const GRANT_SELECT = {
       ackMessage: true,
       expectedStatuses: true,
       appointment: true,
+      actedWhen: true,
       outputSchema: true,
       conversationRefIntegrationId: true,
       maxResponseChars: true,
       silenceTruncationAlert: true,
+      sensitive: true,
     },
   },
   mcpServerConnection: {
@@ -199,12 +220,14 @@ const GRANT_SELECT = {
   },
   codeToolDefinition: {
     select: {
+      id: true,
       name: true,
       description: true,
       inputSchema: true,
       code: true,
       enabled: true,
       silenceTruncationAlert: true,
+      sensitive: true,
     },
   },
   documentTemplate: {
@@ -220,6 +243,17 @@ const GRANT_SELECT = {
       // nothing — issuance loads the template again for that.
       style: true,
       enabled: true,
+    },
+  },
+  dataTable: {
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      description: true,
+      columns: true,
+      enabled: true,
+      sensitive: true,
     },
   },
 } satisfies Prisma.AgentToolSelectionSelect;
@@ -252,6 +286,7 @@ export interface GrantRef {
   integrationInstanceId: bigint | null;
   documentTemplateId: bigint | null;
   codeToolDefinitionId: bigint | null;
+  dataTableId: bigint | null;
   knowledgeBaseIds: bigint[];
   enabledTools: string[];
 }
@@ -269,7 +304,7 @@ export async function selectionsFromGrants(
   // One after another: these run on the scoped transaction's single connection.
   const http = await db.toolDefinition.findMany({
     where: { id: { in: idsOf("toolDefinitionId") } },
-    select: { id: true, ...GRANT_SELECT.toolDefinition.select },
+    select: GRANT_SELECT.toolDefinition.select,
   });
   const mcp = await db.mcpServerConnection.findMany({
     where: { id: { in: idsOf("mcpServerConnectionId") } },
@@ -281,20 +316,25 @@ export async function selectionsFromGrants(
   });
   const code = await db.codeToolDefinition.findMany({
     where: { id: { in: idsOf("codeToolDefinitionId") } },
-    select: { id: true, ...GRANT_SELECT.codeToolDefinition.select },
+    select: GRANT_SELECT.codeToolDefinition.select,
   });
   const document = await db.documentTemplate.findMany({
     where: { id: { in: idsOf("documentTemplateId") } },
     select: GRANT_SELECT.documentTemplate.select,
   });
+  const table = await db.dataTable.findMany({
+    where: { id: { in: idsOf("dataTableId") } },
+    select: GRANT_SELECT.dataTable.select,
+  });
   const byId = <T extends { id: bigint }>(rows: T[]) =>
     new Map(rows.map((r) => [r.id, r]));
-  const [h, m, i, c, d] = [
+  const [h, m, i, c, d, t] = [
     byId(http),
     byId(mcp),
     byId(integration),
     byId(code),
     byId(document),
+    byId(table),
   ];
   const pick = <T>(map: Map<bigint, T>, id: bigint | null): T | null =>
     id == null ? null : (map.get(id) ?? null);
@@ -309,6 +349,7 @@ export async function selectionsFromGrants(
       integrationInstance: pick(i, g.integrationInstanceId),
       codeToolDefinition: pick(c, g.codeToolDefinitionId),
       documentTemplate: pick(d, g.documentTemplateId),
+      dataTable: pick(t, g.dataTableId),
     })),
   );
 }
@@ -325,6 +366,7 @@ export async function selectionsFromRows(
     mcpSelections: [],
     integrationSelections: [],
     documentSelections: [],
+    dataTableSelections: [],
   };
 
   for (const row of [...rows].sort(byContestedName)) {
@@ -346,6 +388,7 @@ export async function selectionsFromRows(
         const td = row.toolDefinition;
         if (!td?.enabled) break;
         result.httpToolDefs.push({
+          id: td.id,
           name: td.name,
           description: td.description,
           method: td.method,
@@ -363,22 +406,38 @@ export async function selectionsFromRows(
           body: td.body,
           expectedStatuses: td.expectedStatuses,
           appointment: td.appointment,
+          actedWhen: td.actedWhen,
           outputSchema: td.outputSchema,
           conversationRefIntegrationId: td.conversationRefIntegrationId,
           maxResponseChars: td.maxResponseChars,
           silenceTruncationAlert: td.silenceTruncationAlert,
+          sensitive: td.sensitive,
         });
         break;
       }
       case "MCP": {
         const conn = row.mcpServerConnection;
-        if (!conn?.enabled) break;
+        // NOTE: A grant with no tool picked offers nothing, so its credential is not read either.
+        if (!conn?.enabled || row.enabledTools.length === 0) break;
         let secret: string | null = null;
         let credentialBaseUrl: string | null = null;
         let credentialKind: string | null = null;
         let credentialParamName: string | null = null;
+        let credentialUnreadable = false;
         if (conn.credentialRef) {
-          const entry = await tryResolveVaultEntry(db, conn.credentialRef);
+          const resolved = await resolveVaultEntryForTurn(
+            db,
+            conn.credentialRef,
+          );
+          if (resolved.state === "undecryptable") {
+            credentialUnreadable = true;
+            logger.warn(
+              "mcp: vault entry %s of connection %s could not be decrypted with the current ENCRYPTION_KEY, so its tools answer unavailable until its secret is entered again",
+              conn.credentialRef,
+              conn.name,
+            );
+          }
+          const entry = resolved.state === "ok" ? resolved.entry : null;
           credentialKind = entry?.kind ?? null;
           credentialParamName = entry?.paramName ?? null;
           credentialBaseUrl = entry?.baseUrl ?? null;
@@ -404,6 +463,7 @@ export async function selectionsFromRows(
           credentialRef: conn.credentialRef,
           headers: readMcpHeaders(conn.headers),
           enabledTools: row.enabledTools,
+          ...(credentialUnreadable ? { credentialUnreadable } : {}),
         });
         break;
       }
@@ -423,11 +483,13 @@ export async function selectionsFromRows(
         const cd = row.codeToolDefinition;
         if (!cd?.enabled) break;
         result.codeToolDefs.push({
+          id: cd.id,
           name: cd.name,
           description: cd.description,
           inputSchema: cd.inputSchema,
           code: cd.code,
           silenceTruncationAlert: cd.silenceTruncationAlert,
+          sensitive: cd.sensitive,
         });
         break;
       }
@@ -445,6 +507,21 @@ export async function selectionsFromRows(
           slug: tpl.slug,
           description: tpl.description,
           fields: content.content.fields as DocumentField[],
+        });
+        break;
+      }
+      case "DATA_TABLE": {
+        const table = row.dataTable;
+        if (!table?.enabled) break;
+        const columns = agentColumns(readColumns(table.columns));
+        if (columns.length === 0) break;
+        result.dataTableSelections.push({
+          tableId: table.id,
+          name: table.name,
+          slug: table.slug,
+          description: table.description,
+          columns,
+          sensitive: table.sensitive,
         });
         break;
       }
@@ -513,6 +590,8 @@ export async function selectionsFromRows(
 
 export interface HttpToolBuildDeps {
   resolveCredential: (ref: string) => Promise<string | null>;
+  // A `multi_field` credential's fields, for `{{secret.<field>}}`. See HttpToolDeps.
+  resolveCredentialFields?: HttpToolDeps["resolveCredentialFields"];
   allowHttp?: boolean;
   // Posts a per-tool "I'll look into that…" ack to the customer before a slow tool runs. Wired only
   // on a real conversation (the playground/nudge build omits it) — see prepare.ts buildToolset.
@@ -533,6 +612,8 @@ export interface HttpToolBuildDeps {
   onSideEffectError?: HttpToolDeps["onSideEffectError"];
   // Mints this conversation's `{{conversation_ref}}` for a GENERIC instance.
   conversationRef?: HttpToolDeps["conversationRef"];
+  // Reads `{{proactive.<field>}}` for this conversation.
+  proactiveData?: HttpToolDeps["proactiveData"];
   // Threaded like the fence: the tool reports a refusal that sent nothing (effect-free.ts).
   onNoEffect?: HttpToolDeps["onNoEffect"];
   // The caller's whole-turn deadline, forwarded so a handler that outlived the budget does not send
@@ -567,10 +648,13 @@ export function buildHttpTools(
       body: d.body,
       expectedStatuses: d.expectedStatuses,
       appointment: d.appointment,
+      actedWhen: d.actedWhen,
+      actedRef: operatorToolRef(d.id),
       outputSchema: d.outputSchema,
       conversationRefIntegrationId: d.conversationRefIntegrationId,
       maxResponseChars: d.maxResponseChars,
       silenceTruncationAlert: d.silenceTruncationAlert,
+      sensitive: d.sensitive,
     };
     return buildHttpTool(def, deps);
   });

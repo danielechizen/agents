@@ -1,5 +1,8 @@
 import { NATIVE_TOOL_NAMES } from "@/graph/tools/catalog";
-import { SETTINGS_CREDENTIAL_PATHS } from "@/modules/agents/credential-paths";
+import {
+  credentialSectionId,
+  SETTINGS_CREDENTIAL_PATHS,
+} from "@/modules/agents/credential-paths";
 
 // WHERE THE AGENT EDITOR DRAWS A VALUE THE SERVER CAN NAME, as one map. A config-health warning
 // wants a "Go to" for a value over its cap, and a refusal wants somewhere to put the sentence; one
@@ -7,13 +10,18 @@ import { SETTINGS_CREDENTIAL_PATHS } from "@/modules/agents/credential-paths";
 // two clicks away. The credential half is not restated: `SETTINGS_CREDENTIAL_PATHS` already carries
 // the editor location beside each path, and a copy here would drift from it.
 
-// The native-tool notes the console draws no control for. `toolGuidance` takes one for all thirteen
-// tools in NATIVE_TOOL_NAMES and the editor renders three, so this set is closed and derivable,
+// The native-tool notes the console draws no control for. `toolGuidance` takes one for every tool
+// in NATIVE_TOOL_NAMES and the editor renders four, so this set is closed and derivable,
 // which is what makes it safe to TELL the operator a value can only be changed through the API.
 // Absence from the target map proves nothing about the console, so that claim is never read off it.
 export const UNDRAWN_TOOL_NOTES: readonly string[] = NATIVE_TOOL_NAMES.filter(
   (n) =>
-    !["set_custom_attribute", "set_labels", "update_kanban_task"].includes(n),
+    ![
+      "set_custom_attribute",
+      "set_conversation_priority",
+      "set_labels",
+      "update_kanban_task",
+    ].includes(n),
 ).map((n) => `toolGuidance.${n}`);
 
 // Whether the console really has no control for a value the server named, said only where it can be
@@ -47,15 +55,15 @@ const SETTINGS_PREFIX = "settings.";
 
 // Matched by pattern, because three of these families are open-ended: a guardrails direction holds
 // two capped fields, and a follow-up step is one of ten. A path with no entry has no control in the
-// editor at all — `toolGuidance` accepts a note for all thirteen native tools and the console draws
-// three — and those must keep answering "there is nowhere to send you" rather than offering a jump
+// editor at all — `toolGuidance` accepts a note for every native tool and the console draws
+// four — and those must keep answering "there is nowhere to send you" rather than offering a jump
 // to a section that will not scroll.
 const TEXT_TARGETS: ReadonlyArray<{ match: RegExp } & EditorTarget> = [
   { match: /^handoff\.instructions$/, tab: "tools", sectionId: "tools-native" },
   { match: /^kanban\.instructions$/, tab: "tools", sectionId: "tools-native" },
   {
     match:
-      /^toolGuidance\.(set_custom_attribute|set_labels|update_kanban_task)$/,
+      /^toolGuidance\.(set_custom_attribute|set_conversation_priority|set_labels|update_kanban_task)$/,
     tab: "tools",
     sectionId: "tools-native",
   },
@@ -70,9 +78,19 @@ const TEXT_TARGETS: ReadonlyArray<{ match: RegExp } & EditorTarget> = [
     sectionId: "contactAuth",
   },
   {
+    match: /^guardrails\.turnReview\.rules\.\d+\.pattern$/,
+    tab: "guardrails",
+    sectionId: "gr-turn-review",
+  },
+  {
     match: /^guardrails\.customPolicy$/,
     tab: "guardrails",
     sectionId: "gr-policy",
+  },
+  {
+    match: /^guardrails\.factualGrounding\.scopeGuidance$/,
+    tab: "guardrails",
+    sectionId: "gr-grounding",
   },
   {
     match: /^guardrails\.(classifier$|decisions\.)/,
@@ -167,9 +185,28 @@ const CREDENTIAL_TARGETS: Readonly<Record<string, EditorTarget>> =
 // switch that brings the rest back.
 export function editorTargetFor(
   field: string,
-  opts: { guardrailsEnabled?: boolean } = {},
+  opts: {
+    guardrailsEnabled?: boolean;
+    // The two ladders' switches, which decide the section that draws the follow-up model's picker.
+    ladders?: { followUpEnabled: boolean; snoozedFollowUpEnabled: boolean };
+  } = {},
 ): EditorTarget | null {
-  const column = COLUMN_TARGETS[field] ?? CREDENTIAL_TARGETS[field];
+  const credential = CREDENTIAL_TARGETS[field];
+  const column =
+    COLUMN_TARGETS[field] ??
+    (credential?.sectionId && opts.ladders
+      ? {
+          ...credential,
+          sectionId: credentialSectionId(
+            field.slice(SETTINGS_PREFIX.length).split("."),
+            credential.sectionId,
+            {
+              followUp: { enabled: opts.ladders.followUpEnabled },
+              snoozedFollowUp: { enabled: opts.ladders.snoozedFollowUpEnabled },
+            },
+          ),
+        }
+      : credential);
   const target =
     column ??
     (() => {
@@ -220,16 +257,22 @@ export interface EditorControlsShown {
   // engine is `decisions`.
   decisionsEngineShown: boolean;
   guardrailsEnabled: boolean;
-  // The guardrails tab draws one credential picker at a time: the chat model's, or the classification
-  // API's when that is who judges.
+  // The chat model's credential picker, drawn for the chat classifier and for turn review whichever
+  // classifier screens (`guardrailsChatModelShown`), and the classification API's when that judges.
   guardrailsChatModelShown: boolean;
   guardrailsClassifierShown: boolean;
   // The factual-grounding reviewer's own key, drawn whenever the check is on (as every own-model field).
   guardrailsGroundingModelShown: boolean;
+  // The follow-up model's picker, drawn while either ladder is on, on an agent that answers.
+  followUpModelShown: boolean;
   followUpEnabled: boolean;
   // How many follow-up steps the Proactive section is showing. The note of a step that does not
   // exist is a name nothing can render, so the list stops where the editor's does.
   followUpSteps: number;
+  // The turn review rules in the form, and whether their fields are drawn (guardrails and turn
+  // review both on).
+  turnRules: number;
+  turnRulesShown: boolean;
   // The snoozed follow-up's steps are drawn while its switch is on, and an agent that only watches
   // never draws the section at all.
   snoozedFollowUpEnabled: boolean;
@@ -256,6 +299,7 @@ const CREDENTIAL_SWITCH: Readonly<Record<string, SwitchName>> = {
   "contactAuth.credentialRef": "contactAuthEndpointShown",
   "memory.compaction.credentialRef": "memoryCompactionEnabled",
   "modelFallback.credentialRef": "modelFallbackChosen",
+  "followUpModel.credentialRef": "followUpModelShown",
   "monitoring.decisions.credentialRef": "decisionsEngineShown",
   "guardrails.credentialRef": "guardrailsChatModelShown",
   "guardrails.decisions.credentialRef": "guardrailsClassifierShown",
@@ -309,6 +353,12 @@ const OWNED_FIELDS: readonly OwnedField[] = [
     tab: "guardrails",
     needs: "guardrailsEnabled",
   },
+  // NOTE: Drawn with the rest of the check's fields, under the same switches as its own model.
+  {
+    field: "guardrails.factualGrounding.scopeGuidance",
+    tab: "guardrails",
+    needs: "guardrailsGroundingModelShown",
+  },
   {
     field: "guardrails.input.templateMessage",
     tab: "guardrails",
@@ -344,6 +394,7 @@ const OWNED_FIELDS: readonly OwnedField[] = [
   { field: "handoff.instructions", tab: "tools" },
   { field: "kanban.instructions", tab: "tools" },
   { field: "toolGuidance.set_custom_attribute", tab: "tools" },
+  { field: "toolGuidance.set_conversation_priority", tab: "tools" },
   { field: "toolGuidance.set_labels", tab: "tools" },
   { field: "toolGuidance.update_kanban_task", tab: "tools" },
 ];
@@ -353,6 +404,11 @@ const OWNED_FIELDS: readonly OwnedField[] = [
 // segment rule in placeRefusal reads `steps.0`, which this is not.
 export function followUpStepField(index: number): string {
   return `followUp.steps[${index}].instructions`;
+}
+
+// The pattern of one turn review rule, by the server's name for it (dots: the schema's own path).
+export function turnRulePatternField(index: number): string {
+  return `guardrails.turnReview.rules.${index}.pattern`;
 }
 
 // One snoozed follow-up step's note, by the server's name for it, in the same bracket spelling.
@@ -381,10 +437,15 @@ export function editorRefusalFields(view: EditorControlsShown): {
       snoozedFollowUpStepField(c, i),
     ),
   );
+  const rulePatterns = Array.from(
+    { length: Math.max(0, view.turnRules) },
+    (_, i) => turnRulePatternField(i),
+  );
   const owned = [
     ...OWNED_FIELDS.map((f) => f.field),
     ...steps,
     ...snoozedSteps,
+    ...rulePatterns,
   ];
   const drawn = [
     ...OWNED_FIELDS.filter(
@@ -394,6 +455,7 @@ export function editorRefusalFields(view: EditorControlsShown): {
     ...(view.tab === "behavior" && view.snoozedFollowUpEnabled
       ? snoozedSteps
       : []),
+    ...(view.tab === "guardrails" && view.turnRulesShown ? rulePatterns : []),
   ];
   return { drawn, owned };
 }

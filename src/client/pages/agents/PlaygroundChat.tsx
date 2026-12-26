@@ -211,7 +211,7 @@ export function PlaygroundChat({
                       )
                     : t(
                         "playground.guardrailsUnavailable",
-                        "Guardrails are off or have no credential. Configure them in the Guardrails tab to screen playground turns.",
+                        "Guardrails are off or cannot run (no credential, or no usable base URL). Configure them in the Guardrails tab to screen playground turns.",
                       )
                 }
               />
@@ -349,6 +349,7 @@ export function PlaygroundChat({
 // t('playground.toolsim.cat.knowledge','Knowledge')
 // t('playground.toolsim.cat.code','Code')
 // t('playground.toolsim.cat.http','HTTP')
+// t('playground.toolsim.cat.table','Table')
 // t('playground.toolsim.cat.mcp','MCP')
 // t('playground.toolsim.cat.integration','Integration')
 // t('playground.toolsim.cat.external','External')
@@ -1353,11 +1354,80 @@ export function guardrailTraceLabel(
   t: (key: string, fallback: string) => string,
   entry: Pick<
     Extract<TraceEntry, { type: "guardrail" }>,
-    "direction" | "outcome" | "action" | "held" | "external" | "check"
+    | "direction"
+    | "outcome"
+    | "action"
+    | "held"
+    | "external"
+    | "check"
+    | "step"
+    | "rule"
+    | "line"
   >,
 ): string {
+  // The turn review says what happened to the step it judged: a call that did not run, a reply redone.
+  if (entry.check === "turn_review") {
+    // A call the review could not judge: not blocked by the review, or, held, not run at all.
+    if (entry.step === "call" && entry.held)
+      return t(
+        "playground.trace.turnReviewCallHeld",
+        "could not be judged, so the call did not run and the case would go to the team",
+      );
+    if (entry.step === "call" && entry.outcome === "unavailable")
+      return t(
+        "playground.trace.turnReviewCallUnavailable",
+        "could not be judged; the review did not block the call",
+      );
+    // A rule of the operator's, named in the row's title: what its match did to the step.
+    // A match on a transfer's message. Past the attempts it falls to the fallback's own wording.
+    if (entry.rule && entry.line && entry.outcome === "revised")
+      return t(
+        "playground.trace.turnRuleLineRevised",
+        "the rule fired on the text this call carried for the customer. The call did not run and the agent was told why",
+      );
+    if (entry.rule && entry.line && entry.outcome === "observed")
+      return t(
+        "playground.trace.turnRuleLineObserved",
+        "the rule fired on the text this call carries for the customer. Only recorded, the review did not block the call",
+      );
+    if (entry.rule && entry.outcome === "revised")
+      return entry.step === "call"
+        ? t(
+            "playground.trace.turnRuleSilenceRevised",
+            "the turn may not end in silence after the rule sent the reply back. The call did not run and the agent was told why",
+          )
+        : t(
+            "playground.trace.turnRuleReplyRevised",
+            "the rule fired and the agent redid the reply",
+          );
+    if (entry.rule && entry.outcome === "observed")
+      return t(
+        "playground.trace.turnRuleObserved",
+        "the rule fired. Only recorded, the review did not block the reply",
+      );
+    if (entry.outcome === "revised")
+      return entry.step === "call"
+        ? t(
+            "playground.trace.turnReviewCallRevised",
+            "against the agent's instructions; the call did not run and the agent was told why",
+          )
+        : t(
+            "playground.trace.turnReviewReplyRevised",
+            "against the agent's instructions; the agent redid the reply",
+          );
+    if (entry.outcome === "observed")
+      return t(
+        "playground.trace.turnReviewObserved",
+        "against the agent's instructions; only recorded, the review did not block the step",
+      );
+    if (entry.outcome === "clean")
+      return t(
+        "playground.trace.turnReviewClean",
+        "follows the agent's instructions",
+      );
+  }
   // The factual-grounding check names what it found, and under `revise` that the agent rewrote it.
-  if (entry.check) {
+  if (entry.check === "factual_grounding") {
     if (entry.outcome === "revised")
       return t(
         "playground.trace.groundingRevised",
@@ -1512,20 +1582,42 @@ export function TraceRow({ entry }: { entry: TraceEntry }) {
           <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
           {entry.external
             ? t("playground.trace.externalCheck", "External check on the reply")
-            : entry.check
-              ? t(
-                  "playground.trace.groundingCheck",
-                  "Factual grounding of the reply",
-                )
-              : entry.direction === "input"
+            : entry.check === "turn_review"
+              ? entry.rule && entry.line
+                ? t("playground.trace.turnRuleOnCall", {
+                    defaultValue:
+                      "Turn review rule “{{rule}}” on the call to {{tool}}",
+                    rule: entry.rule,
+                    tool: entry.tool ?? "",
+                  })
+                : entry.rule
+                  ? t("playground.trace.turnRule", {
+                      defaultValue: "Turn review rule “{{rule}}”",
+                      rule: entry.rule,
+                    })
+                  : entry.step === "call"
+                    ? t("playground.trace.turnReviewCall", {
+                        defaultValue: "Turn review of the call to {{tool}}",
+                        tool: entry.tool ?? "",
+                      })
+                    : t(
+                        "playground.trace.turnReviewReply",
+                        "Turn review of the reply",
+                      )
+              : entry.check
                 ? t(
-                    "playground.trace.guardrailInput",
-                    "Guardrail on the message",
+                    "playground.trace.groundingCheck",
+                    "Factual grounding of the reply",
                   )
-                : t(
-                    "playground.trace.guardrailOutput",
-                    "Guardrail on the reply",
-                  )}
+                : entry.direction === "input"
+                  ? t(
+                      "playground.trace.guardrailInput",
+                      "Guardrail on the message",
+                    )
+                  : t(
+                      "playground.trace.guardrailOutput",
+                      "Guardrail on the reply",
+                    )}
           <span className="text-text-muted font-normal">
             {guardrailTraceLabel(t, entry)}
           </span>
@@ -1574,7 +1666,10 @@ export function TraceRow({ entry }: { entry: TraceEntry }) {
             ))}
           </ul>
         )}
-        {(tripped || entry.outcome === "observed") &&
+        {/* A turn-review redo carries the reviewer's reason too: it is what the agent was told. */}
+        {(tripped ||
+          entry.outcome === "observed" ||
+          (entry.check === "turn_review" && entry.outcome === "revised")) &&
           !entry.scores &&
           !entry.claims &&
           !entry.external && (

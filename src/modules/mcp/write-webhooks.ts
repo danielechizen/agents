@@ -31,12 +31,18 @@ import {
   requeueWebhookDelivery,
 } from "@/modules/webhooks/outbound/deliveries";
 import { isSubscribableEvent } from "@/modules/webhooks/outbound/events";
+import type { WebhookHeaderInput } from "@/modules/webhooks/outbound/headers";
+import {
+  WEBHOOK_ATTEMPTS_DEFAULT,
+  WEBHOOK_RETRY_WINDOW_MINUTES_DEFAULT,
+} from "@/modules/webhooks/outbound/limits";
 import {
   assertWebhookSubscriptionCreatable,
   assertWebhookSubscriptionUpdatable,
   createWebhookSubscription,
   deleteWebhookSubscription,
   listWebhookSubscriptions,
+  resumeWebhookSubscription,
   updateWebhookSubscription,
 } from "@/modules/webhooks/outbound/subscriptions";
 import { sendWebhookTest } from "@/modules/webhooks/outbound/test";
@@ -67,11 +73,54 @@ function failOf(e: unknown): WriteResult {
 
 // ── outbound webhooks ──
 
+// One extra header as the tool takes it: a literal `value`, or `secret_ref` naming a vault entry
+// (its NAME or `vault:<id>`), whose value the server reads at send time.
+export interface WebhookHeaderArg {
+  name: string;
+  value?: string | null;
+  secret_ref?: string | null;
+}
+
+// The tool's headers in the service's vocabulary: every `secret_ref` resolved to `vault:<id>` the way
+// the signing secret's is, so a name the vault does not hold answers with the same "create it in the
+// console" result.
+async function resolveHeaderArgs(
+  ctx: TenantContext,
+  headers: WebhookHeaderArg[],
+  base: PrismaClient,
+): Promise<{ headers: WebhookHeaderInput[] } | { fail: WriteResult }> {
+  const out: WebhookHeaderInput[] = [];
+  for (const h of headers) {
+    if (h.secret_ref) {
+      const resolved = await resolveSecretRef(ctx, h.secret_ref, base);
+      if ("fail" in resolved) return resolved;
+      out.push({ name: h.name, secretRef: resolved.ref });
+    } else {
+      out.push({ name: h.name, value: h.value });
+    }
+  }
+  return { headers: out };
+}
+
+// What a preview or a diff shows of a header: its name and either the literal value or the vault
+// entry the caller named. Never a vault value, which this tool never reads.
+function headerPreview(headers: WebhookHeaderInput[]) {
+  return headers.map((h) =>
+    h.secretRef
+      ? { name: h.name, value: null, secretRef: h.secretRef }
+      : { name: h.name, value: h.value ?? "", secretRef: null },
+  );
+}
+
 export interface WebhookCreateArgs {
   url: string;
   events: string[];
   secret_ref?: string | null;
+  headers?: WebhookHeaderArg[];
   enabled?: boolean;
+  max_attempts?: number;
+  retry_window_minutes?: number;
+  content_retention_days?: number | null;
   dry_run?: boolean;
 }
 
@@ -91,6 +140,12 @@ export async function webhookCreate(
     if ("fail" in resolved) return resolved.fail;
     secretRef = resolved.ref;
   }
+  let headers: WebhookHeaderInput[] | undefined;
+  if (args.headers !== undefined) {
+    const resolved = await resolveHeaderArgs(ctx, args.headers, base);
+    if ("fail" in resolved) return resolved.fail;
+    headers = resolved.headers;
+  }
   try {
     if (args.dry_run !== false) {
       // NOTE: the core's own question, asked INSIDE the branch because the apply reaches the core,
@@ -99,7 +154,11 @@ export async function webhookCreate(
         url: args.url,
         events: args.events,
         secretRef,
+        headers,
         enabled: args.enabled,
+        maxAttempts: args.max_attempts,
+        retryWindowMinutes: args.retry_window_minutes,
+        contentRetentionDays: args.content_retention_days,
       });
       return ok({
         dryRun: true,
@@ -109,7 +168,12 @@ export async function webhookCreate(
           url: args.url,
           events: args.events,
           secretRef: args.secret_ref ?? null,
+          headers: headerPreview(headers ?? []),
           enabled: args.enabled ?? true,
+          maxAttempts: args.max_attempts ?? WEBHOOK_ATTEMPTS_DEFAULT,
+          retryWindowMinutes:
+            args.retry_window_minutes ?? WEBHOOK_RETRY_WINDOW_MINUTES_DEFAULT,
+          contentRetentionDays: args.content_retention_days ?? null,
         },
       });
     }
@@ -119,7 +183,11 @@ export async function webhookCreate(
         url: args.url,
         events: args.events,
         secretRef,
+        headers,
         enabled: args.enabled,
+        maxAttempts: args.max_attempts,
+        retryWindowMinutes: args.retry_window_minutes,
+        contentRetentionDays: args.content_retention_days,
       },
       base,
     );
@@ -134,7 +202,11 @@ export interface WebhookUpdateArgs {
   url?: string;
   events?: string[];
   secret_ref?: string | null;
+  headers?: WebhookHeaderArg[];
   enabled?: boolean;
+  max_attempts?: number;
+  retry_window_minutes?: number;
+  content_retention_days?: number | null;
   dry_run?: boolean;
 }
 
@@ -156,9 +228,18 @@ export async function webhookUpdate(
     url?: string;
     events?: string[];
     secretRef?: string | null;
+    headers?: WebhookHeaderInput[];
     enabled?: boolean;
+    maxAttempts?: number;
+    retryWindowMinutes?: number;
+    contentRetentionDays?: number | null;
   } = {};
   if (args.url !== undefined) patch.url = args.url;
+  if (args.max_attempts !== undefined) patch.maxAttempts = args.max_attempts;
+  if (args.retry_window_minutes !== undefined)
+    patch.retryWindowMinutes = args.retry_window_minutes;
+  if (args.content_retention_days !== undefined)
+    patch.contentRetentionDays = args.content_retention_days;
   if (args.events !== undefined) patch.events = args.events;
   if (args.enabled !== undefined) patch.enabled = args.enabled;
   if (args.secret_ref !== undefined) {
@@ -170,9 +251,14 @@ export async function webhookUpdate(
       patch.secretRef = resolved.ref;
     }
   }
+  if (args.headers !== undefined) {
+    const resolved = await resolveHeaderArgs(ctx, args.headers, base);
+    if ("fail" in resolved) return resolved.fail;
+    patch.headers = resolved.headers;
+  }
   if (Object.keys(patch).length === 0) {
     return err(
-      "no updatable fields provided (url, events, secret_ref, enabled)",
+      "no updatable fields provided (url, events, secret_ref, headers, enabled, max_attempts, retry_window_minutes)",
     );
   }
   try {
@@ -184,7 +270,8 @@ export async function webhookUpdate(
     const afterProj: Record<string, unknown> = {};
     for (const k of Object.keys(patch) as (keyof typeof patch)[]) {
       beforeProj[k] = (current as unknown as Record<string, unknown>)[k];
-      afterProj[k] = patch[k];
+      afterProj[k] =
+        k === "headers" ? headerPreview(patch.headers ?? []) : patch[k];
     }
     if (args.dry_run !== false) {
       // NOTE: the core's own question, asked INSIDE the branch because the apply reaches the core,
@@ -198,6 +285,37 @@ export async function webhookUpdate(
     }
     const updated = await updateWebhookSubscription(ctx, id, patch, base);
     return ok({ dryRun: false, applied: true, target, webhook: updated });
+  } catch (e) {
+    return failOf(e);
+  }
+}
+
+export async function webhookResume(
+  principal: VerifiedToken,
+  args: { webhook_id: string; dry_run?: boolean },
+  deps: WriteDeps = {},
+): Promise<WriteResult> {
+  const base = deps.base ?? basePrisma;
+  const ctx = gate(principal);
+  if ("ok" in ctx) return ctx;
+  const id = parseMcpId(args.webhook_id, "webhook_id");
+  if (typeof id !== "bigint") return id;
+  const target = `webhook:${id}`;
+  try {
+    if (args.dry_run !== false) {
+      const all = await listWebhookSubscriptions(ctx, base);
+      const current = all.find((w) => w.id === String(id));
+      if (!current) return err("webhook not found");
+      return ok({
+        dryRun: true,
+        action: "resume",
+        target,
+        current: { url: current.url, pausedUntil: current.pausedUntil },
+        preview: { pausedUntil: null },
+      });
+    }
+    const webhook = await resumeWebhookSubscription(ctx, id, base);
+    return ok({ dryRun: false, applied: true, target, webhook });
   } catch (e) {
     return failOf(e);
   }
@@ -265,6 +383,10 @@ export async function webhookDeliveryRequeue(
         return err(
           `only a dead delivery can be requeued (this one is ${current.status})`,
         );
+      if (current.contentClearedAt)
+        return err(
+          "this delivery's content was cleared by the retention period of its subscription, so there is nothing left to send",
+        );
       return ok({
         dryRun: true,
         action: "requeue",
@@ -276,12 +398,15 @@ export async function webhookDeliveryRequeue(
           event: current.event,
           subscriptionId: current.subscriptionId,
           subscriptionEnabled: current.subscriptionEnabled,
+          subscriptionPausedUntil: current.subscriptionPausedUntil,
         },
         // Named rather than implied: `attempts` going back to 0 is what buys a full retry ladder
         // instead of a single post, and a disabled subscription means the queue holds the row.
         preview: {
           status: "PENDING",
           attempts: 0,
+          // The requeue ends the pause, for this delivery and for the others waiting.
+          subscriptionPausedUntil: null,
           willBeClaimed: current.subscriptionEnabled,
         },
       });
@@ -633,6 +758,7 @@ export interface IntegrationCreateArgs {
   inbound_auth_strategy?: "NONE" | "STATIC_HEADER" | "HMAC_SHA256";
   inbound_secret_ref?: string | null;
   enabled?: boolean;
+  content_retention_days?: number | null;
   dry_run?: boolean;
 }
 
@@ -667,6 +793,7 @@ export async function integrationCreate(
       inboundAuthStrategy: args.inbound_auth_strategy as
         | InboundAuthStrategy
         | undefined,
+      contentRetentionDays: args.content_retention_days,
     });
     if (args.config) {
       const config = args.config;
@@ -685,6 +812,7 @@ export async function integrationCreate(
           inboundAuthStrategy: args.inbound_auth_strategy ?? null,
           inboundSecretRef: args.inbound_secret_ref ?? null,
           enabled: args.enabled ?? true,
+          contentRetentionDays: args.content_retention_days ?? null,
         },
       });
     }
@@ -699,6 +827,7 @@ export async function integrationCreate(
           | InboundAuthStrategy
           | undefined,
         inboundSecretRef,
+        contentRetentionDays: args.content_retention_days,
         enabled: args.enabled,
       },
       base,
@@ -725,6 +854,7 @@ export interface IntegrationUpdateArgs {
   inbound_auth_strategy?: "NONE" | "STATIC_HEADER" | "HMAC_SHA256";
   inbound_secret_ref?: string | null;
   enabled?: boolean;
+  content_retention_days?: number | null;
   dry_run?: boolean;
 }
 
@@ -745,10 +875,13 @@ export async function integrationUpdate(
     credentialRef?: string | null;
     inboundAuthStrategy?: InboundAuthStrategy;
     inboundSecretRef?: string | null;
+    contentRetentionDays?: number | null;
   } = {};
   if (args.name !== undefined) patch.name = args.name;
   if (args.enabled !== undefined) patch.enabled = args.enabled;
   if (args.config !== undefined) patch.config = args.config;
+  if (args.content_retention_days !== undefined)
+    patch.contentRetentionDays = args.content_retention_days;
   if (args.inbound_auth_strategy !== undefined)
     patch.inboundAuthStrategy =
       args.inbound_auth_strategy as InboundAuthStrategy;

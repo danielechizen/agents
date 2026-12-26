@@ -1,4 +1,11 @@
-import { Eye, FlaskConical, MessagesSquare, Trash2 } from "lucide-react";
+import {
+  CircleCheck,
+  Eye,
+  FlaskConical,
+  MessagesSquare,
+  Trash2,
+  TriangleAlert,
+} from "lucide-react";
 import { useContext } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -18,7 +25,9 @@ import {
 } from "@/client/components";
 import { useActiveTenantName } from "@/client/hooks/useActiveTenantName";
 import { credentialCompat } from "@/client/lib/credentialCompat";
+import type { HeldNotice } from "@/client/lib/heldConversations";
 import { providerLabel } from "@/client/lib/providerLabels";
+import { cn } from "@/client/lib/utils";
 import { isValidHttpUrl } from "@/client/lib/validation";
 import { MODEL_PROVIDERS, TEMPERATURE_RANGE } from "@/graph/model-config";
 import { PROVIDER_DEFAULT_MODEL } from "@/graph/model-defaults";
@@ -35,6 +44,7 @@ import {
   InstructionsTokens,
 } from "./CallFloor";
 import { CapabilityMap } from "./CapabilityMap";
+import type { ConditionAttributes } from "./PromptConditions";
 import { PromptPanel } from "./PromptPanel";
 import { TabActionBar } from "./TabActionBar";
 import type { GrantState, ToolCatalog } from "./types";
@@ -67,6 +77,7 @@ interface GeneralTabProps {
   setSystemPrompt: (v: string) => void;
   enabled: boolean;
   setEnabled: (v: boolean) => void;
+  heldNotice?: HeldNotice | null;
   mode: AgentMode;
   setMode: (v: AgentMode) => void;
   model: ModelState;
@@ -89,6 +100,8 @@ interface GeneralTabProps {
   // The agent's Availability (from the Behavior tab's schedule picker), so the prompt preview resolves
   // {{esta_aberto}} & co. to what the runtime would say. null = no Availability configured.
   availability?: { schedule: Schedule | null };
+  // The attributes selected in Data in context, for the prompt's conditional blocks.
+  conditionAttributes?: ConditionAttributes;
   // Resolved tool set, for the read-only capability map / agent graph shown at the bottom of this tab.
   catalog?: ToolCatalog;
   grants?: GrantState[];
@@ -118,6 +131,7 @@ export function GeneralTab({
   setSystemPrompt,
   enabled,
   setEnabled,
+  heldNotice,
   mode,
   setMode,
   model,
@@ -131,6 +145,7 @@ export function GeneralTab({
   onDelete,
   previewVars,
   availability,
+  conditionAttributes,
   catalog,
   grants,
   watcher,
@@ -161,6 +176,7 @@ export function GeneralTab({
         availability={availability}
         companyFallback={tenantName}
         agentFallback={name}
+        conditionAttributes={conditionAttributes}
         onExpand={() => promptModal.open()}
       />
       {promptError && <p className="text-error mt-1 text-xs">{promptError}</p>}
@@ -206,7 +222,7 @@ export function GeneralTab({
       : m === "test"
         ? t(
             "editor.modeTestHint",
-            "Stays silent until the customer sends /teste, so it is safe to try on a real inbox.",
+            "Stays silent until the customer sends /test, so it is safe to try on a real inbox.",
           )
         : m === "monitoring"
           ? t(
@@ -253,6 +269,46 @@ export function GeneralTab({
             label={t("common.enabled", "Enabled")}
             className="h-10 shrink-0"
           />
+        </div>
+        {/* Mounted empty, so a screen reader announces each notice that comes into it. */}
+        <div role="status" className="empty:hidden">
+          {heldNotice && (
+            <div
+              className={cn(
+                "flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border px-4 py-3",
+                heldNotice.done
+                  ? "border-success bg-success-soft"
+                  : "border-warning bg-warning-soft",
+              )}
+            >
+              <div className="flex min-w-0 flex-1 basis-56 items-start gap-2">
+                {heldNotice.done ? (
+                  <CircleCheck
+                    className="text-success mt-0.5 h-4 w-4 shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <TriangleAlert
+                    className="text-warning mt-0.5 h-4 w-4 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+                <p className="text-text-primary min-w-0 text-sm">
+                  {heldNotice.text}
+                </p>
+              </div>
+              {heldNotice.action && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={heldNotice.action.busy}
+                  onClick={() => void heldNotice.action?.run()}
+                >
+                  {heldNotice.action.label}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
         <FormField label={t("editor.mode", "Mode")} group>
           <ChoiceCards
@@ -558,6 +614,7 @@ export function GeneralTab({
             availability={availability}
             companyFallback={tenantName}
             agentFallback={name}
+            conditionAttributes={conditionAttributes}
           />
         </div>
       </Modal>

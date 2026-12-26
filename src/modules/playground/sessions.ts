@@ -14,7 +14,9 @@ import {
   buildPlaygroundTrace,
   collectTraceSources,
   type TraceEntry,
+  type TraceGuardrail,
   type TraceSource,
+  withCallVerdicts,
 } from "@/graph/trace";
 import {
   addUsageGroup,
@@ -25,6 +27,7 @@ import {
 import { NotFoundError } from "@/lib/errors";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { clipText } from "@/lib/text";
+import { AUDIO_SEM_TRANSCRICAO_A_TEMPO } from "@/modules/chatwoot/render";
 import { documentToolName } from "@/modules/documents/templates";
 import { listThreadMedia } from "./media";
 import { isValidPlaygroundThread, newPlaygroundThreadId } from "./thread";
@@ -115,7 +118,10 @@ function contentToText(content: unknown): string {
 function unwrapAudio(raw: string): { text: string; audio: boolean } {
   const m = raw.match(/^<mensagem-de-audio>([\s\S]*)<\/mensagem-de-audio>$/);
   if (m) return { text: (m[1] ?? "").trim(), audio: true };
-  if (raw.startsWith("<mensagem de áudio não audível"))
+  if (
+    raw.startsWith("<mensagem de áudio não audível") ||
+    raw.startsWith(`<${AUDIO_SEM_TRANSCRICAO_A_TEMPO}`)
+  )
     return { text: "", audio: true };
   return { text: raw, audio: false };
 }
@@ -164,7 +170,8 @@ export interface RebuiltTurn {
   // "the agent chose silence" are different statements.
   suppressed?: boolean;
   // A reply whose terminal message is empty, kept only so a turn note can annotate it where it
-  // happened, with its trace, sources and usage. `applyTurnNotes` drops the ones no note claims.
+  // happened, with its trace, sources and usage. `applyTurnNotes` drops the ones no note claims,
+  // unless the turn called a tool.
   emptyReply?: true;
   // The id of the human message that opened this turn, minted by the service as the turn's own id:
   // the turn's ledger rows carry it, which is how a reopened session gives each reply its usage line.
@@ -300,13 +307,17 @@ interface Placement {
 function verdictsAround(note: LoadedTurnNote, own: TraceEntry[]): TraceEntry[] {
   const before = note.guardrails.filter((g) => g.direction === "input");
   const after = note.guardrails.filter((g) => g.direction !== "input");
-  return [...before, ...own, ...after];
+  return [...before, ...withCallVerdicts(own, after)];
 }
 
 // A reply the guardrail EMPTIED, which is not the same as an agent that had nothing to say. Read
 // off the verdicts rather than off the text, or a turn the agent ended in silence would be
 // reported as moderated.
-function suppressedByGuardrail(note: LoadedTurnNote): boolean {
+// The one rule the live turn and the reopened session both read.
+export function suppressedByGuardrail(note: {
+  guardrails: readonly TraceGuardrail[];
+  reply: string | null;
+}): boolean {
   return note.guardrails.some(
     (g) =>
       g.outcome === "suppressed" ||
@@ -338,6 +349,15 @@ function annotatedReply(note: LoadedTurnNote): RebuiltTurn {
   };
 }
 
+// Whether a turn no note claims is drawn. An empty reply is only for its tools: an observer's turn
+// ends without text, and what it called is all it has to show.
+const shows = (t: RebuiltTurn): boolean =>
+  !t.emptyReply || (!t.followup && t.trace.length > 0);
+
+function shownTurn({ emptyReply: _, ...turn }: RebuiltTurn): RebuiltTurn {
+  return turn;
+}
+
 // Folds the transcript notes over the checkpointer-derived turns. A note WITH a message id overrides
 // that reply; one without is a turn the thread never received (the input block); an override whose
 // message the rebuild dropped (an empty reply) is placed like the latter. A target that no longer
@@ -346,7 +366,7 @@ export function applyTurnNotes(
   turns: RebuiltTurn[],
   notes: LoadedTurnNote[],
 ): RebuiltTurn[] {
-  if (notes.length === 0) return turns.filter((t) => !t.emptyReply);
+  if (notes.length === 0) return turns.filter(shows).map(shownTurn);
   // What the transcript actually shows. An id the rebuild kept can be overridden in place; anything
   // else has to be placed, however it was stored.
   const shown = new Set(
@@ -422,7 +442,7 @@ export function applyTurnNotes(
     if (note && turn.role === "assistant") {
       const { emptyReply: _, ...kept } = annotated(note, turn);
       out.push(kept);
-    } else if (!turn.emptyReply) out.push(turn);
+    } else if (shows(turn)) out.push(shownTurn(turn));
     for (const pl of placements) {
       if (!placed.has(pl) && pl.after !== null && pl.after === turn.messageId) {
         out.push(...pl.render());

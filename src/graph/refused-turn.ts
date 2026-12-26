@@ -3,6 +3,7 @@ import {
   type BaseMessage,
   RemoveMessage,
 } from "@langchain/core/messages";
+import type { ToolCall } from "@langchain/core/messages/tool";
 import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
@@ -11,8 +12,14 @@ import {
   clearTurnInFlight,
   isTurnInFlight,
   markTurnInFlight,
+  type TurnReservation,
 } from "./inflight";
-import { isCalledOffToolResult, isNudgeTurn } from "./markers";
+import {
+  isCalledOffToolResult,
+  isNudgeTurn,
+  isUnranToolResult,
+  pairedResults,
+} from "./markers";
 import {
   claimIngestWrite,
   type IngestWriteClaim,
@@ -20,6 +27,7 @@ import {
   type ThreadOwner,
 } from "./thread-claim";
 import { buildThreadStateGraph, THREAD_STATE_NODE } from "./thread-state";
+import { carriesSensitiveTool, markedSensitive } from "./tools/sensitive";
 
 // What a proactive turn leaves behind when it is refused after it was generated. The graph
 // checkpoints as it runs, so a suppressed send (takeover, `/reset`, agent switched off) leaves the
@@ -52,27 +60,39 @@ function isInertToolCall(
   inert: ReadonlySet<string>,
   // The message directly after `m` in the slice, or undefined at the end of it.
   next: BaseMessage | undefined,
+  // The calls whose result says they never ran (`unranCalls`).
+  unran: ReadonlySet<ToolCall> = new Set(),
 ): boolean {
   // NOTE: no early return on an empty set: `inert.has` already answers false, and the shortcut would
   // make a by-name mutation of the branch below unobservable to the tests.
   if (m.getType() === "tool") {
-    if (isCalledOffToolResult(m)) return true;
+    if (isUnranToolResult(m)) return true;
     const name = (m as { name?: string }).name;
     return name !== undefined && inert.has(name);
   }
   const calls = (m as AIMessage).tool_calls ?? [];
   if (calls.length === 0) return false;
   if (next !== undefined && isCalledOffToolResult(next)) return true;
-  return calls.every((c) => inert.has(c.name));
+  return calls.every((c) => inert.has(c.name) || unran.has(c));
+}
+
+// The calls of a slice that never ran, per call (`pairedResults`): a turn-review veto answers one
+// call of a batch whose siblings may have run.
+function unranCalls(slice: readonly BaseMessage[]): Set<ToolCall> {
+  const out = new Set<ToolCall>();
+  for (const [c, r] of pairedResults(slice))
+    if (isUnranToolResult(r)) out.add(c as ToolCall);
+  return out;
 }
 
 function actedOnTheWorld(
   slice: readonly BaseMessage[],
   inert: ReadonlySet<string>,
 ): boolean {
+  const unran = unranCalls(slice);
   return slice.some(
     (m, i) =>
-      !isInertToolCall(m, inert, slice[i + 1]) &&
+      !isInertToolCall(m, inert, slice[i + 1], unran) &&
       (m.getType() === "tool" ||
         ((m as AIMessage).tool_calls?.length ?? 0) > 0),
   );
@@ -207,6 +227,15 @@ function actingStretch(
   return produced.slice(from, start);
 }
 
+// The same question of a turn that never got to a reply: a tool boundary refusal ends it on the
+// refused call. From the message the turn answered on, whatever came last.
+export function turnActed(
+  produced: readonly BaseMessage[],
+  inertTools: ReadonlySet<string> = new Set(),
+): boolean {
+  return actedOnTheWorld(actingStretch(produced, produced.length), inertTools);
+}
+
 // The names of what that stretch called, for the operator's line. Once each, in call order.
 export function actedToolNames(
   produced: readonly BaseMessage[],
@@ -217,23 +246,76 @@ export function actedToolNames(
   const stretch = actingStretch(produced, start);
   // A batch is inert as a whole only when every call is, so a mixed one still drops its inert
   // calls by name.
+  const unran = unranCalls(stretch);
   const names = stretch.flatMap((m, i) =>
-    isInertToolCall(m, inertTools, stretch[i + 1])
+    isInertToolCall(m, inertTools, stretch[i + 1], unran)
       ? []
       : ((m as AIMessage).tool_calls ?? [])
+          .filter((c) => !unran.has(c))
           .map((c) => c.name)
           .filter((name) => !inertTools.has(name)),
   );
   return [...new Set(names)];
 }
 
-// Reads the channel and writes the removal under the same `ingest:<graphThreadId>` key the append
-// and compaction take. The queue alone is not enough: an invoke in flight holds no key but loads and
-// saves back the whole channel, so like compaction this stands down when `isTurnInFlight`, and the
-// refused turn then stays (a removal about to be undone is worse). Across replicas it also takes
-// `claimIngestWrite`, the append claim (the counted turn claim excludes no other turn). An invoke
-// already reading, or a thread with no contact inbox, still cannot be excluded: best-effort, never
-// worse than not running. Details in docs/graph.md, "The tool boundary, when the turn was called off".
+// Runs `write` under the same `ingest:<graphThreadId>` key the append and compaction take. The queue
+// alone is not enough: an invoke in flight holds no key but loads and saves back the whole channel,
+// so like compaction this stands down when `isTurnInFlight`, answering `busy` (a write about to be
+// undone is worse). Across replicas it also takes `claimIngestWrite`, the append claim (the counted
+// turn claim excludes no other turn). An invoke already reading, or a thread with no contact inbox,
+// still cannot be excluded: best-effort, never worse than not running. Details in docs/graph.md, "The
+// tool boundary, when the turn was called off".
+async function exclusiveChannelWrite<T>(
+  params: {
+    graphThreadId: string;
+    owner?: ThreadOwner | null;
+    base?: PrismaClient;
+    after?: Promise<unknown>;
+    reservation?: TurnReservation;
+  },
+  busy: T,
+  write: () => Promise<T>,
+): Promise<T> {
+  const { graphThreadId, owner, base } = params;
+  return withKeyedQueue(`ingest:${graphThreadId}`, async () => {
+    if (params.after) await params.after;
+    if (isTurnInFlight(graphThreadId, params.reservation)) return busy;
+    // Before the Map mark, forced: `claimIngestWrite` asks `isTurnInFlight` itself, so marking
+    // first would refuse on account of the caller. Same order as ingest.ts (queue, then claim), which
+    // is why the two cannot deadlock.
+    let claim: IngestWriteClaim | null = null;
+    if (owner && base) {
+      const held = await claimIngestWrite(owner, base, params.reservation);
+      // NOTE: A turn holds the thread on some replica. The same answer the Map gives, decided from the row
+      // — which is the half that can see another process.
+      if (held.state === "busy") return busy;
+      claim = held;
+    }
+    // NOTE: taken only once the answer above is no, and for the length of the read and the write: it
+    // is what keeps a compaction from rewriting the channel between them.
+    markTurnInFlight(graphThreadId);
+    try {
+      return await write();
+    } finally {
+      clearTurnInFlight(graphThreadId);
+      // NOTE: released on every exit (a stranded claim defers every append until its lease ends), and
+      // best-effort: a throw here would turn a successful write into an error, and the claim is
+      // stranded either way since release stops the renewal first. The lease is the recovery path.
+      if (claim && owner && base) {
+        try {
+          await releaseIngestWrite(owner, base, claim);
+        } catch (err) {
+          logger.warn(
+            { err, thread: graphThreadId },
+            "failed to release the durable ingest write claim after a channel write; its lease will expire",
+          );
+        }
+      }
+    }
+  });
+}
+
+// Reads the channel and writes the removal under `exclusiveChannelWrite`.
 export async function undoRefusedTurn(params: {
   checkpointer: BaseCheckpointSaver;
   graphThreadId: string;
@@ -263,33 +345,21 @@ export async function undoRefusedTurn(params: {
   // contact inbox can have.
   owner?: ThreadOwner | null;
   base?: PrismaClient;
+  // Awaited inside the write's place in the `ingest:` queue, before anything is asked: a caller that
+  // queues the write while it still holds the thread resolves it once its claims are released.
+  after?: Promise<unknown>;
+  // The reservation a caller holds for this very turn (`TurnReservation`): not another invoke.
+  reservation?: TurnReservation;
 }): Promise<RollbackPlan> {
-  const { checkpointer, graphThreadId, produced, kind, owner, base } = params;
+  const { checkpointer, graphThreadId, produced, kind } = params;
   const plan =
     kind === "reactive" ? planReactiveTurnRollback : planTurnRollback;
   const graph = buildThreadStateGraph(checkpointer);
   const threadCfg = { configurable: { thread_id: graphThreadId } };
-  return withKeyedQueue(`ingest:${graphThreadId}`, async () => {
-    if (isTurnInFlight(graphThreadId)) {
-      return { action: "keep", reason: "another-invoke-is-reading" };
-    }
-    // Before the Map mark, forced: `claimIngestWrite` asks `isTurnInFlight` itself, so marking
-    // first would refuse on account of the caller. Same order as ingest.ts (queue, then claim), which
-    // is why the two cannot deadlock.
-    let write: IngestWriteClaim | null = null;
-    if (owner && base) {
-      const held = await claimIngestWrite(owner, base);
-      // NOTE: A turn holds the thread on some replica. The same answer the Map gives, decided from the row
-      // — which is the half that can see another process.
-      if (held.state === "busy") {
-        return { action: "keep", reason: "another-invoke-is-reading" };
-      }
-      write = held;
-    }
-    // NOTE: taken only once the answer above is no, and for the length of the read and the write: it
-    // is what keeps a compaction from rewriting the channel between them.
-    markTurnInFlight(graphThreadId);
-    try {
+  return exclusiveChannelWrite(
+    params,
+    { action: "keep", reason: "another-invoke-is-reading" },
+    async () => {
       const current = ((
         (await graph.getState(threadCfg)).values as
           | { messages?: BaseMessage[] }
@@ -309,7 +379,7 @@ export async function undoRefusedTurn(params: {
           : [];
       if (decided.action === "remove") {
         const [first, ...rest] = decided.ids;
-        const note =
+        const written =
           first === undefined
             ? null
             : params.replacement !== undefined
@@ -318,6 +388,18 @@ export async function undoRefusedTurn(params: {
                   turnActedBeforeItsReply(produced, params.inertTools)
                 ? params.undeliveredNote(first)
                 : null;
+        // What takes a removed message's place keeps its sensitive mark: a screening's replacement can
+        // repeat what a draft that asked for a sensitive tool said, and nothing else in the thread
+        // may carry the sign (an unparsed call has no result to carry it).
+        const removedIds = new Set(decided.ids);
+        const note =
+          written &&
+          carriesSensitiveTool(
+            current.filter((m) => removedIds.has(m.id as string)),
+            new Set<string>(),
+          )
+            ? markedSensitive(written)
+            : written;
         await graph.updateState(
           threadCfg,
           {
@@ -333,22 +415,70 @@ export async function undoRefusedTurn(params: {
         if (note) return { ...decided, noted: true };
       }
       return decided;
-    } finally {
-      clearTurnInFlight(graphThreadId);
-      // NOTE: released on every exit (a stranded claim defers every append until its lease ends), and
-      // best-effort: a throw here would turn a successful removal into an error, and the claim is
-      // stranded either way since release stops the renewal first. The lease is the recovery path.
-      if (write && owner && base) {
-        try {
-          await releaseIngestWrite(owner, base, write);
-        } catch (err) {
-          logger.warn(
-            { err, thread: graphThreadId },
-            "failed to release the durable ingest write claim after a rollback; its lease will expire",
-          );
-        }
-      }
-    }
+    },
+  );
+}
+
+// Whether the stored message is still, field by field, the one read earlier: a replacement takes
+// the whole message's place, so a rewrite that kept the text and changed any other persisted field
+// (the calls, as the dangling-call repair does, the metadata, the usage, the name) must not be undone
+// by it.
+function isUnchangedSince(current: BaseMessage, read: BaseMessage): boolean {
+  const fields = (m: BaseMessage) =>
+    JSON.stringify([
+      m.getType(),
+      m.content,
+      (m as AIMessage).tool_calls ?? [],
+      (m as AIMessage).invalid_tool_calls ?? [],
+      m.additional_kwargs ?? {},
+      m.response_metadata ?? {},
+      (m as AIMessage).usage_metadata ?? null,
+      m.name ?? null,
+    ]);
+  return fields(current) === fields(read);
+}
+
+// The replacements a failed agent node decided (`onUnwrittenReplacements`): a node that throws writes
+// nothing, so the caller writes them once its own claim is released, under `exclusiveChannelWrite`
+// like every rewrite of the channel. Each one replaces its message only while that message is still
+// the one the node was given from the checkpoint (`isUnchangedSince`): another invoke may have
+// rewritten it since.
+// Returns how many were written, or `busy` when another invoke holds the thread.
+export async function writeUnwrittenReplacements(params: {
+  checkpointer: BaseCheckpointSaver;
+  graphThreadId: string;
+  drafts: readonly { original: BaseMessage; replacement: BaseMessage }[];
+  owner?: ThreadOwner | null;
+  base?: PrismaClient;
+  reservation?: TurnReservation;
+}): Promise<number | "busy"> {
+  const graph = buildThreadStateGraph(params.checkpointer);
+  const threadCfg = { configurable: { thread_id: params.graphThreadId } };
+  return exclusiveChannelWrite<number | "busy">(params, "busy", async () => {
+    const current = ((
+      (await graph.getState(threadCfg)).values as
+        | { messages?: BaseMessage[] }
+        | undefined
+    )?.messages ?? []) as BaseMessage[];
+    const still = params.drafts
+      .filter(({ original }) =>
+        current.some(
+          (m) => m.id === original.id && isUnchangedSince(m, original),
+        ),
+      )
+      // The replacement of a message marked sensitive keeps the mark (as `undoRefusedTurn` does).
+      .map((d) =>
+        carriesSensitiveTool(d.original, new Set<string>())
+          ? markedSensitive(d.replacement)
+          : d.replacement,
+      );
+    if (still.length > 0)
+      await graph.updateState(
+        threadCfg,
+        { messages: still },
+        THREAD_STATE_NODE,
+      );
+    return still.length;
   });
 }
 
@@ -426,6 +556,7 @@ export async function rememberWhatWasSent(params: {
   draftBeside?: { original: BaseMessage; textless: BaseMessage } | null;
   owner?: ThreadOwner | null;
   base?: PrismaClient;
+  reservation?: TurnReservation;
   logPrefix: string;
 }): Promise<RollbackPlan | null> {
   const { sent, logPrefix, ...rest } = params;

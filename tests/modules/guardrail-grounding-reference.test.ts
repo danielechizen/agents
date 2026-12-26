@@ -15,6 +15,7 @@ import {
 import { BEHAVIOR_PATCH_SHAPE } from "@/modules/agents/settings-schema";
 import { exportAgent, importAgent } from "@/modules/agents/transfer";
 import type { FlowContext } from "@/modules/flowlog/service";
+import { asData } from "@/modules/guardrails/data-escape";
 import {
   GROUNDING_NO_SOURCE_PROMPT,
   GROUNDING_REFERENCE_MAX,
@@ -27,6 +28,7 @@ import {
   loadGroundingReference,
 } from "@/modules/guardrails/grounding-reference";
 import {
+  GROUNDING_LEGACY_STORE_SCOPE,
   GUARDRAILS_DEFAULTS,
   type GuardrailsConfig,
   readGuardrailsConfig,
@@ -177,7 +179,7 @@ test("a document indexed between the size and the read still counts against the 
   // The size statement sees one small document; the read that follows sees a large one too.
   const big = "x".repeat(GROUNDING_REFERENCE_MAX);
   const db = {
-    $queryRaw: async () => [{ n: 1, chars: 10n }],
+    $queryRaw: async () => [{ n: 1, raw: 10n, escaped: 10n }],
     knowledgeDocument: {
       findMany: async () => [
         { title: "a", content: "0123456789", kb: { name: "b" } },
@@ -191,6 +193,23 @@ test("a document indexed between the size and the read still counts against the 
     2,
     GROUNDING_REFERENCE_MAX + 10,
   ]);
+});
+
+test("a reference under the ceiling that passes it once escaped is not sent", async () => {
+  const marked = "<".repeat(GROUNDING_REFERENCE_MAX / 4 + 1);
+  const db = {
+    $queryRaw: async () => [
+      { n: 1, raw: BigInt(marked.length), escaped: BigInt(marked.length) },
+    ],
+    knowledgeDocument: {
+      findMany: async () => [
+        { title: "a", content: marked, kb: { name: "b" } },
+      ],
+    },
+  } as never;
+  const ref = await loadGroundingReference(db, ["1"]);
+  expect(ref.docs).toEqual([]);
+  expect(ref.chars).toBeGreaterThan(GROUNDING_REFERENCE_MAX);
 });
 
 describe("the settings", () => {
@@ -346,6 +365,81 @@ describe.skipIf(!dbUp)("a reviewed turn with reference bases", () => {
     ]);
   });
 
+  test("the database measures the escaped size, so a base past the ceiling once escaped is not read", async () => {
+    const mixed = "Regra <A> & 😀 &lt;";
+    const small = await suDb.knowledgeBase.create({
+      data: { tenantId, name: "Marcada" },
+    });
+    const marked = await suDb.knowledgeBase.create({
+      data: { tenantId, name: "Marcada grande" },
+    });
+    const doc = (kbId: bigint, content: string) =>
+      suDb.knowledgeDocument.create({
+        data: {
+          tenantId,
+          knowledgeBaseId: kbId,
+          title: "M",
+          sourceType: "text",
+          content,
+          status: "READY",
+        },
+      });
+    await doc(small.id, mixed);
+    const over = mixed.repeat(
+      Math.floor(GROUNDING_REFERENCE_MAX / mixed.length),
+    );
+    await doc(marked.id, over);
+    let reads = 0;
+    let queries = 0;
+    const counted = (db: never) =>
+      ({
+        $queryRaw: (...a: unknown[]) => {
+          queries++;
+          return (db as { $queryRaw: (...b: unknown[]) => unknown }).$queryRaw(
+            ...a,
+          );
+        },
+        knowledgeDocument: {
+          findMany: (a: unknown) => {
+            reads++;
+            return (
+              db as { knowledgeDocument: { findMany: (b: unknown) => unknown } }
+            ).knowledgeDocument.findMany(a);
+          },
+        },
+      }) as never;
+    const read = await runScopedOn(appDb, { tenantId } as never, (db) =>
+      loadGroundingReference(counted(db as never), [String(small.id)]),
+    );
+    expect(read.chars).toBe(asData(mixed).length);
+    expect(reads).toBe(1);
+    reads = 0;
+    const refused = await runScopedOn(appDb, { tenantId } as never, (db) =>
+      loadGroundingReference(counted(db as never), [String(marked.id)]),
+    );
+    expect([refused.docs.length, refused.count, refused.chars]).toEqual([
+      0,
+      1,
+      asData(over).length,
+    ]);
+    expect(over.length).toBeLessThanOrEqual(GROUNDING_REFERENCE_MAX);
+    expect(reads).toBe(0);
+    const huge = await suDb.knowledgeBase.create({
+      data: { tenantId, name: "Marcada enorme" },
+    });
+    await doc(huge.id, "<".repeat(GROUNDING_REFERENCE_MAX + 1));
+    queries = 0;
+    const rawOver = await runScopedOn(appDb, { tenantId } as never, (db) =>
+      loadGroundingReference(counted(db as never), [String(huge.id)]),
+    );
+    expect([rawOver.docs.length, rawOver.chars, queries, reads]).toEqual([
+      0,
+      GROUNDING_REFERENCE_MAX + 1,
+      1,
+      0,
+    ]);
+  });
+
   test("a reply that consulted nothing is reviewed against the reference, and the line counts it", async () => {
     const r = reviewer();
     const f = flow();
@@ -445,7 +539,10 @@ describe.skipIf(!dbUp)("a reviewed turn with reference bases", () => {
     const exp = await exportAgent(ctxA, agent.id, appDb);
     const fg = (exp.agent.settings.guardrails as { factualGrounding: object })
       .factualGrounding;
-    expect(fg).toEqual({ referenceKnowledgeBases: ["Regras A", "Regras B"] });
+    expect(fg).toEqual({
+      referenceKnowledgeBases: ["Regras A", "Regras B"],
+      scopeGuidance: "",
+    });
     // Tenant B has a base named like one of them, and an id that collides with neither name.
     const bA = await suDb.knowledgeBase.create({
       data: { tenantId: otherTenantId, name: "Regras A" },
@@ -480,6 +577,113 @@ describe.skipIf(!dbUp)("a reviewed turn with reference bases", () => {
         .filter((w) => w.code === "groundingReferenceNotFound")
         .map((w) => w.params?.name),
     ]).toEqual([[String(bA.id)], ["Regras B"]]);
+  });
+
+  test("an export names the grounding scope, and a bundle from before the scope existed imports with the store rule", async () => {
+    const ctx = { tenantId, userId: null, role: "TENANT_ADMIN" } as never;
+    const source = await suDb.agent.create({
+      data: {
+        tenantId,
+        name: "Escopo",
+        systemPrompt: "x",
+        modelConfig: { provider: "openai", model: "gpt-4o-mini" },
+        settings: { guardrails: { factualGrounding: { enabled: true } } },
+      },
+    });
+    const exp = await exportAgent(ctx, source.id, appDb);
+    const exported = (
+      exp.agent.settings.guardrails as {
+        factualGrounding: Record<string, unknown>;
+      }
+    ).factualGrounding;
+    const scopeAfterImport = async (fg: Record<string, unknown>) => {
+      const { agent } = await importAgent(
+        ctx,
+        {
+          ...exp,
+          agent: {
+            ...exp.agent,
+            settings: {
+              ...exp.agent.settings,
+              guardrails: { factualGrounding: fg },
+            },
+          },
+        },
+        appDb,
+      );
+      const stored = await suDb.agent.findUniqueOrThrow({
+        where: { id: BigInt(agent.id) },
+        select: { settings: true },
+      });
+      return readGuardrailsConfig(stored.settings).factualGrounding
+        .scopeGuidance;
+    };
+    const { scopeGuidance: _named, ...legacy } = exported;
+    expect([
+      exported.scopeGuidance,
+      await scopeAfterImport(exported),
+      await scopeAfterImport(legacy),
+      await scopeAfterImport({ ...legacy, scopeGuidance: "Própria." }),
+    ]).toEqual(["", "", GROUNDING_LEGACY_STORE_SCOPE, "Própria."]);
+  });
+
+  // The bug it catches: an export left out a `judge` the source read as on, and an import created the
+  // block with no `judge`, which is stored rules only, so the copy lost the model reviewer.
+  test("an export names the turn reviewer, and an import of a block with no judge stores it rules only", async () => {
+    const ctx = { tenantId, userId: null, role: "TENANT_ADMIN" } as never;
+    const source = await suDb.agent.create({
+      data: {
+        tenantId,
+        name: "Revisão",
+        systemPrompt: "x",
+        modelConfig: { provider: "openai", model: "gpt-4o-mini" },
+        settings: { guardrails: { turnReview: { enabled: true } } },
+      },
+    });
+    const exp = await exportAgent(ctx, source.id, appDb);
+    const exported = (
+      exp.agent.settings.guardrails as { turnReview: Record<string, unknown> }
+    ).turnReview;
+    const judgeAfterImport = async (turnReview: Record<string, unknown>) => {
+      const { agent } = await importAgent(
+        ctx,
+        {
+          ...exp,
+          agent: {
+            ...exp.agent,
+            settings: {
+              ...exp.agent.settings,
+              guardrails: { turnReview: structuredClone(turnReview) },
+            },
+          },
+        },
+        appDb,
+      );
+      const stored = await suDb.agent.findUniqueOrThrow({
+        where: { id: BigInt(agent.id) },
+        select: { settings: true },
+      });
+      const tr = (
+        stored.settings as {
+          guardrails?: { turnReview?: Record<string, unknown> };
+        }
+      ).guardrails?.turnReview;
+      return tr && "judge" in tr ? tr.judge : "absent";
+    };
+    const { judge: _named, ...unnamed } = exported;
+    expect({
+      exported: exported.judge,
+      roundTrip: await judgeAfterImport(exported),
+      unnamed: await judgeAfterImport(unnamed),
+      unnamedOff: await judgeAfterImport({ ...unnamed, enabled: false }),
+      namedOff: await judgeAfterImport({ ...unnamed, judge: false }),
+    }).toEqual({
+      exported: true,
+      roundTrip: true,
+      unnamed: false,
+      unnamedOff: false,
+      namedOff: false,
+    });
   });
 
   test("an import keeps at most the write's limit of reference bases, and says it dropped the rest", async () => {

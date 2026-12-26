@@ -18,12 +18,14 @@ export interface GrantState {
     | "MCP"
     | "INTEGRATION"
     | "DOCUMENT"
-    | "CODE";
+    | "CODE"
+    | "DATA_TABLE";
   toolDefinitionId?: string | null;
   mcpServerConnectionId?: string | null;
   integrationInstanceId?: string | null;
   documentTemplateId?: string | null;
   codeToolDefinitionId?: string | null;
+  dataTableId?: string | null;
   knowledgeBaseIds?: string[];
   enabledTools?: string[];
 }
@@ -50,6 +52,18 @@ export interface HandoffUiState {
   // Operator-authored transfer guidance, appended to the handoff_to_human tool description.
   // Persisted in agent.settings.handoff.instructions.
   instructions: string;
+  // The closed list "Let the AI choose" picks from (agent.settings.handoff.destinations), saved only in
+  // that mode, with the account it was picked from (stored as targetInstanceId there).
+  destinations: HandoffDestinationUi[];
+  destinationsInstanceId: number | null;
+}
+
+export interface HandoffDestinationUi {
+  kind: "agent" | "team";
+  id: number;
+  name: string;
+  description: string;
+  isDefault: boolean;
 }
 
 // One condition of a tool's rule, as the editor holds it.
@@ -91,6 +105,7 @@ export interface BehaviorRefusals {
   contactAuthDenyMessage: string | null;
   memoryCredential: string | null;
   modelFallbackCredential: string | null;
+  followUpModelCredential: string | null;
   awayMessage: string | null;
   // By index, because the server refuses a follow-up note as `followUp.steps[2].instructions` and the
   // step it names is the one that has to carry the mark.
@@ -111,6 +126,9 @@ export interface GuardrailsRefusals {
   externalUrl: string | null;
   externalSecret: string | null;
   groundingCredential: string | null;
+  groundingScope: string | null;
+  // The server's refusal of each turn review rule's pattern, by the rule's place.
+  turnRulePatterns: readonly (string | null)[];
 }
 
 export interface ToolRefusals {
@@ -119,4 +137,5 @@ export interface ToolRefusals {
   attributeInstructions: string | null;
   labelInstructions: string | null;
   updateKanbanInstructions: string | null;
+  priorityInstructions: string | null;
 }

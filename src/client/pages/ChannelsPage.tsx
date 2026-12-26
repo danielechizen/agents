@@ -39,16 +39,23 @@ import {
   useModalController,
   useToast,
 } from "@/client/components";
+import { DocsLink } from "@/client/components/DocsLink";
 import { ServiceLogo } from "@/client/components/icons/ServiceLogo";
 import { useAuth } from "@/client/contexts/AuthContext";
 import { useFieldRefusal } from "@/client/hooks/useFieldRefusal";
 import { api } from "@/client/lib/api";
 import { apiErrorMessage } from "@/client/lib/apiError";
 import { chatwootInboxNewUrl } from "@/client/lib/chatwootLinks";
+import { DOCS_PATHS } from "@/client/lib/docs";
 import {
   foreignAgentBotRefusal,
   replaceForeignBotConfirm,
 } from "@/client/lib/foreignAgentBot";
+import {
+  heldConfirm,
+  heldText,
+  inboxChangePreview,
+} from "@/client/lib/heldConversations";
 import { cn } from "@/client/lib/utils";
 import { isValidHttpUrl } from "@/client/lib/validation";
 import { takesCalls } from "@/modules/voice-call/channel";
@@ -479,6 +486,7 @@ export function ChannelsPage() {
   const strongConfirm = useModalController<StrongConfirmPayload>();
   const confirm = useModalController<ConfirmPayload>();
   const replaceBotConfirm = useModalController<ConfirmPayload>();
+  const heldConfirmModal = useModalController<ConfirmPayload>();
 
   // Connect form (base URL + admin token, entered once).
   const [baseUrl, setBaseUrl] = useState("");
@@ -1071,6 +1079,15 @@ export function ChannelsPage() {
       syncInFlight.current.delete(account.id);
       setBusy(false);
     }
+  }
+
+  // Says first how many conversations in progress the change moves, and where. With none, it binds at once.
+  async function askBindInbox(inboxId: string, agentId: string | null) {
+    const text = heldText(t, await inboxChangePreview(inboxId, agentId));
+    if (text === null) return bindInbox(inboxId, agentId);
+    heldConfirmModal.open(
+      heldConfirm(t, text, () => bindInbox(inboxId, agentId)),
+    );
   }
 
   // Binding an inbox to an agent lazily provisions + connects the Chatwoot bot; unbinding (null)
@@ -1697,7 +1714,7 @@ export function ChannelsPage() {
                                   "Answering agent",
                                 )}
                                 onChange={(agentId) =>
-                                  bindInbox(ib.id, agentId)
+                                  askBindInbox(ib.id, agentId)
                                 }
                               />
                               {/* An inbox that takes no calls keeps a picker only while a voice
@@ -1791,6 +1808,9 @@ export function ChannelsPage() {
               "Enter your Chatwoot URL and admin token once. We validate them and then let you pick which accounts to answer.",
             )}
           </p>
+          <DocsLink path={DOCS_PATHS.agentsChatwoot} className="self-center">
+            {t("docsLink.chatwoot", "How to connect Chatwoot")}
+          </DocsLink>
           <FormField
             label={t("channels.baseUrl", "Base URL")}
             required
@@ -2071,6 +2091,7 @@ export function ChannelsPage() {
 
       <StrongConfirmModal modal={strongConfirm} />
       <ConfirmDialog modal={confirm} />
+      <ConfirmDialog modal={heldConfirmModal} />
       <ConfirmDialog modal={replaceBotConfirm} />
     </PageContainer>
   );

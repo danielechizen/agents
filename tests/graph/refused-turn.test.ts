@@ -12,6 +12,8 @@ import {
   calledOffToolResult,
   memoryHeadMessage,
   nudgeMessage,
+  turnReviewHeldToolResult,
+  turnReviewVetoToolResult,
 } from "@/graph/markers";
 import {
   actedToolNames,
@@ -20,9 +22,11 @@ import {
   type RollbackPlan,
   rememberWhatWasSent,
   turnActedBeforeItsReply,
+  writeUnwrittenReplacements,
 } from "@/graph/refused-turn";
 import { SKIP_REPLY_TOOL } from "@/graph/silence";
 import { buildThreadStateGraph, THREAD_STATE_NODE } from "@/graph/thread-state";
+import { markedSensitive, SENSITIVE_KWARG } from "@/graph/tools/sensitive";
 
 // The decision, as a table. `undoRefusedTurn` does the reading and the writing; everything that is a
 // JUDGEMENT is here, because the write is a checkpointer round trip and a rule proven through one
@@ -723,6 +727,47 @@ describe("rememberWhatWasSent", () => {
     ]);
   });
 
+  // The bug it catches: a screening's rewrite of a draft marked sensitive (an unparsed call to a
+  // sensitive tool, with no result to carry the mark) written unmarked, so the next turn exported a
+  // text that can repeat the arguments.
+  test("the text that went out keeps the mark of a sensitive draft it replaces", async () => {
+    const run = async (thread: string, sensitive: boolean) => {
+      const draft = a("f1", "consultando ARG-PRIVADO-5");
+      if (sensitive) markedSensitive(draft);
+      const produced = [h("h1", "oi"), draft];
+      const cp = await seeded(thread, produced);
+      await rememberWhatWasSent({
+        checkpointer: cp,
+        graphThreadId: thread,
+        produced,
+        sent: "seu cadastro: ARG-PRIVADO-5",
+        logPrefix: "test",
+      });
+      return (await read(cp, thread)).at(-1);
+    };
+    const marked = await run("th-s1", true);
+    expect(marked?.content).toBe("seu cadastro: ARG-PRIVADO-5");
+    expect(marked?.additional_kwargs?.[SENSITIVE_KWARG]).toBe(true);
+    expect(
+      (await run("th-s2", false))?.additional_kwargs?.[SENSITIVE_KWARG],
+    ).toBeUndefined();
+  });
+
+  // The same for the replacements a failed node leaves to the caller.
+  test("an unwritten replacement of a sensitive draft keeps the mark", async () => {
+    const original = markedSensitive(a("f2", "consultando ARG-PRIVADO-6"));
+    const cp = await seeded("th-s3", [h("h1", "oi"), original]);
+    const written = await writeUnwrittenReplacements({
+      checkpointer: cp,
+      graphThreadId: "th-s3",
+      drafts: [{ original, replacement: a("f2", "") }],
+    });
+    expect(written).toBe(1);
+    const last = (await read(cp, "th-s3")).at(-1);
+    expect(last?.content).toBe("");
+    expect(last?.additional_kwargs?.[SENSITIVE_KWARG]).toBe(true);
+  });
+
   test("nothing sent leaves an empty message in the draft's place", async () => {
     const produced = [h("h1", "oi"), a("f1", "RASCUNHO")];
     const cp = await seeded("th-b", produced);
@@ -825,5 +870,104 @@ describe("rememberWhatWasSent", () => {
       clearTurnInFlight("th-d");
     }
     expect(shape(await read(cp, "th-d"))).toEqual(["human:oi", "ai:RASCUNHO"]);
+  });
+});
+
+// A call the turn review vetoed never ran, and neither did a batch a held review refused: neither
+// is an act the customer is owed, while a sibling write of the same batch that ran still is.
+describe("a call the turn review kept from running", () => {
+  const vetoedBatch = (sibling: "ran" | "vetoed") => [
+    h("h1", "quero falar com alguém"),
+    new AIMessage({
+      id: "a1",
+      content: "",
+      tool_calls: [
+        { id: "c1", name: "handoff_to_human", args: {} },
+        { id: "c2", name: "set_labels", args: {} },
+      ],
+    }),
+    turnReviewVetoToolResult(
+      { id: "c1", name: "handoff_to_human" },
+      "[Sistema] Revisão do turno: não rodou",
+    ),
+    sibling === "ran"
+      ? new ToolMessage({
+          tool_call_id: "c2",
+          name: "set_labels",
+          content: "ok",
+        })
+      : turnReviewVetoToolResult(
+          { id: "c2", name: "set_labels" },
+          "[Sistema] Revisão do turno: não rodou",
+        ),
+    a("a2", "Qual é o número do seu pedido?"),
+  ];
+
+  test("a batch whose every call was vetoed did not act", () => {
+    const produced = vetoedBatch("vetoed");
+    expect([
+      turnActedBeforeItsReply(produced),
+      actedToolNames(produced),
+    ]).toEqual([false, []]);
+  });
+
+  test("a vetoed call drops out by id, and the sibling write that ran stays", () => {
+    const produced = vetoedBatch("ran");
+    expect([
+      turnActedBeforeItsReply(produced),
+      actedToolNames(produced),
+    ]).toEqual([true, ["set_labels"]]);
+  });
+
+  test("a batch a held review refused did not act", () => {
+    const produced = [
+      h("h1", "quero falar com alguém"),
+      calling("a1", "handoff_to_human"),
+      turnReviewHeldToolResult({ id: "a1-c", name: "handoff_to_human" }),
+      a("a2", ""),
+    ];
+    expect([
+      turnActedBeforeItsReply(produced),
+      actedToolNames(produced),
+    ]).toEqual([false, []]);
+  });
+
+  // A provider may emit a call with no id, and the refusal then carries `""`: it answers the call
+  // of the same batch with that name, and a sibling that has its own result still ran.
+  test("a vetoed call with no id did not act, and an id-less sibling that ran still did", () => {
+    const veto = turnReviewVetoToolResult(
+      { name: "handoff_to_human" },
+      "[Sistema] Revisão do turno: não rodou",
+    );
+    const alone = [
+      h("h1", "quero falar com alguém"),
+      new AIMessage({
+        id: "a1",
+        content: "",
+        tool_calls: [{ name: "handoff_to_human", args: {} }],
+      }),
+      veto,
+      a("a2", "Qual é o número do seu pedido?"),
+    ];
+    const beside = [
+      h("h1", "quero falar com alguém"),
+      new AIMessage({
+        id: "a1",
+        content: "",
+        tool_calls: [
+          { name: "handoff_to_human", args: {} },
+          { name: "set_labels", args: {} },
+        ],
+      }),
+      veto,
+      new ToolMessage({ tool_call_id: "", name: "set_labels", content: "ok" }),
+      a("a2", "Qual é o número do seu pedido?"),
+    ];
+    expect([
+      turnActedBeforeItsReply(alone),
+      actedToolNames(alone),
+      turnActedBeforeItsReply(beside),
+      actedToolNames(beside),
+    ]).toEqual([false, [], true, ["set_labels"]]);
   });
 });

@@ -182,6 +182,42 @@ describe("the turn's tool calls", () => {
     expect(calls[0]?.argsSize).toBe(JSON.stringify(wide).length);
   });
 
+  // The bug it catches: results paired by an id map, so two calls repeating an id both read the
+  // last result and a call with no id read none.
+  test("each call gets its own result, a repeated id or a missing one included", () => {
+    const calls = turnToolCalls(
+      [
+        new HumanMessage("MSG"),
+        new AIMessage({
+          content: "",
+          tool_calls: [
+            { id: "dup", name: "agendar", args: {} },
+            { id: "dup", name: "agendar", args: {} },
+            { name: "sem_id", args: {} },
+          ],
+        }),
+        new ToolMessage({ tool_call_id: "dup", content: "PRIMEIRO" }),
+        new ToolMessage({
+          tool_call_id: "dup",
+          content: "SEGUNDO",
+          status: "error",
+        }),
+        new ToolMessage({
+          tool_call_id: "",
+          name: "sem_id",
+          content: "TERCEIRO",
+        }),
+        new AIMessage("FIM"),
+      ],
+      true,
+    );
+    expect(calls.map((c) => [c.result, c.isError])).toEqual([
+      ["PRIMEIRO", false],
+      ["SEGUNDO", true],
+      ["TERCEIRO", false],
+    ]);
+  });
+
   // The bug it catches: "send tool values" off still leaking an argument or a result.
   test("with values off, names and sizes go and nothing else", () => {
     const calls = turnToolCalls(messages(), false);
@@ -274,7 +310,10 @@ describe("what the check decides", () => {
     c: GuardrailsConfig,
     secret: string | null,
     answer?: (b: Record<string, unknown>) => unknown,
-    extra: { secretMissing?: boolean; logValues?: boolean } = {},
+    extra: {
+      secretMissing?: boolean;
+      logValues?: boolean | (() => boolean);
+    } = {},
   ) => {
     const reports: GuardrailReport[] = [];
     const check = buildExternalCheck({
@@ -386,6 +425,15 @@ describe("what the check decides", () => {
       expect(JSON.stringify(details[0])).not.toContain("Maria");
       expect(details[0]?.reasonChars).toBe("Maria, 11 99999-0000".length);
       expect(details[1]?.endpointReason).toBe("Maria, 11 99999-0000");
+      // A turn that read a sensitive tool's result says so when the line is written.
+      await run(cfg(), null, block, { logValues: () => false });
+      const late = (
+        emit.mock.calls[2]?.[1] as
+          | { detail?: Record<string, unknown> }
+          | undefined
+      )?.detail;
+      expect(late).toBeDefined();
+      expect(JSON.stringify(late)).not.toContain("Maria");
     } finally {
       emit.mockRestore();
     }

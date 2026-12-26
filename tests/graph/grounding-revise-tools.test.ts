@@ -97,6 +97,7 @@ const setLabels = tool(
 );
 
 const NOTE = "[Sistema] Revisão factual: NOTA-DE-TESTE";
+const REVISION = { instruction: NOTE, feedback: "" };
 
 async function run(
   model: BoundRecordingModel,
@@ -108,10 +109,12 @@ async function run(
     second?: (turn: BaseMessage[], reply: string, info: RevisionInfo) => void;
     revised?: string[];
     plan?: boolean;
+    feedback?: string;
   } = {},
 ) {
   ran.length = 0;
   let reviews = 0;
+  let heldBack = 0;
   const graph = buildAgentGraph({
     primary: { provider: "openai", model: "test-model" },
     model: model as unknown as BaseChatModel,
@@ -120,7 +123,10 @@ async function run(
     tools: [consultarPreco, abrirChamado, setLabels, enviarEmail],
     maxToolCalls: opts.turnMax,
     ...(opts.clientTools ? { clientToolNames: new Set(opts.clientTools) } : {}),
-    reviewReply: async () => (reviews++ === 0 ? NOTE : null),
+    reviewReply: async () =>
+      reviews++ === 0
+        ? { ...REVISION, feedback: opts.feedback ?? REVISION.feedback }
+        : null,
     revisionPlan:
       opts.plan === false
         ? undefined
@@ -132,13 +138,16 @@ async function run(
             },
           }),
     onReplyRevised: (t) => opts.revised?.push(t),
+    onJsonHeldBack: () => {
+      heldBack++;
+    },
     recoversReply: () => true,
   });
   const out = await graph.invoke(
     { messages: [new HumanMessage("Quanto custa o ingresso do Show X?")] },
     { configurable: { thread_id: `rt-${Math.random()}` } },
   );
-  return { messages: out.messages as BaseMessage[], reviews };
+  return { messages: out.messages as BaseMessage[], reviews, heldBack };
 }
 
 const text = (m: BaseMessage | undefined) =>
@@ -195,6 +204,21 @@ describe("a rewrite that may consult the sources", () => {
       (m) => (m as AIMessage).tool_calls?.[0]?.name === "consultar_preco",
     );
     expect(caller).toBeDefined();
+  });
+
+  // A rewrite that writes JSON beside its source call and then ends with nothing written: the draft
+  // is held there, reported, and leaves the thread, as on a single-round rewrite.
+  test("a rewrite's JSON draft beside its source call is held when it then ends empty", async () => {
+    const written = '{"preco": "187 créditos"}';
+    const model = new BoundRecordingModel([
+      { text: "O ingresso custa 120 créditos." },
+      { text: written, calls: [{ name: "consultar_preco" }] },
+      { text: "" },
+    ]);
+    const { messages, heldBack } = await run(model);
+    expect(ran).toEqual(["consultar_preco"]);
+    expect(heldBack).toBe(1);
+    expect(messages.some((m) => text(m) === written)).toBe(false);
   });
 
   test("a call to a tool outside the sources is refused and never runs", async () => {
@@ -303,6 +327,27 @@ describe("a rewrite that may consult the sources", () => {
         "`consultar_preco` (no máximo 3 chamadas)",
       );
     }
+  });
+
+  // The data goes where the rewrite first read it: before the call that round made, not after its
+  // result, so a provider that signs a thinking block over the prefix still finds the same prefix.
+  test("on the rewrite's second round the reviewer's data stays before the call the first round made", async () => {
+    const model = new BoundRecordingModel([
+      { text: "O ingresso custa 120 créditos." },
+      { text: "", calls: [{ name: "consultar_preco" }] },
+      { text: "O ingresso custa 187 créditos." },
+    ]);
+    await run(model, { feedback: "DADOS-DO-REVISOR" });
+    const [first, second] = model.seen.slice(1);
+    const data = (r: BaseMessage[] | undefined) =>
+      (r ?? []).findIndex((m) => text(m) === "DADOS-DO-REVISOR");
+    const call = (second ?? []).findIndex(
+      (m) => ((m as AIMessage).tool_calls?.length ?? 0) > 0,
+    );
+    expect(data(first)).toBeGreaterThan(0);
+    expect(call).toBeGreaterThan(0);
+    expect(data(second)).toBe(data(first));
+    expect(data(second)).toBeLessThan(call);
   });
 
   // The bug it catches: a rewrite handed its sources after the turn spent its tool budget, so the

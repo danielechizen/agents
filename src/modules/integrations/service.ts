@@ -6,7 +6,9 @@ import type {
 import { decryptJson, encryptJson } from "@/api/lib/crypto";
 import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
+import { CONTENT_RETENTION_DAYS_RANGE } from "@/lib/content-retention";
 import { AppError, NotFoundError } from "@/lib/errors";
+import { inRange } from "@/lib/number-range";
 import {
   asSuperAdminOn,
   runScopedOn,
@@ -20,6 +22,7 @@ import {
   undisclosedMoved,
 } from "@/modules/audit/projection";
 import { auditMutation, projectionMoved } from "@/modules/audit/service";
+import { armContentRetention } from "@/modules/flowlog/retention";
 import { readableVaultRef, requireVaultRef } from "@/modules/vault/service";
 import { isUsableHeaderName } from "@/modules/webhooks/inbound/auth";
 import {
@@ -160,6 +163,7 @@ export async function assertFetchBackTool(
     where: { id: parsed.toolId },
     select: {
       enabled: true,
+      method: true,
       urlTemplate: true,
       headers: true,
       query: true,
@@ -343,6 +347,18 @@ function assertInboundAuthAllowed(
   );
 }
 
+function assertContentRetention(days: number | null | undefined): void {
+  if (days == null || inRange(days, CONTENT_RETENTION_DAYS_RANGE)) return;
+  const { min, max } = CONTENT_RETENTION_DAYS_RANGE;
+  throw new AppError(
+    `contentRetentionDays must be a whole number from ${min} to ${max}, or null to keep the content`,
+    422,
+    "errors.contentRetentionDaysRange",
+    { min, max },
+    "contentRetentionDays",
+  );
+}
+
 // Every refusal a write makes about the body itself, in ONE reader: the service calls it before the
 // write and the MCP previews before answering, so a preview never approves what the apply refuses
 // (docs/mcp.md, dry-run coherence). `catalogType` is the effective one: the argument on create, the
@@ -352,6 +368,7 @@ export function assertIntegrationWritable(
   params: {
     config?: Record<string, unknown>;
     inboundAuthStrategy?: InboundAuthStrategy;
+    contentRetentionDays?: number | null;
   },
   // The row's config on update, so a number stored before the range check existed is not refused
   // when the same value is sent back.
@@ -359,6 +376,7 @@ export function assertIntegrationWritable(
   // The row's strategy on update, which the consult-back is checked against when the patch keeps it.
   storedStrategy?: InboundAuthStrategy,
 ): void {
+  assertContentRetention(params.contentRetentionDays);
   if (params.config) {
     assertUsableHeaderNames(params.config);
     assertSignatureConfig(catalogType, params.config);
@@ -388,6 +406,7 @@ export function assertIntegrationCreatable(
   params: {
     config?: Record<string, unknown>;
     inboundAuthStrategy?: InboundAuthStrategy;
+    contentRetentionDays?: number | null;
   },
 ): void {
   assertIntegrationWritable(catalogType, params);
@@ -411,6 +430,7 @@ function auditProjection(r: {
   credentialRef: string | null;
   inboundAuthStrategy: string;
   inboundSecretRef: string | null;
+  contentRetentionDays: number | null;
 }) {
   const cred = refForAudit(r.credentialRef);
   const inbound = refForAudit(r.inboundSecretRef);
@@ -423,6 +443,7 @@ function auditProjection(r: {
     inboundAuthStrategy: r.inboundAuthStrategy,
     inboundSecretRef: inbound.ref,
     inboundSecretRefOpaque: inbound.opaque,
+    contentRetentionDays: r.contentRetentionDays,
   };
 }
 
@@ -440,6 +461,7 @@ export interface CreateIntegrationParams {
   inboundAuthStrategy?: InboundAuthStrategy;
   inboundSecretRef?: string | null;
   enabled?: boolean;
+  contentRetentionDays?: number | null;
 }
 
 // Returns the plaintext route token for inbound-capable integrations; outbound-only ones
@@ -480,6 +502,7 @@ export async function createIntegrationInstance(
             (entry.requiresInboundAuth ? entry.defaultInboundAuth : "NONE"))
           : "NONE",
         inboundSecretRef,
+        contentRetentionDays: params.contentRetentionDays ?? null,
         routeTokenHash: minted?.hash ?? null,
         routeToken: minted ? encryptJson(minted.token) : null,
       },
@@ -503,6 +526,7 @@ export async function createIntegrationInstance(
       ),
     );
   }
+  if (params.contentRetentionDays) await armContentRetention(tenantId, base);
   return { id: created.id, routeToken: minted?.token ?? null };
 }
 
@@ -521,6 +545,8 @@ export interface IntegrationInstanceDto {
   credentialRef: string | null;
   inboundAuthStrategy: InboundAuthStrategy;
   inboundSecretRef: string | null;
+  // For how many days the content of what it received is kept; null keeps it for good.
+  contentRetentionDays: number | null;
   // NOTE: The inbound webhook token, decrypted. Populated ONLY by getIntegrationInstance (the
   // editor needs it to show the URL); the list leaves it null so N tokens are not sprayed to a
   // screen that shows none of them. `routeTokenStatus` says WHY it is null when it is — see
@@ -540,6 +566,7 @@ const INSTANCE_SELECT = {
   credentialRef: true,
   inboundAuthStrategy: true,
   inboundSecretRef: true,
+  contentRetentionDays: true,
   createdAt: true,
   updatedAt: true,
 } as const;
@@ -575,6 +602,7 @@ function toInstanceDto(r: {
   credentialRef: string | null;
   inboundAuthStrategy: InboundAuthStrategy;
   inboundSecretRef: string | null;
+  contentRetentionDays: number | null;
   routeToken?: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -591,6 +619,7 @@ function toInstanceDto(r: {
     credentialRef: readableVaultRef(r.credentialRef),
     inboundAuthStrategy: r.inboundAuthStrategy,
     inboundSecretRef: readableVaultRef(r.inboundSecretRef),
+    contentRetentionDays: r.contentRetentionDays,
     ...(() => {
       const { token, status } = readRouteToken(r.routeToken);
       return { routeToken: token, routeTokenStatus: status };
@@ -642,6 +671,7 @@ export interface UpdateIntegrationParams {
   credentialRef?: string | null;
   inboundAuthStrategy?: InboundAuthStrategy;
   inboundSecretRef?: string | null;
+  contentRetentionDays?: number | null;
 }
 
 export async function updateIntegrationInstance(
@@ -651,7 +681,7 @@ export async function updateIntegrationInstance(
   base: PrismaClient = basePrisma,
 ): Promise<IntegrationInstanceDto> {
   if (params.config) assertUsableHeaderNames(params.config);
-  return runScopedOn(base, ctx, async (db) => {
+  const saved = await runScopedOn(base, ctx, async (db) => {
     // LOCKED before the snapshot the trail compares against: at READ COMMITTED two concurrent
     // PATCHes both read state A, the first commits B, and the second's `update` blocks, wakes and
     // writes C — filing a row that says A became C and attributing B's change to whoever wrote C.
@@ -692,6 +722,9 @@ export async function updateIntegrationInstance(
           ? { inboundAuthStrategy: params.inboundAuthStrategy }
           : {}),
         ...(params.inboundSecretRef !== undefined ? { inboundSecretRef } : {}),
+        ...(params.contentRetentionDays !== undefined
+          ? { contentRetentionDays: params.contentRetentionDays }
+          : {}),
       },
     });
     const row = await db.integrationInstance.findUniqueOrThrow({
@@ -711,6 +744,9 @@ export async function updateIntegrationInstance(
     }
     return toInstanceDto(row);
   });
+  if (params.contentRetentionDays && ctx.tenantId !== null)
+    await armContentRetention(ctx.tenantId, base);
+  return saved;
 }
 
 // Mints a NEW inbound route token, invalidating the old URL the instant it commits. Two

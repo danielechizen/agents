@@ -1,21 +1,42 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { PrismaClient } from "@/../generated/prisma/client";
+import type { Prisma, PrismaClient } from "@/../generated/prisma/client";
 import basePrisma from "@/api/lib/prisma";
+import { CONTENT_RETENTION_DAYS_RANGE } from "@/lib/content-retention";
 import { AppError, NotFoundError } from "@/lib/errors";
 import { parseInput } from "@/lib/parse-input";
 import { assertSafeOutboundUrl } from "@/lib/ssrf";
-import { runScopedOn, type TenantContext } from "@/lib/tenancy";
-import { redactEndpoint } from "@/modules/audit/projection";
+import { runScopedOn, type ScopedDb, type TenantContext } from "@/lib/tenancy";
+import {
+  markUndisclosed,
+  redactEndpoint,
+  undisclosedMoved,
+} from "@/modules/audit/projection";
 import { auditMutation, projectionMoved } from "@/modules/audit/service";
+import { armContentRetention } from "@/modules/flowlog/retention";
 import {
   readableVaultRef,
   requireVaultRef,
+  requireVaultRefFor,
   type SigningState,
   signingStateFor,
   vaultRefStates,
 } from "@/modules/vault/service";
 import { isSubscribableEvent } from "./events";
+import {
+  assertWebhookHeaders,
+  type StoredWebhookHeader,
+  type WebhookHeaderDto,
+  type WebhookHeaderInput,
+  webhookHeadersForRead,
+  webhookHeadersInput,
+} from "./headers";
 import { syncTenantHeartbeat } from "./heartbeat";
+import {
+  WEBHOOK_ATTEMPTS_RANGE,
+  WEBHOOK_RETRY_WINDOW_MINUTES_RANGE,
+} from "./limits";
+import { pausedUntilNow, resumeSubscription } from "./pause";
 
 // CRUD for WebhookSubscription (the OUTBOUND fan-out targets). Transport-agnostic, ctx-based
 // (mirrors the vault service): the controller is a thin projection. TENANT_ADMIN-gated at the
@@ -36,7 +57,18 @@ export interface WebhookSubscriptionDto {
   hasSecret: boolean;
   // Event names and family wildcards (`document.*`), as written.
   events: string[];
+  // Extra request headers; a secret one shows its name and vault reference, never a value.
+  headers: WebhookHeaderDto[];
   enabled: boolean;
+  // A failed delivery is retried until it has had this many attempts or this long since the first one,
+  // whichever comes first.
+  maxAttempts: number;
+  retryWindowMinutes: number;
+  // Until when nothing is sent, because the receiver refused the credential several times in a row;
+  // null when it is not paused.
+  pausedUntil: Date | null;
+  // For how many days the payload of a finished delivery is kept; null keeps it for good.
+  contentRetentionDays: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -46,7 +78,12 @@ const SELECT = {
   url: true,
   secretRef: true,
   events: true,
+  headers: true,
   enabled: true,
+  maxAttempts: true,
+  retryWindowMinutes: true,
+  pausedUntil: true,
+  contentRetentionDays: true,
   createdAt: true,
   updatedAt: true,
 } as const;
@@ -56,7 +93,12 @@ function toDto(row: {
   url: string;
   secretRef: string | null;
   events: string[];
+  headers: unknown;
   enabled: boolean;
+  maxAttempts: number;
+  retryWindowMinutes: number;
+  pausedUntil: Date | null;
+  contentRetentionDays: number | null;
   createdAt: Date;
   updatedAt: Date;
 }): WebhookSubscriptionDto {
@@ -68,7 +110,12 @@ function toDto(row: {
     secretRef: readableVaultRef(row.secretRef),
     hasSecret: row.secretRef !== null,
     events: row.events,
+    headers: webhookHeadersForRead(row.headers),
     enabled: row.enabled,
+    maxAttempts: row.maxAttempts,
+    retryWindowMinutes: row.retryWindowMinutes,
+    pausedUntil: pausedUntilNow(row.pausedUntil),
+    contentRetentionDays: row.contentRetentionDays,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -79,14 +126,49 @@ function toDto(row: {
 // destinations put the credential in the path (see `redactEndpoint`); `target` still names the row.
 // `secretRef` is recorded in the DTO's redacted form, since a signing-secret change is exactly what a
 // trail must attribute; `secretRefOpaque` keeps clearing an unshowable ref visible as a change.
+// `headers` shows names and vault references only: a literal value is in `UNDISCLOSED`, since an
+// operator can type a key into a header not marked secret.
 function auditProjection(dto: WebhookSubscriptionDto) {
   return {
     urlMasked: redactEndpoint(dto.url),
     events: dto.events,
     enabled: dto.enabled,
+    maxAttempts: dto.maxAttempts,
+    retryWindowMinutes: dto.retryWindowMinutes,
+    contentRetentionDays: dto.contentRetentionDays,
     secretRef: dto.secretRef,
     secretRefOpaque: dto.hasSecret && dto.secretRef === null,
+    headers: dto.headers.map((h) => ({ name: h.name, secretRef: h.secretRef })),
   };
+}
+
+// Compared, never carried (`@/modules/audit/projection`).
+const UNDISCLOSED = ["headers"] as const;
+
+// The list as stored: each secret canonicalized to `vault:<id>` against this tenant's vault, inside
+// the write's transaction, and held to what a header can carry (`injectable`). The refusal names
+// the entry's position, which is what a form places it by.
+async function storableHeaders(
+  db: ScopedDb,
+  headers: readonly WebhookHeaderInput[],
+): Promise<StoredWebhookHeader[]> {
+  const out: StoredWebhookHeader[] = [];
+  for (const [i, h] of headers.entries()) {
+    if (typeof h.secretRef === "string" && h.secretRef !== "") {
+      out.push({
+        name: h.name,
+        secretRef: await requireVaultRefFor(
+          db,
+          h.secretRef,
+          `headers.${i}.secretRef`,
+          "injectable",
+        ),
+      });
+    } else {
+      out.push({ name: h.name, value: h.value ?? "" });
+    }
+  }
+  return out;
 }
 
 function assertKnownEvents(events: string[]): string[] {
@@ -148,12 +230,35 @@ export async function listWebhookSubscriptions(
   });
 }
 
+const deliverySettings = {
+  maxAttempts: z
+    .number()
+    .int()
+    .min(WEBHOOK_ATTEMPTS_RANGE.min)
+    .max(WEBHOOK_ATTEMPTS_RANGE.max)
+    .optional(),
+  retryWindowMinutes: z
+    .number()
+    .int()
+    .min(WEBHOOK_RETRY_WINDOW_MINUTES_RANGE.min)
+    .max(WEBHOOK_RETRY_WINDOW_MINUTES_RANGE.max)
+    .optional(),
+  contentRetentionDays: z
+    .number()
+    .int()
+    .min(CONTENT_RETENTION_DAYS_RANGE.min)
+    .max(CONTENT_RETENTION_DAYS_RANGE.max)
+    .nullish(),
+};
+
 export const webhookSubscriptionCreateSchema = z
   .object({
     url: z.string().min(1).max(2048),
     events: z.array(z.string()).min(1),
     secretRef: z.string().min(1).max(128).nullish(),
+    headers: webhookHeadersInput.optional(),
     enabled: z.boolean().optional(),
+    ...deliverySettings,
   })
   .strict();
 
@@ -169,6 +274,7 @@ export async function assertWebhookSubscriptionCreatable(
 ): Promise<{ parsed: WebhookSubscriptionCreate; events: string[] }> {
   const parsed = parseInput(webhookSubscriptionCreateSchema, input);
   const events = assertKnownEvents(parsed.events);
+  if (parsed.headers) assertWebhookHeaders(parsed.headers);
   await assertUrlSafe(parsed.url);
   return { parsed, events };
 }
@@ -185,13 +291,20 @@ export async function createWebhookSubscription(
     const secretRef = parsed.secretRef
       ? await requireVaultRef(db, parsed.secretRef, "secretRef")
       : null;
+    const headers = parsed.headers
+      ? await storableHeaders(db, parsed.headers)
+      : [];
     const created = await db.webhookSubscription.create({
       data: {
         tenantId,
         url: parsed.url,
         events,
         secretRef,
+        headers: headers as unknown as Prisma.InputJsonValue,
         enabled: parsed.enabled ?? true,
+        maxAttempts: parsed.maxAttempts,
+        retryWindowMinutes: parsed.retryWindowMinutes,
+        contentRetentionDays: parsed.contentRetentionDays,
       },
       select: SELECT,
     });
@@ -204,6 +317,7 @@ export async function createWebhookSubscription(
   });
   // Reconcile the per-tenant heartbeat emitter against the new subscription state.
   await syncTenantHeartbeat(tenantId, base);
+  if (parsed.contentRetentionDays) await armContentRetention(tenantId, base);
   return toDto(row);
 }
 
@@ -212,7 +326,10 @@ export const webhookSubscriptionUpdateSchema = z
     url: z.string().min(1).max(2048).optional(),
     events: z.array(z.string()).min(1).optional(),
     secretRef: z.string().min(1).max(128).nullish(),
+    // The whole list: what is sent replaces what is stored, and [] clears it.
+    headers: webhookHeadersInput.optional(),
     enabled: z.boolean().optional(),
+    ...deliverySettings,
   })
   .strict();
 
@@ -226,6 +343,7 @@ export async function assertWebhookSubscriptionUpdatable(
   patch: WebhookSubscriptionUpdate,
 ): Promise<{ parsed: WebhookSubscriptionUpdate; events?: string[] }> {
   const parsed = parseInput(webhookSubscriptionUpdateSchema, patch);
+  if (parsed.headers !== undefined) assertWebhookHeaders(parsed.headers);
   if (parsed.url !== undefined) await assertUrlSafe(parsed.url);
   return {
     parsed,
@@ -249,6 +367,13 @@ export async function updateWebhookSubscription(
   // secretRef: undefined = leave; null = clear; string = set.
   if (parsed.secretRef !== undefined) data.secretRef = parsed.secretRef;
   if (parsed.enabled !== undefined) data.enabled = parsed.enabled;
+  if (parsed.maxAttempts !== undefined) data.maxAttempts = parsed.maxAttempts;
+  if (parsed.retryWindowMinutes !== undefined)
+    data.retryWindowMinutes = parsed.retryWindowMinutes;
+  if (parsed.contentRetentionDays !== undefined)
+    data.contentRetentionDays = parsed.contentRetentionDays;
+  const headersInput = parsed.headers;
+  if (headersInput !== undefined) data.headers = headersInput;
   if (Object.keys(data).length === 0) {
     throw new AppError(
       "no updatable fields provided",
@@ -261,6 +386,9 @@ export async function updateWebhookSubscription(
     // Canonicalized inside the tx, so the entry cannot be deleted between the check and the write.
     if (typeof data.secretRef === "string") {
       data.secretRef = await requireVaultRef(db, data.secretRef, "secretRef");
+    }
+    if (headersInput !== undefined) {
+      data.headers = await storableHeaders(db, headersInput);
     }
     // NOTE: LOCKED, then read, inside the write's transaction: at READ COMMITTED two concurrent
     // PATCHes would both read A, and the second would file "A became C", misattributing B. Same
@@ -279,6 +407,14 @@ export async function updateWebhookSubscription(
         "webhook subscription not found",
         "errors.webhookSubscriptionNotFound",
       );
+    // What the receiver refused is no longer what is sent, so a pause for it ends here.
+    if (
+      (data.url !== undefined && data.url !== current.url) ||
+      (data.secretRef !== undefined && data.secretRef !== current.secretRef) ||
+      (data.headers !== undefined &&
+        !isDeepStrictEqual(data.headers, current.headers))
+    )
+      await resumeSubscription(db, id);
     const updated = await db.webhookSubscription.findFirst({
       where: { id },
       select: SELECT,
@@ -292,14 +428,15 @@ export async function updateWebhookSubscription(
       // changed to.
       const hidden =
         current.url !== updated.url && before.urlMasked === shown.urlMasked;
+      const undisclosed = undisclosedMoved(current, updated, UNDISCLOSED);
       const after = hidden ? { ...shown, urlReplaced: true } : shown;
       // The trail records changes: a caller is free to PATCH a field to the value it already holds.
-      if (hidden || projectionMoved(before, after)) {
+      if (hidden || undisclosed || projectionMoved(before, after)) {
         await auditMutation(db, ctx, {
           action: "webhook.update",
           target: `webhook:${id}`,
-          before,
-          after,
+          before: undisclosed ? markUndisclosed(before) : before,
+          after: undisclosed ? markUndisclosed(after) : after,
         });
       }
     }
@@ -311,8 +448,43 @@ export async function updateWebhookSubscription(
       "errors.webhookSubscriptionNotFound",
     );
   // An update may add/remove `heartbeat` or flip `enabled` — reconcile the per-tenant emitter.
-  if (ctx.tenantId !== null) await syncTenantHeartbeat(ctx.tenantId, base);
+  if (ctx.tenantId !== null) {
+    await syncTenantHeartbeat(ctx.tenantId, base);
+    if (parsed.contentRetentionDays)
+      await armContentRetention(ctx.tenantId, base);
+  }
   return toDto(row);
+}
+
+// Ends a pause by hand: what is waiting goes out on the next tick. Harmless on a subscription that is
+// not paused, which starts its count of refusals over.
+export async function resumeWebhookSubscription(
+  ctx: TenantContext,
+  id: bigint,
+  base: PrismaClient = basePrisma,
+): Promise<WebhookSubscriptionDto> {
+  return await runScopedOn(base, ctx, async (db) => {
+    await db.$queryRaw`SELECT 1 FROM "webhook_subscriptions" WHERE "id" = ${id} FOR UPDATE`;
+    const current = await db.webhookSubscription.findFirst({
+      where: { id },
+      select: SELECT,
+    });
+    if (!current)
+      throw new NotFoundError(
+        "webhook subscription not found",
+        "errors.webhookSubscriptionNotFound",
+      );
+    await resumeSubscription(db, id);
+    const before = pausedUntilNow(current.pausedUntil);
+    if (before)
+      await auditMutation(db, ctx, {
+        action: "webhook.resume",
+        target: `webhook:${id}`,
+        before: { pausedUntil: before.toISOString() },
+        after: { pausedUntil: null },
+      });
+    return toDto({ ...current, pausedUntil: null });
+  });
 }
 
 export async function deleteWebhookSubscription(

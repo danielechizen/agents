@@ -300,6 +300,23 @@ const CAPS: {
       return embeddingInput(s, "chunk");
     },
   },
+  {
+    // A message of the conversation the factual-grounding reviewer reads, cut to its escaped budget.
+    name: "grounding: groundingConversation message",
+    cap: 8_000,
+    run: async (s) => {
+      const { groundingConversation } = await import(
+        "@/modules/guardrails/grounding"
+      );
+      const { AIMessage, HumanMessage } = await import(
+        "@langchain/core/messages"
+      );
+      return (
+        groundingConversation([new HumanMessage(s), new AIMessage("ok")], 4)[0]
+          ?.text ?? ""
+      );
+    },
+  },
 ];
 
 describe("no text cap ever cuts an astral character in half", () => {
@@ -344,6 +361,17 @@ describe("no tail cap ever starts on half a character", () => {
     }
     expect(offenders).toEqual([]);
   });
+
+  test("grounding: the memory head the reviewer reads, its newest part", async () => {
+    const { groundingMemory } = await import("@/modules/guardrails/grounding");
+    const { memoryHeadMessage } = await import("@/graph/markers");
+    const offenders: number[] = [];
+    for (let pad = 3_997; pad <= 4_003; pad++) {
+      const out = groundingMemory([memoryHeadMessage(`a😀${"x".repeat(pad)}`)]);
+      if (loneSurrogates(out ?? "") > 0) offenders.push(pad);
+    }
+    expect(offenders).toEqual([]);
+  });
 });
 
 // Why a remaining bare `.slice(…)` in `src/` is not a text cap:
@@ -372,6 +400,8 @@ const BARE_SLICES: Record<
 > = {
   "src/api/features/auth/auth.service.ts": [1, "ascii"],
   "src/api/lib/auth.ts": [1, "ascii"],
+  // Drops a path's trailing slash: the cut is the one character the code just checked.
+  "src/api/lib/openapi-document.ts": [1, "index"],
   "src/api/middlewares/rateLimit.ts": [1, "index"],
   "src/api/v1/document-approvals.controller.ts": [2, "array"],
   "src/client/components/Modal.tsx": [1, "array"],
@@ -415,26 +445,35 @@ const BARE_SLICES: Record<
   "src/client/pages/resources/OccurrenceRounds.tsx": [2, "array"],
   // A field's key from its name, cut after the name was reduced to [a-z0-9_].
   "src/client/pages/resources/occurrenceWords.ts": [1, "ascii"],
-  // The history without its last message, when that message is a stalled repeat the dangling-call
-  // repair leaves to the stall's own removal. An array of messages, never a string.
-  "src/graph/graph.ts": [1, "array"],
+  // Two, both arrays of messages, never a string: the history without its last message, when that
+  // message is a stalled repeat the dangling-call repair leaves to the stall's own removal, and a
+  // redo request's history split where the reviewer's data goes.
+  "src/graph/graph.ts": [2, "array"],
   // Two. An export batch over the body limit is halved: a slice of an ARRAY of spans. And the low
   // hex digits of a trace id read for the sampling decision: hex, so no cut lands inside a pair.
   "src/graph/langfuse-otel.ts": [2, "array + ascii"],
+  // Drops a tag's trailing whitespace-control dash: the one character the code just checked.
+  "src/graph/prompt-conditions.ts": [1, "index"],
   // The idempotency key's tail is a hex digest.
   "src/graph/tools/documents.ts": [1, "ascii"],
+  // Two, in the credential scrub: the closing quote dropped from a `JSON.stringify` output, and an
+  // unterminated string token cut at the index of the ASCII backslash that opens a split escape.
+  "src/graph/tools/http.ts": [2, "index"],
   // A server slug and MCP tool names, sanitized to ASCII before they are cut.
   "src/graph/tools/mcp-names.ts": [3, "ascii"],
   "src/graph/tools/mcp.ts": [3, "ascii"],
-  // Eight: the fifth is the ceiling on what the model is SHOWN of a scope's labels, applied to the
-  // write report, and the sixth is the same ceiling over the GUARDED list. The last two bound what a
-  // refused attribute write names back: the agent's writable attributes and a list's options. All of
-  // them cut arrays, so no cut can land inside an entry.
-  "src/graph/tools/native.ts": [8, "array"],
+  // Ten: the fifth is the ceiling on what the model is SHOWN of a scope's labels, applied to the
+  // write report, and the sixth is the same ceiling over the GUARDED list. The seventh and eighth
+  // bound what a refused attribute write names back: the agent's writable attributes and a list's
+  // options. Two more cap the agent_choice handoff offer, agents and teams, to what the
+  // description shows. All of them cut arrays, so no cut can land inside an entry.
+  "src/graph/tools/native.ts": [10, "array"],
   // The same ceiling at its source, over the same array of titles (graph/tools/label-view.ts).
   "src/graph/tools/label-view.ts": [1, "array"],
   "src/graph/tools/toolName.ts": [1, "ascii"],
   "src/graph/trace.ts": [4, "array + index"],
+  // The last four of a phone number, on a string already reduced to its digits.
+  "src/lib/phone-mask.ts": [1, "ascii"],
   // The queue of statement timeouts waiting to be stored, capped at a count of events.
   "src/lib/pool-stats.ts": [1, "array"],
   // Two. The array bound of the size-capped walk, and the whole 4-character groups of a glued JWT
@@ -443,6 +482,8 @@ const BARE_SLICES: Record<
   "src/lib/session-zone.ts": [2, "index"],
   "src/lib/ssrf.ts": [1, "index"],
   "src/lib/text.ts": [3, "the-cut"],
+  // `clipData` and `clipDataEnd`, the cuts to an escaped budget, which keep a surrogate pair whole.
+  "src/modules/guardrails/data-escape.ts": [2, "the-cut"],
   "src/modules/agents/credential-paths.ts": [2, "array"],
   "src/modules/agents/text-caps.ts": [3, "array"],
   // Four, none bounding prose. `countNotStoredAsWritten` cuts the bundled entries a schedule cap lets
@@ -491,6 +532,14 @@ const BARE_SLICES: Record<
   "src/modules/cross-inbox-case/carry-attachments.ts": [2, "array"],
   // The operator's case labels capped as an ARRAY of labels, never a string.
   "src/modules/cross-inbox-case/settings.ts": [1, "array"],
+  // A quoted value, cut over an ARRAY of its code points.
+  "src/modules/data-tables/columns.ts": [1, "array"],
+  // The first problems a refused import answers with.
+  "src/modules/data-tables/csv-transfer.ts": [1, "array"],
+  // The slug, after the name was reduced to [a-z0-9_].
+  "src/modules/data-tables/slug.ts": [2, "ascii"],
+  // How many example values a refusal quotes: an array bound.
+  "src/modules/data-tables/structure.ts": [1, "array"],
   "src/modules/debounce/handler.ts": [2, "array"],
   // The approval page's last messages: an array bound.
   "src/modules/documents/approval-context.ts": [1, "array"],
@@ -545,14 +594,18 @@ const BARE_SLICES: Record<
   // A stored skip line cut at its ": " (a position found in it), and the page of rounds off the row
   // ARRAY read one past the limit.
   "src/modules/occurrences/runs.ts": [2, "index + array"],
+  // The thread's prefix the rewrite consumes, an ARRAY of messages.
+  "src/modules/memory/compact.ts": [1, "array"],
   "src/modules/memory/cut.ts": [2, "index + array"],
-  // Two: the notes window and the label-change window. Both slice an ARRAY of rows, so neither can
-  // land inside a surrogate pair.
-  "src/modules/observe/job.ts": [2, "array"],
+  // Three: the notes window, the label-change window and the note ids a note turn keeps. All slice
+  // an ARRAY, so none can land inside a surrogate pair.
+  "src/modules/observe/job.ts": [3, "array"],
   // The conversations kept for the block: an array of conversation refs.
   "src/modules/other-inboxes/context.ts": [1, "array"],
   "src/modules/other-inboxes/read.ts": [1, "array"],
   "src/modules/playground/service.ts": [1, "array"],
+  // The data fields a send record and a tap record list: `Object.entries(data).slice(0, DATA_FIELDS_MAX)`.
+  "src/modules/proactive-messages/record.ts": [2, "array"],
   // The page of a document list: `rows.slice(0, take)` keeps the first `take` rows.
   "src/modules/rag/documents.ts": [1, "array"],
   // The balloon's own LINES, cut from the array `split("\n")` returned, to ask whether the run at

@@ -815,7 +815,13 @@ describe.skipIf(!dbUp)("a human reply ends the agent's attendance", () => {
   // goes out with an empty token. Nothing is written, and the delivery still completes.
   test("an inbox whose agent has no bot on this instance takes nothing over", async () => {
     const conv = 8480;
-    await deliver(conv, { ...customerSays("oi") }, ORPHAN_INBOX_ID);
+    // Mirrored by a conversation event: a customer's message would send it to the team, since an agent
+    // with no bot answers nothing (chatwoot-held-on-delivery.test.ts).
+    await deliverConversationEvent(
+      conv,
+      "conversation_updated",
+      conversation(conv, ORPHAN_INBOX_ID, OUR_BOT),
+    );
     await deliver(conv, { ...deviceReply("já te respondo") }, ORPHAN_INBOX_ID);
     expect(toggles(conv).length).toBe(0);
     expect(liveStatus.get(conv) ?? "pending").toBe("pending");
@@ -1201,6 +1207,54 @@ describe.skipIf(!dbUp)("a human reply ends the agent's attendance", () => {
     expect(toggles(conv).length).toBe(0);
     expect(liveStatus.get(conv) ?? "pending").toBe("pending");
     expect((await takeoverRows(conv)).length).toBe(0);
+    await suDb.agent.update({
+      where: { id: agentDbId },
+      data: { settings: { debounce: { enabled: false } } },
+    });
+  });
+
+  // With the takeover off the conversation stays the bot's, and the person's reply is our side
+  // speaking: the follow-up's silence starts again from it. Our own reply and a private note do not
+  // move it (the bot's reply has its own mark, and a note never reaches the customer).
+  test("a person's public reply moves the follow-up silence, with the takeover off too", async () => {
+    await suDb.agent.update({
+      where: { id: agentDbId },
+      data: {
+        settings: {
+          debounce: { enabled: false },
+          takeover: { onHumanReply: false },
+        },
+      },
+    });
+    const silenceOf = async (conv: number) =>
+      (
+        await suDb.conversation.findFirstOrThrow({
+          where: { tenantId, chatwootConversationId: conv },
+          select: { silenceResetAt: true },
+        })
+      ).silenceResetAt;
+    const at = Math.floor(Date.now() / 1000) - 60;
+    const conv = 8431;
+    await deliver(conv, { ...customerSays("oi") });
+    await deliver(conv, {
+      content: "posso ajudar?",
+      message_type: "outgoing",
+      created_at: at - 30,
+      sender: { id: OUR_BOT, name: "Atendente", type: "agent_bot" },
+    });
+    await deliver(conv, {
+      ...composerReply("nota"),
+      private: true,
+      created_at: at - 20,
+    });
+    expect(await silenceOf(conv)).toBeNull();
+    await deliver(conv, { ...composerReply("aqui é a Ana"), created_at: at });
+    expect((await silenceOf(conv))?.getTime()).toBe(at * 1000);
+    expect(liveStatus.get(conv) ?? "pending").toBe("pending");
+    const phone = 8432;
+    await deliver(phone, { ...customerSays("oi") });
+    await deliver(phone, { ...deviceReply("já te ligo"), created_at: at });
+    expect((await silenceOf(phone))?.getTime()).toBe(at * 1000);
     await suDb.agent.update({
       where: { id: agentDbId },
       data: { settings: { debounce: { enabled: false } } },

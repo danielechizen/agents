@@ -10,6 +10,11 @@ import { i18nController } from "@/api/features/i18n/i18n.controller";
 import { passkeysController } from "@/api/features/passkeys/passkeys.controller";
 import { realtimeController } from "@/api/features/realtime/realtime.controller";
 import { updatesController } from "@/api/features/updates/updates.controller";
+import { MCP_SECURITY_SCHEME, servedSpecResponse } from "@/api/lib/openapi";
+import {
+  normalizeOpenApiDocument,
+  type OpenApiDoc,
+} from "@/api/lib/openapi-document";
 import { agentsController } from "@/api/v1/agents.controller";
 import { alertChannelsController } from "@/api/v1/alert-channels.controller";
 import { apiKeysController } from "@/api/v1/api-keys.controller";
@@ -19,6 +24,7 @@ import { chatwootController } from "@/api/v1/chatwoot.controller";
 import { chatwootAdminController } from "@/api/v1/chatwoot-admin.controller";
 import { codeToolsController } from "@/api/v1/code-tools.controller";
 import { dashboardController } from "@/api/v1/dashboard.controller";
+import { dataTablesController } from "@/api/v1/data-tables.controller";
 import { documentApprovalsController } from "@/api/v1/document-approvals.controller";
 import { documentTemplatesController } from "@/api/v1/document-templates.controller";
 import { documentsController } from "@/api/v1/documents.controller";
@@ -43,6 +49,7 @@ import {
   oauthMcpVaultController,
 } from "@/api/v1/oauth-mcp.controller";
 import { occurrencesController } from "@/api/v1/occurrences.controller";
+import { proactiveMessagesController } from "@/api/v1/proactive-messages.controller";
 import { tenantSettingsController } from "@/api/v1/tenant-settings.controller";
 import { toolsController } from "@/api/v1/tools.controller";
 import { v1Controller } from "@/api/v1/v1.controller";
@@ -60,69 +67,21 @@ import config from "@/config";
 // Elysia's own pattern instead, so a docs plugin never decides who can log in.
 FormatRegistry.Set("email", (value) => fullFormats.email.test(value));
 
-// DEV docs (Scalar): x-tenant-id, the SUPER_ADMIN tenant selector, lives in no route schema, so it is
-// injected into every authenticated operation of the dev spec, prefilled with "1", to show in
-// "Try it". The default is not a grant: auth still decides whether the header is honored.
-// `required: true` is DISPLAY-ONLY (Scalar sends required params by default and skips optional
-// ones); it never reaches a route's runtime validation schema.
-const TENANT_HEADER_PARAM = {
-  name: "x-tenant-id",
-  in: "header",
-  required: true,
-  description:
-    "SUPER_ADMIN tenant selector (tenant id as a string). Picks the target tenant for this request; ignored for non-super-admin principals, who are pinned to their own tenant. Not truly required — prefilled and marked required here only so Scalar sends it by default.",
-  schema: { type: "string", default: "1" },
-  example: "1",
-} as const;
-
-const OPENAPI_METHODS = new Set([
-  "get",
-  "post",
-  "put",
-  "patch",
-  "delete",
-  "options",
-  "head",
-  "trace",
-]);
-
-type SpecOperation = {
-  security?: unknown[];
-  parameters?: Array<{ name?: string; in?: string }>;
-};
-
-// Add TENANT_HEADER_PARAM to every authenticated operation of a generated OpenAPI document. Public
-// operations opt out of auth with `security: []` (the global default is the bearer/cookie pair), so
-// they are skipped. Idempotent: the openapi plugin caches the document by reference, so later
-// requests re-run this over an already-injected object; the name+in check makes those a no-op.
-function injectTenantHeaderParam(spec: unknown): void {
-  const paths = (
-    spec as { paths?: Record<string, Record<string, SpecOperation>> } | null
-  )?.paths;
-  if (!paths) return;
-  for (const item of Object.values(paths)) {
-    for (const [method, op] of Object.entries(item)) {
-      if (!OPENAPI_METHODS.has(method) || !op || typeof op !== "object") {
-        continue;
-      }
-      if (Array.isArray(op.security) && op.security.length === 0) continue;
-      op.parameters ??= [];
-      const already = op.parameters.some(
-        (p) => p?.name === "x-tenant-id" && p?.in === "header",
-      );
-      if (!already) op.parameters.push({ ...TENANT_HEADER_PARAM });
-    }
-  }
-}
-
 const api = new Elysia()
   // Off, the client channel answers like a missing route, ahead of auth and the body (see the gate).
-  // DEV-only: post-process the OpenAPI document served at /docs/json to prefill x-tenant-id (see
-  // injectTenantHeaderParam). Registered before the openapi plugin so this global hook also wraps the
+  // DEV-only: the OpenAPI document served at /docs/json goes through servedSpecResponse (the tenant
+  // header declared, a file body as multipart only), the header prefilled for Scalar unless the
+  // request is `bun openapi:generate` reading the published copy, and is published normalized, as
+  // openapi.json commits it. Any other response on that path, such as the rate limiter's 429, passes
+  // through untouched. Registered before the openapi plugin so this global hook also wraps the
   // plugin's own spec route; a no-op outside dev or off the spec path.
-  .onAfterHandle({ as: "global" }, ({ path, response }) => {
-    if (config.env === "production" || !path.endsWith("/docs/json")) return;
-    injectTenantHeaderParam(response);
+  .onAfterHandle({ as: "global" }, ({ path, response, request }) => {
+    // both spellings the plugin answers, `/docs/json` and `/docs/json/`
+    if (config.env === "production" || !/\/docs\/json\/?$/.test(path)) return;
+    const served = servedSpecResponse(response, request);
+    if (served === undefined) return;
+    // the published document, the same one openapi.json commits (src/api/lib/openapi-document.ts)
+    return normalizeOpenApiDocument(served as OpenApiDoc);
   })
   // API docs (Scalar), DEV ONLY (enabled:false in prod skips the routes + spec entirely). Mounted
   // on the API instance so the OpenAPI spec is generated ONLY from the API route schemas (enums,
@@ -165,9 +124,14 @@ const api = new Elysia()
             bearerToken: {
               type: "http",
               scheme: "bearer",
-              bearerFormat: "JWT",
               description:
-                "Bearer token for the API / MCP transport: an MCP OAuth access token, or an API key (`fazerai_…`) created at /api-keys — per-tenant, or fleet-scoped (SUPER_ADMIN; selects a tenant per request with `X-Tenant-Id`).",
+                "An API key (`fazerai_…`) created at /api-keys, per-tenant or fleet-scoped (SUPER_ADMIN). A fleet key selects the tenant per request with `x-tenant-id`. An MCP OAuth access token is refused here: it is read only by the MCP transport.",
+            },
+            [MCP_SECURITY_SCHEME]: {
+              type: "http",
+              scheme: "bearer",
+              description:
+                "Bearer token of the MCP transport: an API key, or an access token from the MCP OAuth flow (an optional client registration at `/v1/mcp/oauth/register`, the browser authorization at `/v1/mcp/oauth/authorize` with PKCE, then its code exchanged at `/v1/mcp/oauth/token`). `x-tenant-id` is not read: a fleet principal, a fleet key or a SUPER_ADMIN OAuth grant, names the tenant in a tool's `tenant` argument.",
             },
           },
         },
@@ -248,8 +212,10 @@ const api = new Elysia()
   .use(agentsController)
   .use(toolsController)
   .use(codeToolsController)
+  .use(dataTablesController)
   .use(mcpConnectionsController)
   .use(businessHoursController)
+  .use(proactiveMessagesController)
   .use(occurrencesController)
   .use(experimentsController)
   .use(vaultController)

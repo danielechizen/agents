@@ -138,6 +138,7 @@ export function isScoped(reader: Reader, scoping: Scoping): boolean {
 const FLOWLOG_READERS: Record<string, number> = {
   "tests/modules/alert-cause.test.ts": 2,
   "tests/modules/alert-rate.test.ts": 1,
+  "tests/modules/attendant-media-reading.test.ts": 1,
   // NOTE: The capacity lines one conversation produced, read by its conversation.
   "tests/modules/capacity-wait-db.test.ts": 1,
   // NOTE: The lines a message on the bot token wrote, read by its conversation.
@@ -153,15 +154,19 @@ const FLOWLOG_READERS: Record<string, number> = {
   "tests/graph/checkpoint-retention.test.ts": 3,
   // NOTE: The clip line a code tool's call wrote, read by the turn that made it.
   "tests/graph/code-tool-clip.test.ts": 1,
+  // NOTE: The `basis_refused` line a refused card move wrote, read by the turn that made it.
+  "tests/graph/declared-basis-flowlog.test.ts": 2,
   "tests/graph/duplicate-tool-name-visible.test.ts": 1,
+  // NOTE: The destination line a handoff off the closed list wrote, read by the turn that made it.
+  "tests/graph/handoff-destinations-wiring.test.ts": 1,
   "tests/graph/history-ceiling-turn.test.ts": 1,
   "tests/graph/ingest-job.test.ts": 1,
   "tests/graph/ingest.test.ts": 2,
   // NOTE: Type checks only: the function holding these reads is never called.
   "tests/utils/flowlog-order-type.test.ts": 4,
-  "tests/graph/label-allowed-wiring.test.ts": 2,
+  "tests/graph/label-allowed-wiring.test.ts": 3,
   // NOTE: A turn a gate stopped writes no closing line, which only a read can show.
-  "tests/graph/nudge.test.ts": 10,
+  "tests/graph/nudge.test.ts": 15,
   "tests/graph/nudge-waits-for-turn.test.ts": 2,
   // NOTE: A withdrawn turn closes on no line.
   "tests/graph/proactive-breaker.test.ts": 1,
@@ -172,7 +177,8 @@ const FLOWLOG_READERS: Record<string, number> = {
   // of one conversation (the text reply is in none), `replyRecovered` and the `silenceUnexplained` warn
   // that must not fire on it, `silenceRetry` and the warn's detail, and the lines of a turn whose
   // recovered reply a takeover refused, a guardrail replaced, or that was delivered.
-  "tests/graph/runtime.test.ts": 45,
+  "tests/graph/runtime.test.ts": 48,
+  "tests/graph/sensitive-tool-flowlog.test.ts": 2,
   "tests/graph/side-effect-flowlog.test.ts": 1,
   "tests/graph/skip-handover.test.ts": 1,
   "tests/graph/skip-reply-reason-logged.test.ts": 1,
@@ -197,6 +203,10 @@ const FLOWLOG_READERS: Record<string, number> = {
   "tests/modules/playground-turn-failure.test.ts": 1,
   // NOTE: The lines of one playground thread, read by its threadId.
   "tests/modules/playground.test.ts": 1,
+  // NOTE: Two readers, both by the conversation the dispatch landed in.
+  "tests/modules/proactive-messages.test.ts": 2,
+  "tests/modules/proactive-taps-webhook.test.ts": 1,
+  "tests/modules/chatwoot-also-answered-delivery.test.ts": 1,
   "tests/modules/chatwoot-command-dropped.test.ts": 2,
   "tests/modules/chatwoot-gate-trail.test.ts": 1,
   "tests/modules/chatwoot-human-reply-takeover.test.ts": 1,
@@ -204,7 +214,7 @@ const FLOWLOG_READERS: Record<string, number> = {
   "tests/modules/chatwoot-monitoring-seam.test.ts": 4,
   "tests/modules/chatwoot-observer-route.test.ts": 2,
   "tests/modules/chatwoot-reconcile-sweep.test.ts": 1,
-  "tests/modules/chatwoot-recover-delivery.test.ts": 7,
+  "tests/modules/chatwoot-recover-delivery.test.ts": 9,
   "tests/modules/chatwoot-recover-takeover.test.ts": 1,
   "tests/modules/chatwoot-reset.test.ts": 1,
   "tests/modules/chatwoot-unbound-inbox.test.ts": 1,
@@ -214,7 +224,7 @@ const FLOWLOG_READERS: Record<string, number> = {
   "tests/modules/contact-auth-stages-e2e.test.ts": 1,
   "tests/modules/dangling-tool-call-thread.test.ts": 1,
   "tests/modules/debounce-late-visual.test.ts": 1,
-  "tests/modules/debounce.test.ts": 11,
+  "tests/modules/debounce.test.ts": 14,
   "tests/modules/decisions-try.test.ts": 1,
   "tests/modules/delivery-sweep.test.ts": 7,
   // NOTE: The expiry line one request's conversation wrote, read by that conversation.
@@ -222,7 +232,7 @@ const FLOWLOG_READERS: Record<string, number> = {
   // NOTE: The line a new request wrote, read by its conversation.
   "tests/modules/document-approval-page.test.ts": 1,
   "tests/modules/eager-media-flow-context.test.ts": 6,
-  "tests/modules/failure-note.test.ts": 4,
+  "tests/modules/failure-note.test.ts": 5,
   "tests/modules/flowlog-alert-source.test.ts": 1,
   "tests/modules/flowlog-astral-detail.test.ts": 1,
   "tests/modules/flowlog-debug-mode-e2e.test.ts": 2,
@@ -240,19 +250,26 @@ const FLOWLOG_READERS: Record<string, number> = {
   "tests/modules/guardrail-health.test.ts": 1,
   "tests/modules/guardrail-observe.test.ts": 1,
   "tests/modules/guardrail-on-failure.test.ts": 1,
+  "tests/modules/guardrail-turn-review.test.ts": 1,
+  "tests/modules/guardrail-turn-rules.test.ts": 1,
   "tests/modules/guardrail-unchecked-line.test.ts": 1,
   // NOTE: One reader answering both directions on the same query: the line that names a colleague's reply
   // nobody remembered, and its absence on the customer's own lost ingestion, which keeps the report
   // from naming the wrong message.
+  // NOTE: Tenant-wide on purpose: its subject is HOW MANY alerts an outage wrote.
+  "tests/modules/held-conversations.test.ts": 1,
   "tests/modules/human-agent-ingest.test.ts": 1,
   "tests/modules/inbound-sweep.test.ts": 1,
   // NOTE: The `human_reply_recovery_gone` line, the only durable record that a colleague's reply will not be
   // recovered.
   "tests/modules/chatwoot-recover-human-reply.test.ts": 1,
+  // NOTE: The stt/vision lines of one conversation, by the agent that read, and its contact gate lines.
+  "tests/modules/media-reader-route.test.ts": 2,
   "tests/modules/memory-compaction.test.ts": 3,
   "tests/modules/memory-dead-letter.test.ts": 1,
   "tests/modules/observe-decisions.test.ts": 1,
   "tests/modules/observe-job.test.ts": 2,
+  "tests/modules/observe-note-queue.test.ts": 1,
   "tests/modules/playground-fallback-log.test.ts": 1,
   "tests/modules/playground-guardrails.test.ts": 1,
   "tests/modules/playground-hidden-notes.test.ts": 1,
@@ -263,6 +280,7 @@ const FLOWLOG_READERS: Record<string, number> = {
   "tests/modules/model-fallback-turn.test.ts": 1,
   // NOTE: The close line of one conversation, read by that conversation.
   "tests/modules/nothing-to-answer.test.ts": 1,
+  "tests/modules/observe-attended-by.test.ts": 1,
   // NOTE: Two reads, tenant-wide on purpose: one counts HOW MANY lines a death wrote, the other asks under
   // WHICH tenant the line landed, and none of the units that die there has a turn to scope by.
   "tests/modules/scheduler-dead-letter-erased.test.ts": 2,

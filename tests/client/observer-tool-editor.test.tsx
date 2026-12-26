@@ -49,6 +49,7 @@ const CATALOG = {
   rag: RAG_TOOL_NAMES.map((n) => ({ name: n })),
   toolDefinitions: [],
   mcpConnections: [],
+  dataTables: [],
   integrationInstances: [
     {
       id: "9",
@@ -105,6 +106,7 @@ function Editor({
                 attributeInstructions: null,
                 labelInstructions: null,
                 updateKanbanInstructions: null,
+                priorityInstructions: null,
               }}
               catalog={catalog as never}
               grants={grants as never}
@@ -117,10 +119,14 @@ function Editor({
                 target: "",
                 targetInstanceId: null,
                 instructions: "",
+                destinations: [],
+                destinationsInstanceId: null,
               }}
               setHandoff={noop}
               kanbanInstructions=""
               setKanbanInstructions={noop}
+              kanbanRequireBasis={false}
+              setKanbanRequireBasis={noop}
               customAttributeInstructions=""
               crossInboxCase={{
                 targetInboxId: "",
@@ -142,6 +148,8 @@ function Editor({
               setSendImage={noop}
               resolveConversation={{ assignLabels: [] }}
               setResolveConversation={noop}
+              conversationPriority={{ instructions: "", allowed: [] }}
+              setConversationPriority={noop}
               setCustomAttributeInstructions={noop}
               labelInstructions=""
               protectedLabels=""
@@ -243,6 +251,7 @@ async function grantOnCreate(observing: boolean): Promise<unknown> {
   function Live() {
     const [catalog, setCatalog] = useState<Record<string, unknown>>({
       ...CATALOG,
+      dataTables: [],
       integrationInstances: [],
     });
     const [grants, setGrants] = useState<unknown[]>([]);
@@ -336,10 +345,14 @@ function renderToolsTab(
                 target: "",
                 targetInstanceId: null,
                 instructions: "",
+                destinations: [],
+                destinationsInstanceId: null,
               }}
               setHandoff={noop}
               kanbanInstructions=""
               setKanbanInstructions={noop}
+              kanbanRequireBasis={false}
+              setKanbanRequireBasis={noop}
               customAttributeInstructions=""
               crossInboxCase={{
                 targetInboxId: "",
@@ -361,12 +374,15 @@ function renderToolsTab(
               setSendImage={noop}
               resolveConversation={{ assignLabels: [] }}
               setResolveConversation={noop}
+              conversationPriority={{ instructions: "", allowed: [] }}
+              setConversationPriority={noop}
               refusals={{
                 handoffInstructions: null,
                 kanbanInstructions: null,
                 attributeInstructions: null,
                 labelInstructions: null,
                 updateKanbanInstructions: null,
+                priorityInstructions: null,
               }}
               setCustomAttributeInstructions={noop}
               labelInstructions=""

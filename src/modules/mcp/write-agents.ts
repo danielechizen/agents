@@ -3,6 +3,7 @@ import basePrisma from "@/api/lib/prisma";
 import { normalizeExpectedStatuses } from "@/graph/tools/http-status";
 import { AppError } from "@/lib/errors";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { assertConditionalTexts } from "@/modules/agents/conditional-texts";
 import { configHealthAfterWrite } from "@/modules/agents/config-health-read";
 import type { AgentMode } from "@/modules/agents/mode";
 import { isMonitoring } from "@/modules/agents/mode";
@@ -19,6 +20,7 @@ import {
   assertDecisionActionArgsUsable,
   assertReferenceKnowledgeBasesUsable,
   assertSchedulesExist,
+  assertTurnRuleToolsUsable,
   assertVoiceAgentMode,
   cloneAgent,
   createAgent,
@@ -30,6 +32,11 @@ import {
   updateAgent,
 } from "@/modules/agents/service";
 import { agentExportSchema, importAgent } from "@/modules/agents/transfer";
+import {
+  heldForApply,
+  previewAgentStop,
+  releaseStoppedAgent,
+} from "@/modules/conversations/held-preview";
 import {
   assertMcpConnectionCreatable,
   assertMcpConnectionHeadersFit,
@@ -44,7 +51,10 @@ import {
   updateMcpConnection,
 } from "@/modules/mcp-connections/service";
 import { unsupportedBodyShape } from "@/modules/tool-definitions/body-shape";
-import { unusedCredentialWarning } from "@/modules/tool-definitions/credential-wiring";
+import {
+  missingSecretFieldsWarning,
+  unusedCredentialWarning,
+} from "@/modules/tool-definitions/credential-wiring";
 import {
   normalizeToolShapes,
   type ToolShapePatch,
@@ -57,12 +67,15 @@ import {
   storableResponseTemplate,
 } from "@/modules/tool-definitions/response-template";
 import {
+  assertActedWhenStorable,
   assertToolConversationRefResolvable,
   assertToolDefinitionCreatable,
   assertToolDefinitionPatchValid,
   assertToolNameAvailable,
   assertToolRelativeTemplateResolvable,
+  assertToolSecretPlaceholdersFit,
   createToolDefinition,
+  DEFAULT_HTTP_METHOD,
   deleteToolDefinition,
   getToolDefinition,
   type ToolDefinitionCreate,
@@ -177,6 +190,7 @@ export async function agentCreate(
         undefined,
         base,
       );
+      await assertTurnRuleToolsUsable(ctx, input.settings, undefined, base);
       return ok({
         dryRun: true,
         action: "create",
@@ -251,11 +265,20 @@ export async function agentUpdate(
       afterProj[k] = patch[k];
     }
     const target = `agent:${id}`;
+    // What switching it off does to the conversations in progress, on the preview and on the apply.
+    // Counted before the write, which is what starts moving them.
+    const count = () => previewAgentStop(ctx, id, base);
+    const stopping = patch.enabled === false;
     if (args.dry_run !== false) {
+      const held = stopping ? { heldConversations: await count() } : {};
       // The rules `updateAgent` applies past the not-found path, so the preview refuses what
       // the apply refuses.
       const { rest, businessHoursId, followUpHoursId } =
         assertAgentUpdatable(patch);
+      assertConditionalTexts(
+        { systemPrompt: rest.systemPrompt, settings: rest.settings },
+        { systemPrompt: current.systemPrompt, settings: current.settings },
+      );
       await assertSchedulesExist(ctx, businessHoursId, followUpHoursId, base);
       // Against the STORED bag, not `{}`: on an update the question is whether this write CHANGES
       // a ref, and `current` is the same row the diff above was rendered from.
@@ -273,9 +296,14 @@ export async function agentUpdate(
         dryRun: true,
         target,
         diff: diffFields(beforeProj, afterProj),
+        ...held,
       });
     }
+    const held = stopping ? await heldForApply(count()) : {};
     const updated = await updateAgent(ctx, id, patch, base);
+    // Said of an agent that is already off, it releases what the agent kept from before.
+    if (patch.enabled === false && !current.enabled)
+      await releaseStoppedAgent(ctx, id, base);
     const appliedProj: Record<string, unknown> = {};
     for (const k of keys)
       appliedProj[k] = (updated as unknown as Record<string, unknown>)[k];
@@ -284,6 +312,7 @@ export async function agentUpdate(
       applied: true,
       target,
       diff: diffFields(beforeProj, appliedProj),
+      ...held,
       ...(await configHealthAfterWrite(ctx, id, base)),
     });
   } catch (e) {
@@ -386,6 +415,7 @@ export async function agentImport(
         knowledgeBases: comps?.knowledgeBases.length ?? 0,
         documentTemplates: comps?.documentTemplates?.length ?? 0,
         codeTools: comps?.codeTools?.length ?? 0,
+        dataTables: comps?.dataTables?.length ?? 0,
         businessHours: comps?.businessHours?.length ?? 0,
       },
     });
@@ -420,6 +450,7 @@ export async function agentDelete(
     const current = await getAgent(ctx, id, base);
     const target = `agent:${id}`;
     const beforeProj = { id: current.id, name: current.name };
+    const count = () => previewAgentStop(ctx, id, base);
     if (args.dry_run !== false) {
       // NOTE: the apply refuses to delete an agent that observes an inbox: the cascade would retire
       // the row and the route token while the fork kept delivering to a bot that is gone, and the
@@ -432,10 +463,12 @@ export async function agentDelete(
         action: "delete",
         target,
         current: beforeProj,
+        heldConversations: await count(),
       });
     }
+    const held = await heldForApply(count());
     await deleteAgent(ctx, id, base);
-    return ok({ dryRun: false, applied: true, target });
+    return ok({ dryRun: false, applied: true, target, ...held });
   } catch (e) {
     return failOf(e);
   }
@@ -452,6 +485,7 @@ export interface AgentToolsSetArgs {
     // template over MCP and then had no way to grant it to an agent — the operator ended one step
     // short of a working document tool, in the transport the whole feature is authored from.
     documentTemplateId?: string | null;
+    dataTableId?: string | null;
     // The code tool a CODE grant points at (code_tool_list), for the same reason.
     codeToolDefinitionId?: string | null;
     knowledgeBaseIds?: string[];
@@ -476,6 +510,7 @@ export async function agentToolsSet(
     mcpServerConnectionId: g.mcpServerConnectionId ?? null,
     integrationInstanceId: g.integrationInstanceId ?? null,
     documentTemplateId: g.documentTemplateId ?? null,
+    dataTableId: g.dataTableId ?? null,
     codeToolDefinitionId: g.codeToolDefinitionId ?? null,
     knowledgeBaseIds: g.knowledgeBaseIds ?? [],
     enabledTools: g.enabledTools ?? [],
@@ -529,7 +564,9 @@ export interface ToolWriteArgs {
   ack_message?: string | null;
   max_response_chars?: number | null;
   silence_truncation_alert?: boolean;
+  sensitive?: boolean;
   conversation_ref_integration_id?: string | number | null;
+  acted_when?: { path?: string; equals?: string } | null;
 }
 
 // Map snake_case tool args → the service's camelCase shape, resolving credential_ref NAME → vault:<id>.
@@ -593,6 +630,8 @@ export async function buildToolPatch(
   }
   if (args.silence_truncation_alert !== undefined)
     patch.silenceTruncationAlert = args.silence_truncation_alert;
+  if (args.sensitive !== undefined) patch.sensitive = args.sensitive;
+  if (args.acted_when !== undefined) patch.actedWhen = args.acted_when;
   if (args.conversation_ref_integration_id !== undefined) {
     patch.conversationRefIntegrationId =
       args.conversation_ref_integration_id === ""
@@ -694,7 +733,15 @@ async function credentialWiringWarning(
     shapes,
     { ackMessage, allowedHosts },
   );
-  return warning ? [warning] : [];
+  // A `{{secret.<field>}}` naming a field the multi-field credential does not have: refused nowhere
+  // (fields are edited on the credential), so this is where the author hears about it.
+  const fields = missingSecretFieldsWarning(
+    facts.fieldNames,
+    shapes,
+    dialableBaseUrl(facts.kind, facts.baseUrl),
+    method,
+  );
+  return [warning, fields].filter((w): w is string => w !== null);
 }
 
 export async function toolCreate(
@@ -732,6 +779,7 @@ export async function toolCreate(
       // The core's own question, asked INSIDE the branch because the apply reaches the core,
       // which asks it again; above the branch it would be a second lookup that can disagree.
       const parsed = assertToolDefinitionCreatable(input);
+      assertActedWhenStorable(parsed.actedWhen, parsed.appointment);
       // NOTE: ADVISORY: it reads outside the apply's transaction, so the name can be taken
       // meanwhile. The unique index inside the write is what guarantees one name per row.
       await assertToolNameAvailable(ctx, parsed.name, base);
@@ -749,8 +797,23 @@ export async function toolCreate(
       // would store.
       await assertToolConversationRefResolvable(
         ctx,
-        { ...toolShapesOf(input), ...norm.shapes },
+        {
+          ...toolShapesOf(input),
+          ...norm.shapes,
+          method: input.method ?? DEFAULT_HTTP_METHOD,
+        },
         parsed.conversationRefIntegrationId,
+        base,
+      );
+      // `{{secret}}` / `{{secret.<field>}}` against the credential's kind, as the apply refuses it.
+      await assertToolSecretPlaceholdersFit(
+        ctx,
+        {
+          ...toolShapesOf(input),
+          ...norm.shapes,
+          method: input.method ?? DEFAULT_HTTP_METHOD,
+        },
+        input.credentialRef,
         base,
       );
       // INSIDE the branch, like the two checks above it and for a plainer reason: the apply
@@ -856,6 +919,8 @@ export async function toolUpdate(
       // rename, name availability. `id` and `current.name` are excluded: keeping your own name is
       // not a collision.
       const parsed = assertToolDefinitionPatchValid(built.patch);
+      if (parsed.actedWhen !== undefined)
+        assertActedWhenStorable(parsed.actedWhen, current.appointment);
       // The EFFECTIVE pair, patch over stored, judged only when the patch names one of the two —
       // the same condition the apply uses, so the two halves agree on when the question applies as
       // well as on the answer.
@@ -877,9 +942,10 @@ export async function toolUpdate(
         afterProj.name = parsed.name;
       }
       // NOTE: the effective pair for `{{conversation_ref}}`, under the same condition the apply
-      // judges it: only when the patch names a template or the integration.
+      // judges it: only when the patch names a template, the method or the integration.
       if (
         parsed.conversationRefIntegrationId !== undefined ||
+        parsed.method !== undefined ||
         parsed.urlTemplate !== undefined ||
         parsed.headers !== undefined ||
         parsed.query !== undefined ||
@@ -888,10 +954,37 @@ export async function toolUpdate(
       ) {
         await assertToolConversationRefResolvable(
           ctx,
-          { ...toolShapesOf(current), ...norm.shapes },
+          {
+            ...toolShapesOf(current),
+            ...norm.shapes,
+            method: parsed.method ?? current.method,
+          },
           parsed.conversationRefIntegrationId !== undefined
             ? parsed.conversationRefIntegrationId
             : current.conversationRefIntegrationId,
+          base,
+        );
+      }
+      // The same condition the apply judges `{{secret}}` / `{{secret.<field>}}` under.
+      if (
+        built.patch.credentialRef !== undefined ||
+        parsed.method !== undefined ||
+        parsed.urlTemplate !== undefined ||
+        parsed.headers !== undefined ||
+        parsed.query !== undefined ||
+        parsed.body !== undefined ||
+        parsed.inputSchema !== undefined
+      ) {
+        await assertToolSecretPlaceholdersFit(
+          ctx,
+          {
+            ...toolShapesOf(current),
+            ...norm.shapes,
+            method: parsed.method ?? current.method,
+          },
+          built.patch.credentialRef !== undefined
+            ? built.patch.credentialRef
+            : current.credentialRef,
           base,
         );
       }

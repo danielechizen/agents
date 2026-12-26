@@ -2,8 +2,11 @@ import { decisionsIssues } from "@/modules/decisions/config";
 import {
   MONITORING_DEFAULTS,
   type MonitoringAnalysis,
+  type MonitoringAttendedBy,
   type MonitoringConfig,
   type MonitoringEngine,
+  type MonitoringNoteTrigger,
+  NOTE_PREFIX_MAX_CHARS,
   OBSERVE_WINDOW_MAX_SECONDS,
   OBSERVE_WINDOW_MIN_SECONDS,
   readMonitoringConfig,
@@ -43,6 +46,16 @@ export interface ObservationState {
   // edit that lands on that same reading is still an edit, and has to be written.
   decisionsEdited: boolean;
   analysis: MonitoringAnalysis;
+  // Who must be handling the conversation for the agent to look.
+  attendedBy: MonitoringAttendedBy;
+  // Which private notes start a turn, and the prefix `prefix` asks for. The prefix is kept while
+  // another mode is chosen, so switching back does not lose it.
+  noteTrigger: MonitoringNoteTrigger;
+  notePrefix: string;
+  // What each transcript line shows beyond its role and text (`monitoring.transcript`).
+  transcriptMessageIds: boolean;
+  transcriptDates: boolean;
+  transcriptSenderNames: boolean;
   // Numbers travel as text: an emptied field is a state the operator passes through, not a value.
   windowMessages: string;
   windowSeconds: string;
@@ -54,6 +67,7 @@ export const OBSERVATION_LIMITS = Object.freeze({
   windowMessagesMax: WINDOW_MESSAGES_MAX,
   secondsMin: OBSERVE_WINDOW_MIN_SECONDS,
   secondsMax: OBSERVE_WINDOW_MAX_SECONDS,
+  notePrefixMax: NOTE_PREFIX_MAX_CHARS,
 });
 
 export function observationToForm(settings: unknown): ObservationState {
@@ -78,6 +92,12 @@ export function observationToForm(settings: unknown): ObservationState {
     storedDecisions: c.decisions,
     decisionsEdited: false,
     analysis: c.analysis,
+    attendedBy: c.attendedBy,
+    noteTrigger: c.notes.trigger,
+    notePrefix: c.notes.prefix,
+    transcriptMessageIds: c.transcript.messageIds,
+    transcriptDates: c.transcript.dates,
+    transcriptSenderNames: c.transcript.senderNames,
     windowMessages: String(c.window.messages),
     windowSeconds: String(c.debounce.windowSeconds),
     maxWindowSeconds: String(c.debounce.maxWindowSeconds),
@@ -195,8 +215,21 @@ function draftFromForm(
         ? "decisions"
         : "llm",
     decisions: decisionsBlockToStore(form, watcher, tools),
-    analysis: form.analysis === "on_resolve" ? "on_resolve" : "incremental",
+    analysis:
+      form.analysis === "on_resolve" || form.analysis === "notes_only"
+        ? form.analysis
+        : "incremental",
+    attendedBy:
+      form.attendedBy === "human" || form.attendedBy === "ai"
+        ? form.attendedBy
+        : "any",
+    notes: { trigger: form.noteTrigger, prefix: form.notePrefix },
     window: { messages: intOr(form.windowMessages, d.window.messages) },
+    transcript: {
+      messageIds: form.transcriptMessageIds,
+      dates: form.transcriptDates,
+      senderNames: form.transcriptSenderNames,
+    },
     debounce: {
       windowSeconds,
       // The ceiling is never below the window: the reader would raise it on load, and a save that
@@ -271,7 +304,13 @@ export function withStoredOf(
 export function timingOf(form: ObservationState): string {
   return JSON.stringify({
     analysis: form.analysis,
+    attendedBy: form.attendedBy,
+    noteTrigger: form.noteTrigger,
+    notePrefix: form.notePrefix,
     windowMessages: form.windowMessages,
+    transcriptMessageIds: form.transcriptMessageIds,
+    transcriptDates: form.transcriptDates,
+    transcriptSenderNames: form.transcriptSenderNames,
     windowSeconds: form.windowSeconds,
     maxWindowSeconds: form.maxWindowSeconds,
   });
@@ -317,6 +356,13 @@ export function withEngine(
         ? startingDecisionsForm()
         : prev.decisions,
   };
+}
+
+// Whether the form still owes a choice of when to look: notes only, kept from the language model, under
+// questions and rules, which answer no note. The reader would run such an agent on every burst, so the
+// save waits for the operator to pick (AgentEditorPage), and going back to the model keeps the choice.
+export function timingMissing(form: ObservationState): boolean {
+  return form.engine === "decisions" && form.analysis === "notes_only";
 }
 
 // The saved settings with the engine the editor shows, for the configuration warnings: the warnings

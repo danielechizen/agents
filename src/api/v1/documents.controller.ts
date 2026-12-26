@@ -1,5 +1,10 @@
 import { Elysia, t } from "elysia";
-import { doc, errors } from "@/api/lib/openapi";
+import {
+  binaryResponse,
+  doc,
+  errors,
+  successResponses,
+} from "@/api/lib/openapi";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import { requireDbId } from "@/lib/db-id";
 import { ForbiddenError, TenantTargetRequiredError } from "@/lib/errors";
@@ -96,6 +101,7 @@ import {
 // translate('errors.documentNotStored', 'This document could not be stored')
 // translate('errors.documentWouldBeBlank', 'This document would be blank: with the values given, no block prints anything.')
 // translate('errors.documentWouldBeBlankNoLetterhead', 'This document would be blank: the company letterhead it printed is no longer configured.')
+// translate('errors.documentRenderFailed', 'The document could not be generated right now. Try again in a moment.')
 // translate('errors.imageTooManyPixels', 'The image has too many pixels: at most {{max}} in total (about {{dimensions}})')
 // translate('errors.imageDimensionsUnreadable', 'The image header could not be read, so its size cannot be checked. Export the file again.')
 // translate('errors.logoNotFound', 'Logo not found')
@@ -301,10 +307,15 @@ export const documentsController = new Elysia({
           description: "Document id (BigInt string).",
         }),
       }),
-      detail: doc(
-        "Download document PDF",
-        "Streams the rendered PDF for inline viewing.",
-      ),
+      detail: {
+        ...doc(
+          "Download document PDF",
+          "Streams the rendered PDF for inline viewing.",
+        ),
+        ...successResponses({
+          200: binaryResponse("The document's PDF.", ["application/pdf"]),
+        }),
+      },
       response: errors(400, 401, 403, 404),
     },
   );

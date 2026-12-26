@@ -36,6 +36,7 @@ export function behaviorTabProps(
       contactAuthDenyMessage: null,
       memoryCredential: null,
       modelFallbackCredential: null,
+      followUpModelCredential: null,
       awayMessage: null,
       followUpSteps: [],
       snoozedFollowUpSteps: [],
@@ -130,6 +131,7 @@ export function behaviorTabProps(
       retrySilence: true,
       maxTurnsPerHour: "60",
       maxProactivePerDay: "10",
+      allowJsonReply: false,
     },
     setLimits: noop,
     memory: {
@@ -144,6 +146,7 @@ export function behaviorTabProps(
     mode: "production",
     observation: observationToForm({}),
     setObservation: noop,
+    observationAttempted: false,
     memoryCredBaseUrl: null,
     modelFallback: {
       provider: "",
@@ -184,6 +187,9 @@ export function behaviorTabProps(
     setFollowUp: noop,
     snoozedFollowUp: { enabled: false, signature: false, cadences: [] },
     setSnoozedFollowUp: noop,
+    followUpModel: { provider: "", model: "", credentialRef: "", baseURL: "" },
+    setFollowUpModel: noop,
+    followUpModelCredBaseUrl: null,
     redirectSuppressesFollowUp: false,
     onScheduleSaved: noop,
     // Edited: Save is enabled only on an edited tab (agents#1365), and a tab rendered on its own is

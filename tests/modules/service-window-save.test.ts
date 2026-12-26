@@ -6,8 +6,9 @@ import { AppError } from "@/lib/errors";
 import { createAgent, updateAgent } from "@/modules/agents/service";
 import type { ChatwootClient } from "@/modules/chatwoot/client";
 import { agentReminderOffsets } from "@/modules/chatwoot/management";
+import { readFollowUpConfig } from "@/modules/followups/settings";
 import type { VerifiedToken } from "@/modules/mcp/oauth/tokens";
-import { agentSettingsSet } from "@/modules/mcp/write";
+import { agentSettingsGet, agentSettingsSet } from "@/modules/mcp/write";
 import {
   assertServiceWindowTemplatesUsable,
   assertSettingsServiceWindow,
@@ -493,6 +494,529 @@ describe.skipIf(!dbUp)("service-window templates at save", () => {
       ),
     );
     expect(fresh?.translationKey).toBe("errors.serviceWindowTemplateNotFound");
+  });
+
+  describe("a follow-up step's own template", () => {
+    const principal: VerifiedToken = {
+      userId: 1n,
+      tenantId: 0n,
+      role: "TENANT_ADMIN",
+      scopes: ["mcp:read", "mcp:write"],
+      clientId: "c",
+      jti: "j",
+    };
+    const asTenant = () => ({ ...principal, tenantId });
+    const stored = async () =>
+      (
+        await suDb.agent.findUniqueOrThrow({
+          where: { id: agentId },
+          select: { settings: true },
+        })
+      ).settings;
+    const reset = () =>
+      suDb.agent.update({ where: { id: agentId }, data: { settings: {} } });
+
+    test("is judged against the inbox like any other choice, in both ladders, named by its step", async () => {
+      expect(
+        await refusal(
+          check({
+            followUp: { steps: [{ delayValue: 1, template: ok }] },
+            snoozedFollowUp: {
+              cadences: [{ label: null, steps: [{ template: ok }] }],
+            },
+          }),
+        ),
+      ).toBeNull();
+      const followUp = await refusal(
+        check({
+          followUp: {
+            steps: [
+              { delayValue: 1 },
+              { delayValue: 1, template: { ...ok, name: "nao_existe" } },
+            ],
+          },
+        }),
+      );
+      expect(followUp?.translationKey).toBe(
+        "errors.serviceWindowTemplateNotFound",
+      );
+      expect(followUp?.translationParams?.where).toBe(
+        "followUp.steps.1.template",
+      );
+      const snoozed = await refusal(
+        check({
+          snoozedFollowUp: {
+            cadences: [
+              { label: null, steps: [{ template: { ...ok, params: ["a"] } }] },
+            ],
+          },
+        }),
+      );
+      expect(snoozed?.translationKey).toBe(
+        "errors.serviceWindowTemplateBodyCount",
+      );
+      expect(snoozed?.translationParams?.where).toBe(
+        "snoozedFollowUp.cadences.0.steps.0.template",
+      );
+    });
+
+    test("a step template the write leaves as it was is not re-judged", async () => {
+      const kept = {
+        followUp: {
+          steps: [{ delayValue: 1, template: { ...ok, name: "retirado" } }],
+        },
+      };
+      requests = 0;
+      expect(
+        await refusal(
+          check(
+            {
+              followUp: {
+                ...kept.followUp,
+                steps: [{ ...kept.followUp.steps[0], instructions: "x" }],
+              },
+            },
+            kept,
+          ),
+        ),
+      ).toBeNull();
+      expect(requests).toBe(0);
+    });
+
+    test("deleting an earlier cadence or step does not re-judge the unchanged templates that moved", async () => {
+      const retired = { ...ok, name: "retirado" };
+      const twoCadences = {
+        snoozedFollowUp: {
+          cadences: [
+            { label: null, steps: [{ delayValue: 1 }] },
+            { label: "lento", steps: [{ delayValue: 2, template: retired }] },
+          ],
+        },
+      };
+      const twoSteps = {
+        followUp: {
+          steps: [{ delayValue: 1 }, { delayValue: 2, template: retired }],
+        },
+      };
+      requests = 0;
+      expect(
+        await refusal(
+          check(
+            {
+              snoozedFollowUp: {
+                cadences: [twoCadences.snoozedFollowUp.cadences[1]],
+              },
+            },
+            twoCadences,
+          ),
+        ),
+      ).toBeNull();
+      expect(
+        await refusal(
+          check(
+            { followUp: { steps: [twoSteps.followUp.steps[1]] } },
+            twoSteps,
+          ),
+        ),
+      ).toBeNull();
+      expect(
+        await refusal(
+          check(
+            {
+              followUp: {
+                steps: [
+                  { delayValue: 1, template: retired },
+                  { delayValue: 2 },
+                ],
+              },
+              snoozedFollowUp: {
+                cadences: [{ label: null, steps: [{ delayValue: 1 }] }],
+              },
+            },
+            { ...twoSteps, ...twoCadences },
+          ),
+        ),
+      ).toBeNull();
+      expect(requests).toBe(0);
+    });
+
+    test("a moved step whose template changed, or a new step copying a stored one, is judged by its submitted path", async () => {
+      const retired = { ...ok, name: "retirado" };
+      const storedBag = {
+        snoozedFollowUp: {
+          cadences: [
+            { label: null, steps: [{ delayValue: 1 }] },
+            { label: "lento", steps: [{ delayValue: 2, template: ok }] },
+          ],
+        },
+      };
+      const changed = await refusal(
+        check(
+          {
+            snoozedFollowUp: {
+              cadences: [
+                {
+                  label: "lento",
+                  steps: [{ delayValue: 2, template: retired }],
+                },
+              ],
+            },
+          },
+          storedBag,
+        ),
+      );
+      expect(changed?.translationParams?.where).toBe(
+        "snoozedFollowUp.cadences.0.steps.0.template",
+      );
+      const reparam = await refusal(
+        check(
+          {
+            followUp: {
+              steps: [
+                { delayValue: 2, template: { ...retired, params: ["a"] } },
+              ],
+            },
+          },
+          {
+            followUp: {
+              steps: [{ delayValue: 1 }, { delayValue: 2, template: retired }],
+            },
+          },
+        ),
+      );
+      expect(reparam?.translationParams?.where).toBe(
+        "followUp.steps.0.template",
+      );
+      const kept = {
+        label: "lento",
+        steps: [{ delayValue: 2, template: retired }],
+      };
+      const copied = await refusal(
+        check(
+          {
+            snoozedFollowUp: {
+              cadences: [
+                { label: null, steps: [{ delayValue: 1 }] },
+                {
+                  ...kept,
+                  steps: [...kept.steps, { delayValue: 3, template: retired }],
+                },
+              ],
+            },
+          },
+          {
+            snoozedFollowUp: {
+              cadences: [{ label: null, steps: [{ delayValue: 1 }] }, kept],
+            },
+          },
+        ),
+      );
+      expect(copied?.translationKey).toBe(
+        "errors.serviceWindowTemplateNotFound",
+      );
+      expect(copied?.translationParams?.where).toBe(
+        "snoozedFollowUp.cadences.1.steps.1.template",
+      );
+      const copiedBefore = await refusal(
+        check(
+          {
+            followUp: {
+              steps: [
+                { delayValue: 1, template: retired },
+                { delayValue: 2, template: retired },
+              ],
+            },
+          },
+          {
+            followUp: {
+              steps: [{ delayValue: 1 }, { delayValue: 2, template: retired }],
+            },
+          },
+        ),
+      );
+      expect(copiedBefore?.translationParams?.where).toBe(
+        "followUp.steps.0.template",
+      );
+      const otherLadder = await refusal(
+        check(
+          {
+            followUp: { steps: [{ delayValue: 1, template: retired }] },
+            snoozedFollowUp: {
+              cadences: [{ label: null, steps: [{ delayValue: 1 }] }],
+            },
+          },
+          {
+            snoozedFollowUp: {
+              cadences: [
+                { label: null, steps: [{ delayValue: 1, template: retired }] },
+              ],
+            },
+          },
+        ),
+      );
+      expect(otherLadder?.translationParams?.where).toBe(
+        "followUp.steps.0.template",
+      );
+    });
+
+    test("REST deletes the cadence before a retired template's step, and the row keeps only the moved one", async () => {
+      const retired = { ...ok, name: "retirado" };
+      try {
+        await suDb.agent.update({
+          where: { id: agentId },
+          data: {
+            settings: {
+              snoozedFollowUp: {
+                enabled: true,
+                cadences: [
+                  { label: null, steps: [{ delayValue: 1 }] },
+                  {
+                    label: "lento",
+                    steps: [{ delayValue: 2, template: retired }],
+                  },
+                ],
+              },
+            },
+          },
+        });
+        await updateAgent(
+          ctx(),
+          agentId,
+          {
+            settings: {
+              snoozedFollowUp: {
+                enabled: true,
+                cadences: [
+                  {
+                    label: "lento",
+                    steps: [{ delayValue: 2, template: retired }],
+                  },
+                ],
+              },
+            },
+          },
+          suDb,
+          { chatwoot: deps },
+        );
+        const saved = (await stored()) as {
+          snoozedFollowUp: {
+            cadences: Array<{
+              label: string | null;
+              steps: Array<{ template?: { name: string } }>;
+            }>;
+          };
+        };
+        expect(saved.snoozedFollowUp.cadences.map((c) => c.label)).toEqual([
+          "lento",
+        ]);
+        expect(
+          saved.snoozedFollowUp.cadences[0]?.steps[0]?.template?.name,
+        ).toBe("retirado");
+      } finally {
+        await reset();
+      }
+    });
+
+    test("REST saves it, reads it back, removes it with null, and refuses a malformed one by its path", async () => {
+      try {
+        await updateAgent(
+          ctx(),
+          agentId,
+          {
+            settings: {
+              followUp: {
+                steps: [{ delayValue: 1, template: ok }, { delayValue: 2 }],
+              },
+              snoozedFollowUp: {
+                cadences: [{ label: null, steps: [{ template: ok }] }],
+              },
+            },
+          },
+          suDb,
+        );
+        const saved = (await stored()) as {
+          followUp: { steps: Array<{ template?: { name: string } }> };
+          snoozedFollowUp: {
+            cadences: Array<{ steps: Array<{ template?: { name: string } }> }>;
+          };
+        };
+        expect(saved.followUp.steps[0]?.template?.name).toBe("chatwoot_test");
+        expect(saved.followUp.steps[1]?.template).toBeUndefined();
+        expect(
+          saved.snoozedFollowUp.cadences[0]?.steps[0]?.template?.name,
+        ).toBe("chatwoot_test");
+
+        for (const [settings, path] of [
+          [
+            { followUp: { steps: [{ delayValue: 1, template: "passo" }] } },
+            "followUp.steps.0.template",
+          ],
+          [
+            {
+              snoozedFollowUp: {
+                cadences: [
+                  { label: null, steps: [{ template: { name: "" } }] },
+                ],
+              },
+            },
+            "snoozedFollowUp.cadences.0.steps.0.template",
+          ],
+        ] as const) {
+          const e = await refusal(
+            updateAgent(
+              ctx(),
+              agentId,
+              { settings: { ...saved, ...settings } },
+              suDb,
+            ),
+          );
+          expect(e?.statusCode).toBe(400);
+          expect(e?.message).toContain(path);
+        }
+        expect(
+          ((await stored()) as typeof saved).followUp.steps[0]?.template?.name,
+        ).toBe("chatwoot_test");
+
+        await updateAgent(
+          ctx(),
+          agentId,
+          {
+            settings: {
+              ...saved,
+              followUp: { steps: [{ delayValue: 1, template: null }] },
+            },
+          },
+          suDb,
+        );
+        expect(readFollowUpConfig(await stored()).steps[0]?.template).toBe(
+          undefined,
+        );
+      } finally {
+        await reset();
+      }
+    });
+
+    test("an appointment placeholder in a step's template is refused, REST and MCP", async () => {
+      const bad = { ...ok, params: ["{{data_agendamento}}", "b", "c", "d"] };
+      const e = await refusal(
+        updateAgent(
+          ctx(),
+          agentId,
+          {
+            settings: {
+              followUp: { steps: [{ delayValue: 1, template: bad }] },
+            },
+          },
+          suDb,
+        ),
+      );
+      expect(e?.translationKey).toBe("errors.serviceWindowAppointmentVar");
+      expect(e?.translationParams?.where).toBe("followUp.steps.0.template");
+      for (const dry_run of [true, false]) {
+        const r = await agentSettingsSet(
+          asTenant(),
+          {
+            agent_id: String(agentId),
+            snoozedFollowUp: {
+              cadences: [{ label: null, steps: [{ template: bad }] }],
+            },
+            dry_run,
+          },
+          { base: suDb },
+        );
+        expect(r.ok ? "" : r.error).toContain(
+          "snoozedFollowUp.cadences.0.steps.0.template",
+        );
+      }
+      expect(await stored()).toEqual({});
+    });
+
+    test("MCP sets it, reads it back through agent_settings_get, and refuses a malformed one by its path", async () => {
+      try {
+        for (const dry_run of [true, false]) {
+          const r = await agentSettingsSet(
+            asTenant(),
+            {
+              agent_id: String(agentId),
+              followUp: { steps: [{ delayValue: 1, template: "passo" }] },
+              dry_run,
+            },
+            { base: suDb },
+          );
+          expect(r.ok ? "" : r.error).toContain("followUp.steps.0.template");
+        }
+        const r = await agentSettingsSet(
+          asTenant(),
+          {
+            agent_id: String(agentId),
+            followUp: { steps: [{ delayValue: 1, template: ok }] },
+            dry_run: false,
+          },
+          { base: suDb },
+        );
+        expect(r.ok ? "ok" : r.error).toBe("ok");
+        const read = await agentSettingsGet(
+          asTenant(),
+          { agent_id: String(agentId) },
+          { base: suDb },
+        );
+        expect(read.ok).toBe(true);
+        const body = JSON.stringify(read.ok ? read.data : null);
+        expect(body).toContain('"template":{"name":"chatwoot_test"');
+      } finally {
+        await reset();
+      }
+    });
+  });
+
+  // The transfer outside the window has a kind of its own, and the save judges it like any other.
+  test("the transfer's template is a kind, judged at save like the others", async () => {
+    expect(() =>
+      assertSettingsServiceWindow(
+        { serviceWindow: { templates: { handoff: ok } } },
+        {},
+      ),
+    ).not.toThrow();
+    expect(
+      await refusal(check({ serviceWindow: { templates: { handoff: ok } } })),
+    ).toBeNull();
+    const missing = await refusal(
+      check({
+        serviceWindow: {
+          templates: { handoff: { ...ok, name: "nao_existe" } },
+        },
+      }),
+    );
+    expect(missing?.translationKey).toBe(
+      "errors.serviceWindowTemplateNotFound",
+    );
+    expect(missing?.message).toContain("serviceWindow.templates.handoff");
+    const count = await refusal(
+      check({
+        serviceWindow: { templates: { handoff: { ...ok, params: ["a"] } } },
+      }),
+    );
+    expect(count?.translationKey).toBe("errors.serviceWindowTemplateBodyCount");
+    const appointment = await refusal(
+      Promise.resolve().then(() =>
+        assertSettingsServiceWindow(
+          {
+            serviceWindow: {
+              templates: {
+                handoff: {
+                  ...ok,
+                  params: ["{{data_agendamento}}", "b", "c", "d"],
+                },
+              },
+            },
+          },
+          {},
+        ),
+      ),
+    );
+    expect(appointment?.translationKey).toBe(
+      "errors.serviceWindowAppointmentVar",
+    );
   });
 
   test("two keys for one offset are refused, since only one would be kept", () => {

@@ -3,19 +3,23 @@ import { PanelLeftClose, PanelLeftOpen, RotateCw, X } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink } from "react-router";
-
+import { DocsLink } from "@/client/components/DocsLink";
 import { useModalController } from "@/client/components/Modal";
 import { SupportModal } from "@/client/components/SupportModal";
 import { Tooltip } from "@/client/components/Tooltip";
 import { usePendingApprovals } from "@/client/contexts/ApprovalsContext";
 import { useAuth } from "@/client/contexts/AuthContext";
-import { useBranding } from "@/client/contexts/BrandingContext";
+import {
+  useBranding,
+  useProductLinks,
+} from "@/client/contexts/BrandingContext";
 import { useConfirmLeave } from "@/client/contexts/NavGuardContext";
 import {
   SIDEBAR_COLLAPSED_WIDTH,
   useSidebar,
 } from "@/client/contexts/SidebarContext";
 import { useUpdates } from "@/client/contexts/UpdatesContext";
+import { DOCS_PATHS } from "@/client/lib/docs";
 import { APP_VERSION, IS_FREE } from "@/client/lib/env";
 import {
   AGENTS_REPO_URL,
@@ -190,15 +194,16 @@ function SidebarFooter({
   onNavigate,
   showCollapseToggle = false,
 }: SidebarFooterProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { config: branding } = useBranding();
+  const productLinks = useProductLinks();
   const supportModal = useModalController();
 
   if (!SUPPORT_LINK && SECONDARY_LINKS.length === 0 && !showCollapseToggle)
     return null;
 
   // White-label overrides: the operator's own site and support inbox replace the defaults, and
-  // the GitHub entry can be hidden. The server sanitizes what it stores, but the URL still only rides
+  // one switch hides the GitHub and documentation entries, which both point at the fazer.ai product. The server sanitizes what it stores, but the URL still only rides
   // into an href after the allowlist check any externally-sourced link gets (defense in depth against
   // a tampered cache or response).
   const customSiteUrl =
@@ -206,7 +211,8 @@ function SidebarFooter({
       ? branding.siteUrl
       : null;
   const customSupportEmail = branding?.supportEmail?.trim() || null;
-  const hideGithub = branding?.hideGithubLink === true;
+  // The product links wait for this load's branding answer (a cache can predate the switch).
+  const hideProductLinks = !productLinks;
 
   const supportEmail = SUPPORT_LINK
     ? (customSupportEmail ??
@@ -262,10 +268,13 @@ function SidebarFooter({
   }
 
   const secondaryItems = SECONDARY_LINKS.filter(
-    (link) => !(link.id === "github" && hideGithub),
+    (link) =>
+      !((link.id === "github" || link.id === "docs") && hideProductLinks),
   ).map((link) => {
     const isCustomSite = link.id === "website" && customSiteUrl !== null;
-    const href = isCustomSite ? customSiteUrl : link.href;
+    const defaultHref =
+      typeof link.href === "function" ? link.href(i18n.language) : link.href;
+    const href = isCustomSite ? customSiteUrl : defaultHref;
     const label = isCustomSite
       ? hostnameOf(customSiteUrl)
       : // biome-ignore lint/plugin/no-dynamic-i18n-key: extracted via magic comments in src/client/lib/navigation.tsx
@@ -314,9 +323,11 @@ function SidebarVersion({ collapsed = false }: { collapsed?: boolean }) {
   const { update } = useUpdates();
   const { stale, serverVersion } = useStaleBuild();
   const confirmLeave = useConfirmLeave();
+  const productLinks = useProductLinks();
   if (!APP_VERSION) return null;
   const full = `v${APP_VERSION}`;
   const hasUpdate = update.available && !!update.latestVersion;
+  const howToUpdate = t("docsLink.updates", "how to update");
   // Edition marker: only the paid (Pro/full) edition labels itself; Free stays unlabeled.
   const isPro = !IS_FREE;
   const proLabel = t("edition.pro", "Pro");
@@ -411,7 +422,17 @@ function SidebarVersion({ collapsed = false }: { collapsed?: boolean }) {
             </span>
           )}
         </Tooltip>
-      ) : (
+      ) : null}
+      {collapsed && hasUpdate && !stale && productLinks && (
+        <Tooltip content={howToUpdate} side="right" sideOffset={10}>
+          <span className="mt-1 block">
+            <DocsLink path={DOCS_PATHS.agentsUpdates} iconOnly>
+              {howToUpdate}
+            </DocsLink>
+          </span>
+        </Tooltip>
+      )}
+      {collapsed ? null : (
         <span className="inline-flex items-center gap-1.5">
           {proBadge}
           {stale ? (
@@ -443,6 +464,11 @@ function SidebarVersion({ collapsed = false }: { collapsed?: boolean }) {
             </Tooltip>
           ) : (
             full
+          )}
+          {hasUpdate && !stale && (
+            <DocsLink path={DOCS_PATHS.agentsUpdates} compact>
+              {howToUpdate}
+            </DocsLink>
           )}
         </span>
       )}

@@ -71,6 +71,7 @@ const CATALOG = {
   rag: RAG_TOOL_NAMES.map((n) => ({ name: n })),
   toolDefinitions: [],
   mcpConnections: [],
+  dataTables: [],
   integrationInstances: [],
   knowledgeBases: [],
   codeTools: [],
@@ -109,6 +110,7 @@ function renderEditor() {
                 attributeInstructions: null,
                 labelInstructions: null,
                 updateKanbanInstructions: null,
+                priorityInstructions: null,
               }}
               catalog={CATALOG as never}
               grants={[]}
@@ -121,10 +123,14 @@ function renderEditor() {
                 target: "",
                 targetInstanceId: null,
                 instructions: "",
+                destinations: [],
+                destinationsInstanceId: null,
               }}
               setHandoff={noop}
               kanbanInstructions=""
               setKanbanInstructions={noop}
+              kanbanRequireBasis={false}
+              setKanbanRequireBasis={noop}
               customAttributeInstructions=""
               crossInboxCase={{
                 targetInboxId: "",
@@ -146,6 +152,8 @@ function renderEditor() {
               setSendImage={noop}
               resolveConversation={{ assignLabels: [] }}
               setResolveConversation={noop}
+              conversationPriority={{ instructions: "", allowed: [] }}
+              setConversationPriority={noop}
               setCustomAttributeInstructions={noop}
               labelInstructions=""
               protectedLabels=""

@@ -1,18 +1,29 @@
+import type { BaseMessage } from "@langchain/core/messages";
 import type { BaseCheckpointSaver } from "@langchain/langgraph-checkpoint";
 import { Prisma, type PrismaClient } from "@/../generated/prisma/client";
 import { decryptJson, encryptJson } from "@/api/lib/crypto";
 import logger from "@/api/lib/logger";
 import basePrisma from "@/api/lib/prisma";
 import { parseDbId } from "@/lib/db-id";
-import { runScopedOn, type TenantContext } from "@/lib/tenancy";
+import { runScopedOn, type ScopedDb, type TenantContext } from "@/lib/tenancy";
 import { armCompaction } from "@/modules/memory/compact";
 import {
   type ClaimedJob,
   dedupeKeyStartsWith,
   enqueueJob,
+  type JobRowParams,
+  upsertJobRow,
 } from "@/modules/scheduler/service";
 import { type JobResult, registerJobHandler } from "@/modules/scheduler/worker";
-import { type IngestRole, ingestMessageIntoThread } from "./ingest";
+import { getCheckpointer } from "./checkpointer";
+import {
+  type IngestRole,
+  ingestMessageIntoThread,
+  type ProactiveRecordMeta,
+} from "./ingest";
+import { heldParts } from "./ingest-dedup";
+import type { LatePart } from "./markers";
+import { buildThreadStateGraph } from "./thread-state";
 
 function sysCtx(tenantId: bigint): TenantContext {
   return { tenantId, userId: null, role: "TENANT_ADMIN" };
@@ -37,8 +48,12 @@ const DEFER_ON_TURN_MS = 60_000;
 export function ingestDedupeKey(
   graphThreadId: string,
   messageId: number,
+  record?: ProactiveRecordMeta,
 ): string {
-  return `${ingestKeyPrefix(graphThreadId)}${messageId}`;
+  const key = `${ingestKeyPrefix(graphThreadId)}${messageId}`;
+  // NOTE: a tap record shares its message id with the customer's own message, whose append would
+  // otherwise replace it in the queue.
+  return record?.tap === true ? `${key}:tap` : key;
 }
 
 // The fallback's own key, one per message like the append's.
@@ -55,10 +70,11 @@ export function ingestFallbackKeyPrefix(graphThreadId: string): string {
 }
 
 // Everything up to the message id, built in one place because three readers need the prefix: the
-// drain scans it, and the `/reset` revoke sweeps it and READS the id back off the key. A hand-written
-// copy that drifted from the key's shape would leave the revoke unable to parse any key, and its
-// unreadable case deletes, silently revoking the thread's whole queue. The trailing colon is
-// load-bearing: without it thread `…:ci:10`'s prefix also matches `…:ci:100`'s rows.
+// drain scans it, and the `/reset` revoke sweeps it and READS the id back off the key, with or
+// without a tap record's `:tap` suffix (`revokeDeleteByPrefixSql`). A hand-written copy that drifted
+// from the key's shape would leave the revoke unable to parse any key, and its unreadable case
+// deletes, silently revoking the thread's whole queue. The trailing colon is load-bearing: without
+// it thread `…:ci:10`'s prefix also matches `…:ci:100`'s rows.
 export function ingestKeyPrefix(graphThreadId: string): string {
   return `ingest:${graphThreadId}:`;
 }
@@ -90,11 +106,132 @@ export interface ArmIngestParams {
   // settles the one with the words, so one settled delivery of the event proves nothing about the
   // later update: the fallback stands down only once the owner settled as many as this route received.
   routes?: { owner: number; watcher: number };
+  // A customer message's late parts (`IngestMessageParams.lateParts`). Each block is a substring of
+  // `text`, so the payload carries only where it sits, never the words.
+  lateParts?: {
+    pending: readonly LatePart[];
+    blocks: Partial<Record<LatePart, string>>;
+  };
+  // See `IngestMessageParams.completesOnly`.
+  completesOnly?: boolean;
+  // The dispatch of a `proactive_record` (`IngestMessageParams.record`).
+  record?: ProactiveRecordMeta;
+  // The caller's transaction, for an append that has to be queued with what the caller writes. For an
+  // ordinary arm with no late parts.
+  db?: ScopedDb;
   base?: PrismaClient;
 }
 
-export async function armIngest(params: ArmIngestParams): Promise<void> {
-  const fallback = params.fallbackAfterMs !== undefined;
+const LATE_PART_NAMES: readonly LatePart[] = ["audio", "files"];
+
+// Where each block sits in the text, as `[start, end)`. A block not found in the text is left out,
+// which reads as this delivery not carrying it.
+function lateRanges(
+  text: string,
+  blocks: Partial<Record<LatePart, string>>,
+): Partial<Record<LatePart, [number, number]>> {
+  const out: Partial<Record<LatePart, [number, number]>> = {};
+  for (const part of LATE_PART_NAMES) {
+    const block = blocks[part];
+    if (block === undefined) continue;
+    const at = text.indexOf(block);
+    if (at >= 0) out[part] = [at, at + block.length];
+  }
+  return out;
+}
+
+// The parts back from the payload. A payload armed before they existed has none, and reads as whole.
+function latePartsFrom(
+  payload: Record<string, unknown>,
+  text: string,
+): ArmIngestParams["lateParts"] {
+  const pending = payload.latePending;
+  const ranges = payload.lateRanges;
+  if (!Array.isArray(pending)) return undefined;
+  const blocks: Partial<Record<LatePart, string>> = {};
+  if (ranges !== null && typeof ranges === "object" && !Array.isArray(ranges)) {
+    for (const part of LATE_PART_NAMES) {
+      const r = (ranges as Record<string, unknown>)[part];
+      if (
+        Array.isArray(r) &&
+        r.length === 2 &&
+        Number.isInteger(r[0]) &&
+        Number.isInteger(r[1])
+      ) {
+        blocks[part] = text.slice(r[0] as number, r[1] as number);
+      }
+    }
+  }
+  return {
+    pending: pending.filter((p): p is LatePart =>
+      LATE_PART_NAMES.includes(p as LatePart),
+    ),
+    blocks,
+  };
+}
+
+// This arm with what the copy still waiting for the same message carries and this one lacks. A
+// re-arm replaces the waiting row, so an older delivery arriving after a richer one (the creation's
+// placeholder after the update with the words) would otherwise put the poorer copy in its place. A
+// late block only the waiting copy has is appended to this arm's text, and a part stays pending only
+// when both lack it.
+async function withQueuedParts(
+  params: ArmIngestParams,
+  kind: "INGEST_MESSAGE" | "INGEST_FALLBACK",
+  dedupeKey: string,
+): Promise<ArmIngestParams> {
+  const mine = params.lateParts;
+  if (mine === undefined) return params;
+  const queued = await runScopedOn(
+    params.base ?? basePrisma,
+    sysCtx(params.tenantId),
+    (db) =>
+      db.schedulerJob.findFirst({
+        where: {
+          tenantId: params.tenantId,
+          kind,
+          dedupeKey,
+          status: "PENDING",
+        },
+        select: { payload: true, payloadSecret: true },
+      }),
+  );
+  if (queued?.payloadSecret == null) return params;
+  const theirs = latePartsFrom(
+    queued.payload as Record<string, unknown>,
+    decryptJson<string>(queued.payloadSecret),
+  );
+  if (theirs === undefined) return params;
+  const missing = LATE_PART_NAMES.filter(
+    (p) => mine.blocks[p] === undefined && theirs.blocks[p] !== undefined,
+  );
+  if (missing.length === 0) return params;
+  const blocks = { ...mine.blocks };
+  let text = params.text;
+  for (const p of missing) {
+    const block = theirs.blocks[p] as string;
+    blocks[p] = block;
+    text = `${text}\n${block}`;
+  }
+  return {
+    ...params,
+    text,
+    lateParts: {
+      pending: mine.pending.filter((p) => theirs.pending.includes(p)),
+      blocks,
+    },
+  };
+}
+
+export async function armIngest(armed: ArmIngestParams): Promise<void> {
+  const fallback = armed.fallbackAfterMs !== undefined;
+  const params = await withQueuedParts(
+    armed,
+    fallback ? "INGEST_FALLBACK" : "INGEST_MESSAGE",
+    fallback
+      ? ingestFallbackKey(armed.graphThreadId, armed.messageId)
+      : ingestDedupeKey(armed.graphThreadId, armed.messageId, armed.record),
+  );
   const payloadSecret = encryptJson(params.text);
   const payload = {
     instanceId: String(params.instanceId),
@@ -102,12 +239,28 @@ export async function armIngest(params: ArmIngestParams): Promise<void> {
     contactInboxId: params.contactInboxId,
     graphThreadId: params.graphThreadId,
     messageId: params.messageId,
-    role: params.role,
+    role: jobRole(params.role, params.record),
     ...(params.sentAt && Number.isFinite(params.sentAt.getTime())
       ? { sentAt: params.sentAt.toISOString() }
       : {}),
     agentId: String(params.agentId),
     compactionEnabled: params.compactionEnabled,
+    ...(params.lateParts
+      ? {
+          latePending: [...params.lateParts.pending],
+          lateRanges: lateRanges(params.text, params.lateParts.blocks),
+        }
+      : {}),
+    ...(params.completesOnly ? { completesOnly: true } : {}),
+    ...(params.record
+      ? {
+          recordDispatchId: params.record.dispatchId,
+          recordAnswerUntil: params.record.answerUntil?.toISOString() ?? null,
+          ...(params.record.sensitive === true
+            ? { recordSensitive: true }
+            : {}),
+        }
+      : {}),
     ...(fallback && params.event !== undefined ? { event: params.event } : {}),
     ...(fallback && params.routes !== undefined
       ? {
@@ -116,14 +269,14 @@ export async function armIngest(params: ArmIngestParams): Promise<void> {
         }
       : {}),
   };
-  await enqueueJob({
+  const job: JobRowParams = {
     tenantId: params.tenantId,
     // NOTE: A fallback is a kind of its own and not a deferred append: it is no memory line until it
     // runs, and then it only arms the ordinary append if none exists (`fallbackHandler`).
     kind: fallback ? "INGEST_FALLBACK" : "INGEST_MESSAGE",
     dedupeKey: fallback
       ? ingestFallbackKey(params.graphThreadId, params.messageId)
-      : ingestDedupeKey(params.graphThreadId, params.messageId),
+      : ingestDedupeKey(params.graphThreadId, params.messageId, params.record),
     // NOTE: The key names ONE message, so a re-arm is that same append being armed again, never a
     // second one. The row is also deleted on DONE (JOB_DELETE_ON_DONE), so a completed ingest
     // leaves nothing for a later arm to inherit in the first place.
@@ -138,8 +291,9 @@ export async function armIngest(params: ArmIngestParams): Promise<void> {
     // the thing that gets logged or serialized whole, and it would carry a contact's own words with it.
     payloadSecret,
     payload,
-    base: params.base,
-  });
+  };
+  if (params.db) await upsertJobRow(params.db, job);
+  else await enqueueJob({ ...job, base: params.base });
   if (!fallback) return;
   // A later arm of a fallback still waiting (a transcription update after the unread marker) carries
   // the newer text: the body is refreshed and the run time is left as it was.
@@ -200,7 +354,10 @@ function parsePayload(
     throw new Error("ingest: the job carries no message body");
   }
   const text = decryptJson<string>(payloadSecret);
-  const role = s("role");
+  const jobRoleRaw = s("role");
+  const tap = jobRoleRaw === TAP_RECORD_JOB_ROLE;
+  const refused = jobRoleRaw === REFUSED_RECORD_JOB_ROLE;
+  const role = tap || refused ? "proactive_record" : jobRoleRaw;
   const conversationId = n("conversationId");
   const contactInboxId = n("contactInboxId");
   const messageId = n("messageId");
@@ -210,7 +367,9 @@ function parsePayload(
     instanceId === null ||
     agentId === null ||
     graphThreadId === null ||
-    (role !== "customer" && role !== "human_agent") ||
+    (role !== "customer" &&
+      role !== "human_agent" &&
+      role !== "proactive_record") ||
     conversationId === null ||
     contactInboxId === null ||
     messageId === null
@@ -230,7 +389,44 @@ function parsePayload(
     // biome-ignore lint/plugin/no-bigint-cast: same payload, same guard.
     agentId: BigInt(agentId),
     compactionEnabled: payload.compactionEnabled === true,
+    lateParts: latePartsFrom(payload, text),
+    completesOnly: payload.completesOnly === true,
+    ...(role === "proactive_record"
+      ? {
+          record: {
+            dispatchId: s("recordDispatchId") ?? "",
+            answerUntil: answerUntilOf(s("recordAnswerUntil")),
+            ...(tap ? { tap: true } : {}),
+            ...(refused ? { refused: true } : {}),
+            ...(payload.recordSensitive === true ? { sensitive: true } : {}),
+          },
+        }
+      : {}),
   };
+}
+
+// The job role of a tap's record (../modules/proactive-messages/tap.ts). Its own role and not
+// `proactive_record` with a flag: a worker of the release before taps reads the three roles it knows
+// and finishes any other job without effect, while it would read a flagged `proactive_record` as the
+// send record of the tapped message's id (written as `ingest:<id>`, which every reader takes for the
+// customer's message, and acknowledged on the dispatch as the send record). Read back here as a
+// `proactive_record` with `tap`.
+const TAP_RECORD_JOB_ROLE = "proactive_tap_record";
+
+// The job role of a refused send's record, its own for the same reason: an earlier worker would write it
+// as the record of a message the customer received.
+const REFUSED_RECORD_JOB_ROLE = "proactive_refused_record";
+
+function jobRole(role: IngestRole, record?: ProactiveRecordMeta): string {
+  if (role !== "proactive_record") return role;
+  if (record?.tap === true) return TAP_RECORD_JOB_ROLE;
+  return record?.refused === true ? REFUSED_RECORD_JOB_ROLE : role;
+}
+
+function answerUntilOf(raw: string | null): Date | null {
+  if (raw === null) return null;
+  const d = new Date(raw);
+  return Number.isFinite(d.getTime()) ? d : null;
 }
 
 export async function ingestHandler(
@@ -278,7 +474,10 @@ export async function ingestHandler(
     graphThreadId: p.graphThreadId,
     messageId: p.messageId,
     text: p.text,
+    ...(p.lateParts ? { lateParts: p.lateParts } : {}),
+    ...(p.completesOnly ? { completesOnly: true } : {}),
     role: p.role,
+    ...(p.record ? { record: p.record } : {}),
     sentAt: p.sentAt,
     base,
     ...(checkpointer ? { checkpointer } : {}),
@@ -308,6 +507,19 @@ export async function ingestHandler(
       runAt: new Date(Date.now() + DEFER_ON_TURN_MS),
     };
   }
+  // A proactive message's send record is done with: the dispatch stops owing it, here and only here,
+  // so a job a worker of an earlier release dropped (it cannot read the role) leaves it owed and queued
+  // again (docs/proactive-messages.md).
+  const recordDispatch =
+    p.record?.tap === true ? "" : (p.record?.dispatchId ?? "");
+  if (/^\d+$/.test(recordDispatch))
+    await runScopedOn(base, sysCtx(tenantId), (db) =>
+      db.proactiveDispatch.updateMany({
+        // biome-ignore lint/plugin/no-bigint-cast: digits, checked above.
+        where: { id: BigInt(recordDispatch), recordIngestedAt: null },
+        data: { recordIngestedAt: new Date(), recordSecret: null },
+      }),
+    );
   // The message is in memory now, so a watcher's fallback still waiting for it has nothing left to
   // do. Left there, it would arm a second append ten minutes on, which a thread that moved past the
   // dedup window could no longer tell apart from a lost one. One already running arms an append the
@@ -494,26 +706,52 @@ async function dueOlderFallbacks(
 
 // The barrier's half of the same question (./ingest-drain.ts): a fallback still waiting whose message
 // some route already stated it appends is deleted rather than counted as owed, so a redundant one
-// does not hold compaction open until it comes due.
+// does not hold compaction open until it comes due. So is a customer message the thread already holds
+// whole (a reader's turn took it as input, with every part read): the fallback would write nothing.
+// One the thread holds only in part is kept for the part it may bring. An unreadable thread keeps it.
 export async function retireCoveredFallbacks(
   tenantId: bigint,
   graphThreadId: string,
   base: PrismaClient,
+  checkpointer?: BaseCheckpointSaver,
 ): Promise<void> {
   const waiting = await runScopedOn(base, sysCtx(tenantId), (db) =>
     db.$queryRaw<
       { id: bigint; payload: unknown; payloadSecret: string | null }[]
     >(pendingFallbacksSql(tenantId, graphThreadId)),
   );
+  // Read once per scan: a thread that cannot be read is not asked again for every fallback.
+  let channel: readonly BaseMessage[] | "unreadable" | null = null;
+  const threadHoldsWhole = async (messageId: number): Promise<boolean> => {
+    if (channel === null) {
+      try {
+        const graph = buildThreadStateGraph(
+          checkpointer ?? (await getCheckpointer()),
+        );
+        channel =
+          (
+            (
+              await graph.getState({
+                configurable: { thread_id: graphThreadId },
+              })
+            ).values as { messages?: BaseMessage[] } | undefined
+          )?.messages ?? [];
+      } catch {
+        channel = "unreadable";
+      }
+    }
+    if (channel === "unreadable") return false;
+    const held = heldParts(channel, messageId);
+    return held.mentioned && held.pending.length === 0;
+  };
   for (const row of waiting) {
-    if (
-      !(await fallbackCovered(
-        tenantId,
-        (row.payload ?? {}) as Record<string, unknown>,
-        base,
-      ))
-    )
-      continue;
+    const p = (row.payload ?? {}) as Record<string, unknown>;
+    const covered =
+      (await fallbackCovered(tenantId, p, base)) ||
+      (p.role === "customer" &&
+        typeof p.messageId === "number" &&
+        (await threadHoldsWhole(p.messageId)));
+    if (!covered) continue;
     // NOTE: only the body that was checked: a later arm refreshes the row in place (a transcription
     // update, another event), and the ledger answered about the event read above. Each arm encrypts
     // anew, so the ciphertext names the version.

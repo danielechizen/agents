@@ -1,9 +1,16 @@
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import logger from "@/api/lib/logger";
+import { markSensitiveTool, withoutValues } from "@/graph/tools/sensitive";
+import { proactiveReadsOf } from "@/lib/code-tool-proactive";
 import type { PreconditionState } from "@/modules/agents/tool-preconditions";
 import type { SideEffectErrorReporter } from "@/modules/integrations/toolpacks/types";
+import {
+  noProactiveMessage,
+  type ProactiveDataReader,
+} from "@/modules/tool-definitions/proactive-placeholder";
 import { MODEL_RESPONSE_CHAR_LIMIT } from "@/modules/tool-definitions/response-template";
 import { DEFAULT_TIMEZONE } from "../time";
+import { acted, didNothing } from "./call-scope";
 import {
   CODE_TOOL_CONTEXT_MAX_CHARS,
   CODE_TOOL_INPUT_MAX_CHARS,
@@ -32,6 +39,8 @@ export interface LoadedCodeToolDef {
   code: string;
   // A clip of what the model reads goes to the flow log at `info` instead of paging at `warn`.
   silenceTruncationAlert?: boolean;
+  // Nothing this tool is handed or answers is recorded (./sensitive.ts).
+  sensitive?: boolean;
 }
 
 export interface CodeToolDeps {
@@ -41,6 +50,9 @@ export interface CodeToolDeps {
   context?: Record<string, string>;
   // The two attribute bags, read at call time. Absent ⇒ empty bags (the playground, a test).
   loadState?: () => Promise<PreconditionState>;
+  // Reads `context.proactive.<field>` off the message that counts for THIS conversation. Absent off a
+  // real conversation: a body that reads it is then not run.
+  proactiveData?: ProactiveDataReader;
   // Injectable for tests: the sandbox itself.
   run?: typeof runSandboxedCode;
   // The turn's side-effect line (prepare.ts): a clip of what the model reads is reported through
@@ -49,7 +61,10 @@ export interface CodeToolDeps {
 }
 
 export interface CodeToolRun {
-  outcome: SandboxOutcome | { kind: "input_too_large"; chars: number };
+  outcome:
+    | SandboxOutcome
+    | { kind: "input_too_large"; chars: number }
+    | { kind: "no_proactive_message" };
   // The text the model reads, for a value; the failure sentence, otherwise.
   text: string;
   failed: boolean;
@@ -79,11 +94,29 @@ export async function runCodeToolDefinition(
       failed: false,
     };
   }
+  const reads = await proactiveReadsOf(def.code);
+  if (reads.unnamed && reads.fields.length === 0) {
+    const reason = `line ${reads.unnamed.line} reads context.proactive without naming a field`;
+    return {
+      outcome: {
+        kind: "error",
+        name: "Error",
+        message: reason,
+        logs: [],
+        ms: 0,
+      },
+      text: `${def.name} failed: ${reason}. This is the tool's own code, which its author has to fix. ${WITHOUT_IT}`,
+      failed: true,
+    };
+  }
   let state: PreconditionState;
+  let proactive: Record<string, unknown> | null = null;
   try {
     state = deps.loadState
       ? await deps.loadState()
       : { conversationAttributes: {}, contactAttributes: {} };
+    if (reads.fields.length > 0 && deps.proactiveData)
+      proactive = await deps.proactiveData(reads.fields);
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
     // The reason stays SERVER-side. Every other reason this function reports is one of ours (the
@@ -98,8 +131,16 @@ export async function runCodeToolDefinition(
       failed: true,
     };
   }
+  if (reads.fields.length > 0 && !proactive) {
+    return {
+      outcome: { kind: "no_proactive_message" },
+      text: `Could not call the tool (${noProactiveMessage(reads.fields)}).`,
+      failed: false,
+    };
+  }
   const context = {
     ...(deps.context ?? {}),
+    ...(proactive ? { proactive } : {}),
     conversationAttributes: state.conversationAttributes,
     contactAttributes: state.contactAttributes,
   };
@@ -189,13 +230,22 @@ function reportClip(
 
 export function buildCodeTool(
   def: LoadedCodeToolDef,
-  deps: CodeToolDeps = {},
+  given: CodeToolDeps = {},
 ): StructuredToolInterface {
-  return failableTool(
+  const deps: CodeToolDeps = def.sensitive
+    ? { ...given, onSideEffectError: withoutValues(given.onSideEffectError) }
+    : given;
+  const tool = failableTool(
     async (input: Record<string, unknown>) => {
       const r = await runCodeToolDefinition(def, input ?? {}, deps);
       if (r.cut && r.cut.length > 0) reportClip(def, r, deps);
-      return r.failed ? toolFailure(r.text) : r.text;
+      // The operator's code: what it returns is its answer, and only its failure is known here.
+      if (r.failed) return toolFailure(r.text);
+      // Refused before the sandbox started: the code never ran.
+      return r.outcome.kind === "input_too_large" ||
+        r.outcome.kind === "no_proactive_message"
+        ? didNothing(r.text)
+        : acted(r.text);
     },
     {
       // `sanitizeToolName`, exactly as buildHttpTool does: the row is canonicalized on write, and
@@ -206,6 +256,7 @@ export function buildCodeTool(
       schema: parseToolInputSchema(def.inputSchema),
     },
   );
+  return def.sensitive ? markSensitiveTool(tool) : tool;
 }
 
 export function buildCodeTools(

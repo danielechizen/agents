@@ -772,6 +772,8 @@ describe("the edit dialog, rendered", () => {
         });
       }
       if (path === "/api/v1/tools/1") return json({ tool });
+      if (path === "/api/v1/proactive-messages/in-use")
+        return json({ instance: {}, inUse: true });
       if (path === "/api/v1/vault") return json({ entries: vaultEntries });
       return json({ items: [], entries: [], instances: [] });
     }) as unknown as typeof fetch;
@@ -816,6 +818,25 @@ describe("the edit dialog, rendered", () => {
       });
     });
   }
+
+  test("the picker writes the field of a proactive message typed in it, and the test asks for its value", async () => {
+    await openStored();
+    const picker = screen.getAllByRole("button", {
+      name: "Insert variable",
+    })[0] as HTMLElement;
+    fireEvent.keyDown(picker, { key: "Enter" });
+    const field = await screen.findByLabelText("Field name");
+    const insert = screen.getByRole("button", { name: "Insert" });
+    expect(insert.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(field, { target: { value: "a}b" } });
+    expect(insert.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(field, { target: { value: " order id " } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await screen.findByDisplayValue(/\{\{proactive\.order id\}\}/);
+    expect(screen.queryByLabelText("Field name")).toBeNull();
+    fireEvent.click(testButton());
+    expect(await screen.findByText("proactive.order id")).toBeTruthy();
+  });
 
   // The server refuses a declared template it would not honour (400), so a Test button that ignores
   // the same check spends a REAL request against the operator's provider to be told what the box

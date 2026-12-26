@@ -41,12 +41,14 @@ export const INBOX_NATIVES = {
   private_note: "real",
   set_custom_attribute: "real",
   set_labels: "real",
+  set_conversation_priority: "real",
   resolve_conversation: "real",
   kanban_move_card: "real",
   update_kanban_task: "real",
   set_voice_preference: "real",
   update_contact: "real",
   react_to_message: "real",
+  quote_message: "real",
   send_image: "real",
   open_case_in_inbox: "real",
   skip_reply: "real",
@@ -61,9 +63,38 @@ const OBSERVED = "an observed turn reaches no customer";
 export const OBSERVER_NATIVES = {
   ...INBOX_NATIVES,
   react_to_message: unsupported(OBSERVED),
+  quote_message: unsupported(OBSERVED),
   send_image: unsupported(OBSERVED),
   // NOTE: its opening message reaches the customer in the destination inbox.
   open_case_in_inbox: unsupported(OBSERVED),
+} as const satisfies NativeHandlers;
+
+const NOTE_TURN =
+  "a note turn answers the team in a private note and changes nothing else";
+
+// A note turn (an observer started by a person's private note, docs/chatwoot.md "Notes as a
+// trigger"): the answer is a private note and NOTHING ELSE, whatever the agent was granted. The person
+// asked a question; a transfer, a resolve or a label written because of a question nobody asked to
+// act on would be the agent acting on the conversation behind the team's back. Lookups stay (the
+// clock, the calculator, and every custom tool, which this map does not cover).
+export const NOTE_TURN_NATIVES = {
+  handoff_to_human: unsupported(NOTE_TURN),
+  private_note: "real",
+  set_custom_attribute: unsupported(NOTE_TURN),
+  set_labels: unsupported(NOTE_TURN),
+  set_conversation_priority: unsupported(NOTE_TURN),
+  resolve_conversation: unsupported(NOTE_TURN),
+  kanban_move_card: unsupported(NOTE_TURN),
+  update_kanban_task: unsupported(NOTE_TURN),
+  set_voice_preference: unsupported(NOTE_TURN),
+  update_contact: unsupported(NOTE_TURN),
+  react_to_message: unsupported(OBSERVED),
+  quote_message: unsupported(OBSERVED),
+  send_image: unsupported(OBSERVED),
+  open_case_in_inbox: unsupported(OBSERVED),
+  skip_reply: unsupported(NOTE_TURN),
+  calculator: "real",
+  get_current_time: "real",
 } as const satisfies NativeHandlers;
 
 // The console playground: the operator watches the agent DECIDE, so every conversation tool keeps
@@ -75,12 +106,14 @@ export const PLAYGROUND_NATIVES = {
   private_note: "simulated",
   set_custom_attribute: "simulated",
   set_labels: "simulated",
+  set_conversation_priority: "simulated",
   resolve_conversation: "simulated",
   kanban_move_card: "simulated",
   update_kanban_task: "simulated",
   set_voice_preference: "simulated",
   update_contact: "simulated",
   react_to_message: "simulated",
+  quote_message: "simulated",
   send_image: "simulated",
   open_case_in_inbox: "simulated",
   skip_reply: "real",
@@ -101,6 +134,7 @@ export const CLIENT_CHANNEL_NATIVES = {
   resolve_conversation: unsupported(NO_HUMAN),
   set_custom_attribute: unsupported(NO_CRM),
   set_labels: unsupported(NO_CRM),
+  set_conversation_priority: unsupported(NO_CRM),
   kanban_move_card: unsupported(NO_CRM),
   update_kanban_task: unsupported(NO_CRM),
   update_contact: unsupported(NO_CRM),
@@ -109,6 +143,7 @@ export const CLIENT_CHANNEL_NATIVES = {
   open_case_in_inbox: "detached",
   set_voice_preference: unsupported(NO_CUSTOMER_MESSAGE),
   react_to_message: unsupported(NO_CUSTOMER_MESSAGE),
+  quote_message: unsupported(NO_CUSTOMER_MESSAGE),
   send_image: unsupported(NO_CUSTOMER_MESSAGE),
   skip_reply: unsupported("the host is waiting for an answer to its request"),
   calculator: "real",

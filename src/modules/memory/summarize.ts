@@ -13,8 +13,13 @@ import {
   isHumanHandback,
   isMemoryHead,
   isNudgeTurn,
+  isProactiveRecord,
+  isSystemMarker,
   isUndeliveredProactiveNote,
   isUndeliveredReplyNote,
+  isUnranToolResult,
+  pairedResults,
+  reportedNoEffect,
 } from "@/graph/markers";
 import { contentToText } from "@/graph/message-text";
 import {
@@ -124,6 +129,9 @@ export function renderTranscript(
   maxHistoryTokens: number | null = null,
 ): string {
   const lines: string[] = [];
+  // Each call is remembered by what its result says (`callOutcome`): the turn review reads this
+  // summary as a record of what was done.
+  const results = pairedResults(messages);
   for (const m of messages) {
     const type = m.getType();
     if (type === "tool") continue;
@@ -134,8 +142,18 @@ export function renderTranscript(
     // the operator's guidance; the agent's reply to it stays. DATA_FENCE catches nudges written before
     // the marker: renderNudge embeds it and sanitizeFreeText strips it from event data, so only a
     // customer typing it loses that one message from the summary.
-    if (isNudgeTurn(m) || (type === "human" && text.includes(DATA_FENCE)))
+    if (
+      isNudgeTurn(m) ||
+      (type === "human" && !isSystemMarker(m) && text.includes(DATA_FENCE))
+    )
       continue;
+    // NOTE: a proactive message's send record is what the business's system sent the customer, so it
+    // is remembered as the system's, never as the customer's words. A marked message: the fence it
+    // carries is not a sign of a nudge.
+    if (isProactiveRecord(m)) {
+      if (text) lines.push(`sistema: ${text}`);
+      continue;
+    }
     // NOTE: the hand-back note is not dialogue, so it is dropped: unmarked it would render as
     // `cliente:`, the system's words remembered as the contact's. A human agent's reply also rides as
     // a HumanMessage, so its branch is marker-gated (a chat cannot carry metadata) and only trims the
@@ -161,17 +179,46 @@ export function renderTranscript(
       if (text) lines.push(`cliente: ${text}`);
       continue;
     }
-    if (text) lines.push(`atendente: ${text}`);
-    const calls = (m as { tool_calls?: { name?: unknown }[] }).tool_calls;
-    if (Array.isArray(calls) && calls.length > 0) {
-      const names = calls
-        .map((c) => (typeof c?.name === "string" ? c.name : "?"))
+    const calls = (m as { tool_calls?: { id?: string; name: string }[] })
+      .tool_calls;
+    const outcomes = Array.isArray(calls)
+      ? calls.map((c) => ({ c, outcome: callOutcome(results.get(c)) }))
+      : [];
+    const named = (o: CallOutcome) =>
+      outcomes
+        .filter((x) => x.outcome === o)
+        .map(({ c }) => (typeof c?.name === "string" ? c.name : "?"))
         .join(", ");
-      lines.push(`atendente [usou ferramenta: ${names}]`);
-    }
+    if (text) lines.push(`atendente: ${text}`);
+    // Text beside a call that never ran ("your booking is confirmed" beside a vetoed booking) is
+    // kept, since the runtime may have recovered and sent it, and the record says that call did not
+    // run, so the text is never the only evidence that it did.
+    if (text && named("unran"))
+      lines.push(`atendente [não executou: ${named("unran")}]`);
+    if (named("ran"))
+      lines.push(`atendente [usou ferramenta: ${named("ran")}]`);
+    if (named("noEffect"))
+      lines.push(`atendente [executou sem efeito: ${named("noEffect")}]`);
+    if (named("uncertain"))
+      lines.push(`atendente [resultado incerto: ${named("uncertain")}]`);
   }
   const joined = lines.join("\n").replace(FENCE_TAG, "");
   return clipTranscript(joined, maxHistoryTokens);
+}
+
+type CallOutcome = "ran" | "unran" | "noEffect" | "uncertain";
+
+// What a call's result says about whether it ran. A refusal (vetoed, held, called off, set aside)
+// proves it did not, and a call that reported it did nothing ran with no effect, an error included.
+// Any other error, or no result at all, proves neither: it may have acted before failing, so it is
+// remembered apart from a call that answered, and its result body is still left out.
+function callOutcome(result: BaseMessage | undefined): CallOutcome {
+  if (!result) return "uncertain";
+  if (isUnranToolResult(result)) return "unran";
+  if (reportedNoEffect(result)) return "noEffect";
+  return (result as { status?: string }).status === "error"
+    ? "uncertain"
+    : "ran";
 }
 
 export async function summarizeAttendance(

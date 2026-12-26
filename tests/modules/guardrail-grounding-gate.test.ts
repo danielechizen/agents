@@ -21,12 +21,17 @@ import {
 } from "@/modules/guardrails/grounding";
 import { buildGroundingGate } from "@/modules/guardrails/grounding-gate";
 import {
+  GROUNDING_DEFAULT_SCOPE,
   type GroundingAction,
   GUARDRAILS_DEFAULTS,
   type GuardrailsConfig,
 } from "@/modules/guardrails/settings";
 import { dbProbeFailed } from "@/tests/db-gate";
 import { clearFlowLog, flowLogRows } from "../utils/flowlog";
+import {
+  EMPTY_FAILURES,
+  passRawModelFailures,
+} from "../utils/raw-model-failures";
 import { guardrailModel } from "../utils/scripted-models";
 
 // The factual-grounding check as the turn runs it: when it reviews, what each action leaves for the
@@ -307,6 +312,28 @@ describe.skipIf(!dbUp)("a reviewed turn", () => {
     ]).toEqual([false, "clean", true]);
   });
 
+  test("the agent's business scope reaches the reviewer's system message, never its user message", async () => {
+    const r = reviewer(CLEAN);
+    const scope =
+      "Explicar como pedir retorno pela conversa é orientação geral.";
+    const c = cfg("observe");
+    c.factualGrounding = { ...c.factualGrounding, scopeGuidance: scope };
+    await buildGroundingGate({
+      langfuseCfg: null,
+      clock: CLOCK,
+      cfg: c,
+      reviewer: RUNS,
+      flow: flow(),
+      makeModel: r.make,
+    })?.review(turn());
+    const [system, user] = (r.calls[0] ?? []) as BaseMessage[];
+    expect([
+      String(system?.content).includes(scope),
+      String(system?.content).includes(GROUNDING_DEFAULT_SCOPE),
+      String(user?.content).includes(scope),
+    ]).toEqual([true, false, false]);
+  });
+
   test("observe records the claims and the evidence, and leaves the reply alone", async () => {
     const r = reviewer(VIOLATED);
     const f = flow();
@@ -350,6 +377,25 @@ describe.skipIf(!dbUp)("a reviewed turn", () => {
     expect(JSON.stringify(line)).not.toContain("16h");
   });
 
+  // The bug it catches: the review reads the window the history ceiling cut, so a reply quoting a
+  // result whose marked call fell outside it had its claims logged whole with logToolValues on.
+  test("with logToolValues on, a turn that read a sensitive result outside the window logs the count, not the claims", async () => {
+    const f = flow();
+    await buildGroundingGate({
+      langfuseCfg: null,
+      clock: CLOCK,
+      cfg: cfg("observe"),
+      reviewer: RUNS,
+      flow: f,
+      makeModel: reviewer(VIOLATED).make,
+      logValues: true,
+      sensitiveRead: () => true,
+    })?.review(turn());
+    const [line] = await lines(f.turnId);
+    expect(line?.claimCount).toBe(1);
+    expect(JSON.stringify(line)).not.toContain("16h");
+  });
+
   test("revise answers with a note naming the claim", async () => {
     const gate = buildGroundingGate({
       langfuseCfg: null,
@@ -360,9 +406,35 @@ describe.skipIf(!dbUp)("a reviewed turn", () => {
       makeModel: reviewer(VIOLATED).make,
     });
     const note = await gate?.review(turn());
-    expect(note).toContain("abre às 16h");
-    expect(note).toContain(DRAFT);
+    expect(note?.feedback).toContain("abre às 16h");
+    expect(note?.feedback).toContain(DRAFT);
+    expect(note?.instruction).not.toContain("abre às 16h");
     expect(gate?.pending()).toBeNull();
+  });
+
+  // The bug it catches: a revised verdict carried no place in the turn, so a trace listed it after
+  // the rewrite and the calls the rewrite made.
+  test("a revised report names the draft's place in the turn", async () => {
+    const reports: GuardrailReport[] = [];
+    const gate = buildGroundingGate({
+      langfuseCfg: null,
+      clock: CLOCK,
+      cfg: cfg("revise"),
+      reviewer: RUNS,
+      flow: flow(),
+      makeModel: reviewer(VIOLATED).make,
+      announce: (rep) => {
+        reports.push(rep);
+      },
+    });
+    const t = turn();
+    await gate?.review(t);
+    const ids = t.flatMap(
+      (m) => (m as { tool_calls?: { id?: string }[] }).tool_calls ?? [],
+    );
+    expect(reports[0]?.outcome).toBe("revised");
+    expect(ids.at(-1)?.id).toBeTruthy();
+    expect(reports[0]?.afterCallId).toBe(ids.at(-1)?.id);
   });
 
   test("an empty rewrite leaves the Output template as the decision", async () => {
@@ -788,7 +860,9 @@ describe.skipIf(!dbUp)("a reviewed turn", () => {
     );
     const { sent } = await reviewWith([head, ...fromMemory()], 24);
     const context = sent.split("<conversation_context>\n")[1] ?? "";
-    expect(context.startsWith("memory: <atendimentos-anteriores>")).toBe(true);
+    expect(context.startsWith("memory: &lt;atendimentos-anteriores&gt;")).toBe(
+      true,
+    );
     expect(context).toContain("O cliente se chama Rui");
     expect(context.indexOf("memory:")).toBeLessThan(
       context.indexOf("customer: Que horas abrem os portões?"),
@@ -829,6 +903,33 @@ describe.skipIf(!dbUp)("a reviewed turn", () => {
     expect(held?.pending()).toEqual({ kind: "handed-off", reply: HANDOFF });
   });
 
+  test("a review that fails with an empty message is a failure too, never a clean verdict", async () => {
+    const raw = passRawModelFailures();
+    try {
+      for (const thrown of EMPTY_FAILURES) {
+        const make = (() =>
+          guardrailModel(async () => {
+            throw thrown;
+          })) as never;
+        const f = flow();
+        const held = buildGroundingGate({
+          langfuseCfg: null,
+          clock: CLOCK,
+          cfg: cfg("revise", { onFailure: "hold" }),
+          reviewer: RUNS,
+          flow: f,
+          makeModel: make,
+        });
+        await held?.review(turn());
+        expect(held?.pending()).toEqual({ kind: "handed-off", reply: HANDOFF });
+        const [line] = await lines(f.turnId);
+        expect(line).toMatchObject({ outcome: "analysis_failed", held: true });
+      }
+    } finally {
+      raw.mockRestore();
+    }
+  });
+
   test("results past the ceiling are not reviewed, and the line says why", async () => {
     const r = reviewer(VIOLATED);
     const f = flow();
@@ -842,6 +943,37 @@ describe.skipIf(!dbUp)("a reviewed turn", () => {
     })?.review(turn("catalogo", "x".repeat(GROUNDING_SOURCES_MAX + 1)));
     expect(r.calls).toHaveLength(0);
     expect((await lines(f.turnId))[0]?.outcome).toBe("sources_too_large");
+  });
+
+  test("results under the ceiling that pass it once escaped are not reviewed either", async () => {
+    const r = reviewer(VIOLATED);
+    const f = flow();
+    await buildGroundingGate({
+      langfuseCfg: null,
+      clock: CLOCK,
+      cfg: cfg("observe"),
+      reviewer: RUNS,
+      flow: f,
+      makeModel: r.make,
+    })?.review(turn("catalogo", "<".repeat(GROUNDING_SOURCES_MAX / 4 + 1)));
+    expect(r.calls).toHaveLength(0);
+    const [line] = await lines(f.turnId);
+    expect(line?.outcome).toBe("sources_too_large");
+    expect(line?.resultChars).toBe((GROUNDING_SOURCES_MAX / 4 + 1) * 4);
+  });
+
+  test("the size on the line is the escaped size the ceiling compares", async () => {
+    const f = flow();
+    await buildGroundingGate({
+      langfuseCfg: null,
+      clock: CLOCK,
+      cfg: cfg("observe"),
+      reviewer: RUNS,
+      flow: f,
+      makeModel: reviewer(CLEAN).make,
+    })?.review(turn("catalogo", "Portões: <18h> & Pista"));
+    const [line] = await lines(f.turnId);
+    expect(line?.resultChars).toBe("Portões: &lt;18h&gt; &amp; Pista".length);
   });
 
   test("a reviewer the resolver refused is reported with its reason, never as clean", async () => {

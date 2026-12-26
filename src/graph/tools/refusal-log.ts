@@ -6,6 +6,8 @@ import { ToolInputParsingException } from "@langchain/core/tools";
 import { toJsonSchema } from "@langchain/core/utils/json_schema";
 import { emitFlowEvent, type FlowContext } from "@/modules/flowlog/service";
 import { type DeclaredKeys, describeShape } from "@/modules/flowlog/shape";
+import { basisArgOf } from "./declared-basis";
+import { isSensitiveTool } from "./sensitive";
 
 // THE CALL THE SCHEMA REFUSED. LangChain validates arguments inside `StructuredTool.call` BEFORE the
 // callback manager exists, so `ToolFlowLogger` never sees the refusal; `ToolNode` answers the model
@@ -39,8 +41,13 @@ function declarationOf(tool: StructuredToolInterface): Declared {
     if (!props || typeof props !== "object") {
       return { keys: null, required: [], types: {} };
     }
+    // A native write's declared basis is required in the declaration and never refuses a call,
+    // absent or in any type. It stays out of what a refusal can be about, or every call refused
+    // for another argument would also be reported as missing it.
+    const never = basisArgOf(tool.name);
     const types: Record<string, readonly string[]> = {};
     for (const [name, spec] of Object.entries(props)) {
+      if (name === never) continue;
       const t = spec?.type;
       if (typeof t === "string") types[name] = [t];
       else if (Array.isArray(t))
@@ -49,7 +56,9 @@ function declarationOf(tool: StructuredToolInterface): Declared {
     return {
       keys: new Set(Object.keys(props)),
       required: Array.isArray(schema.required)
-        ? schema.required.filter((x): x is string => typeof x === "string")
+        ? schema.required.filter(
+            (x): x is string => typeof x === "string" && x !== never,
+          )
         : [],
       types,
     };
@@ -132,7 +141,7 @@ function refusedParams(
   };
 }
 
-function isSchemaRefusal(err: unknown): boolean {
+export function isSchemaRefusal(err: unknown): boolean {
   if (err instanceof ToolInputParsingException) return true;
   // Belt and braces for a duplicated `@langchain/core` in the tree, where `instanceof` answers false
   // across copies. The class is declared as an unnamed class expression, so its inferred name is the
@@ -172,15 +181,17 @@ export function logSchemaRefusals(
   logValues: boolean,
 ): StructuredToolInterface[] {
   if (!flow) return tools;
-  const describe = logValues
-    ? (value: unknown) => value
-    : (value: unknown, declared: DeclaredKeys) =>
-        describeShape(value, declared);
   return tools.map((inner) => {
     if ((inner as unknown as Record<symbol, unknown>)[WATCHED] === true) {
       return inner;
     }
     const d = declarationOf(inner);
+    // A tool marked sensitive is described by shape whatever the switch says.
+    const describe =
+      logValues && !isSensitiveTool(inner)
+        ? (value: unknown) => value
+        : (value: unknown, declared: DeclaredKeys) =>
+            describeShape(value, declared);
     // DELEGATION through the prototype, not a second `tool()`. See `guardedTool`'s note: the
     // prototype carries name, description and schema unchanged, only `invoke` is shadowed, and a
     // call that parses reaches exactly the run it would have had without any of this (including its

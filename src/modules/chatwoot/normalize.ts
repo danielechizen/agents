@@ -3,14 +3,21 @@ import {
   type AdditionalContactField,
 } from "@/modules/chatwoot/contact-fields";
 import { closedByTheAgentSide } from "@/modules/conversations/resolution-origin";
+import { adReferralFrom } from "./ad-referral";
 import {
+  CHATWOOT_ACTIVITY_NOTE_KEY,
   CHATWOOT_PLATFORM_SENT_KEY,
   CHATWOOT_REPLY_BY_OPERATOR_KEY,
   CHATWOOT_REPLY_TEXT_KEY,
   CHATWOOT_SEND_ID_KEY,
 } from "./constants";
 import { bodyImagesBesides, emailBodyImageUrlsFrom } from "./email-body-images";
-import type { RenderableLocation, RenderableMessage } from "./render";
+import {
+  type AttendantRenderable,
+  cleanTranscription,
+  type RenderableLocation,
+  type RenderableMessage,
+} from "./render";
 import type {
   NormalizedChatwootAttachment,
   NormalizedChatwootEvent,
@@ -239,6 +246,7 @@ export function normalizeChatwootEvent(
           }))
         : undefined,
       inReplyTo: ca ? num(ca.in_reply_to) : null,
+      buttonReply: buttonReplyOf(ca?.button_reply),
       // NOTE: a reaction (WhatsApp emoji react) arrives as a message with content_attributes.is_reaction.
       // The content is the emoji; in_reply_to points at the message it reacts to.
       isReaction: ca?.is_reaction === true,
@@ -247,9 +255,11 @@ export function normalizeChatwootEvent(
       // NOTE: The Subject header of an inbound email. Read through the shared reader so
       // the delivered event and the REST page cannot disagree about what the subject is.
       emailSubject: emailSubjectFrom(ca),
+      adReferral: adReferralFrom(ca),
       emailBodyImages: emailBodyImageUrlsFrom(ca),
       imported: ca?.imported === true,
       externalError: ca ? str(ca.external_error) || null : null,
+      deliveryStatus: deliveryStatusOf(payload.status),
       replyText: ca ? str(ca[CHATWOOT_REPLY_TEXT_KEY]) || null : null,
       replyByOperator: ca?.[CHATWOOT_REPLY_BY_OPERATOR_KEY] === true,
       sendId:
@@ -257,6 +267,9 @@ export function normalizeChatwootEvent(
           ? (ca[CHATWOOT_SEND_ID_KEY] as string)
           : null,
       platformSent: ca?.[CHATWOOT_PLATFORM_SENT_KEY] === true,
+      activityNote:
+        ca?.[CHATWOOT_ACTIVITY_NOTE_KEY] !== undefined &&
+        ca?.[CHATWOOT_ACTIVITY_NOTE_KEY] !== null,
     };
   }
   if ("changed_attributes" in payload) {
@@ -606,6 +619,40 @@ export function isHumanAgentMessage(e: NormalizedChatwootEvent): boolean {
   );
 }
 
+// A PRIVATE NOTE A PERSON JUST WROTE, the observer's note trigger (docs/chatwoot.md, "Notes as a
+// trigger"). `message_created` only: an edit is not a new thing asked. The author is a USER: an agent's
+// own note, another bot's and the engine's are written by an agent bot, and an automation rule's note
+// has no sender at all. The engine's own writes are refused by their markers too (activity note,
+// send id, platform send), whoever Chatwoot names as their author.
+export function isNewHumanNote(e: NormalizedChatwootEvent): boolean {
+  return (
+    e.event === "message_created" &&
+    e.message?.messageType === "outgoing" &&
+    e.message.private === true &&
+    e.message.isReaction !== true &&
+    e.message.activityNote !== true &&
+    e.message.platformSent !== true &&
+    // Every write of the engine names itself (`fazer_ai_send_id`), on whichever token it went out:
+    // a note this engine wrote is never a person asking, even attributed to a user.
+    (e.message.sendId ?? null) === null &&
+    e.message.sender?.type === "user"
+  );
+}
+
+// A template a person on the team sent from the composer, which the occurrence reading and the
+// monitoring transcript count as that person's message (`personWrote`), so its media is read on arrival
+// like a reply's. Not a reply for the takeover or the memory: those keep `newHumanReplyRoute`.
+export function isNewPersonTemplate(e: NormalizedChatwootEvent): boolean {
+  return (
+    e.event === "message_created" &&
+    e.message?.messageType === "template" &&
+    e.message.private !== true &&
+    e.message.isReaction !== true &&
+    e.message.platformSent !== true &&
+    e.message.sender?.type === "user"
+  );
+}
+
 // message_created only, for the same reason isNewIncomingMessage is: our own attachment write-backs
 // make the fork re-dispatch a message_updated for a message already handled, and acting on those
 // would loop. An edit to an agent's reply is not a new thing said.
@@ -812,15 +859,16 @@ export function isNewHumanReplyToCustomer(
 }
 
 // The control commands an operator types into the conversation to drive the agent (matched on the
-// trimmed, case-insensitive text content; text-only by design). `/teste` activates a test agent for
-// THIS conversation; `/reset` clears its memory/state. Both are handled by the webhook gate.
+// trimmed, case-insensitive text content; text-only by design). `/teste` and `/test` are one
+// command, which activates a test agent for THIS conversation; `/reset` clears its memory/state. Both
+// are handled by the webhook gate.
 export type ControlCommand = "teste" | "reset";
 
 export function controlCommand(
   e: NormalizedChatwootEvent,
 ): ControlCommand | null {
   const lc = (e.message?.content ?? "").trim().toLowerCase();
-  if (lc === "/teste") return "teste";
+  if (lc === "/teste" || lc === "/test") return "teste";
   if (lc === "/reset") return "reset";
   return null;
 }
@@ -872,6 +920,27 @@ export function awaitsTranscription(n: NormalizedChatwootEvent): boolean {
   return !(audios[0]?.transcribedText || n.message?.transcribedText);
 }
 
+// Whether a turn on this message would have its WORDS, narrower than whether a turn ran over it. A
+// voice note is a placeholder until STT writes back, and a flush can invoke in that window
+// (docs/stt.md, "Known limits"); recording that turn as covered would suppress the ingest the
+// write-back arms. Only the note's transcript, after the cleaner, counts: text that came with the note
+// may be a caption with the speech still to come (`awaitsTranscription`), and claiming it would lose
+// the speech, while leaving it open costs at most a duplicate line. Audio is the FILE TYPE, never STT
+// eligibility: an attachment whose url has not landed is still a placeholder.
+export function turnHadTheWords(
+  m: Pick<RenderableMessage, "attachmentTypes" | "transcribedText">,
+): boolean {
+  return (
+    !m.attachmentTypes.includes("audio") ||
+    cleanTranscription(m.transcribedText ?? "") !== ""
+  );
+}
+
+// The question above for one webhook message, asked of what the agent would read for it.
+export function messageHadTheWords(n: NormalizedChatwootEvent): boolean {
+  return turnHadTheWords(incomingRenderable(n));
+}
+
 // THE ONE MAPPING FROM A NORMALIZED EVENT TO WHAT THE AGENT WOULD READ, asked by the turn, by the
 // spend-ceiling gate (would this message reach a model at all? `runAgentTurn` skips one that renders
 // to nothing before any billed call) and by `ingestUnhandledMessage` (what to fold into memory for a
@@ -882,6 +951,7 @@ export function incomingRenderable(
   return {
     text: n.message?.content ?? "",
     transcribedText: n.message?.transcribedText,
+    transcriptionUnavailable: n.message?.transcriptionUnavailable,
     imageDescription: n.message?.imageDescription,
     extractedText: n.message?.extractedText,
     attachmentsUnread: n.message?.attachmentsUnread,
@@ -894,6 +964,37 @@ export function incomingRenderable(
     inReplyTo: n.message?.inReplyTo,
     isReaction: n.message?.isReaction,
     emailSubject: n.message?.emailSubject,
+    adReferral: n.message?.adReferral,
+  };
+}
+
+// The attendant's counterpart of `incomingRenderable`, the one mapping every reader of an outgoing
+// message shares: the reading the pass put on the event, else what an earlier pass left on the
+// attachments (a redelivery, or a message read back over REST).
+export function attendantRenderable(
+  n: NormalizedChatwootEvent,
+): AttendantRenderable {
+  const attachments = n.message?.attachments ?? [];
+  const joined = (values: (string | null | undefined)[]) =>
+    values
+      .map((v) => (v ?? "").trim())
+      .filter(Boolean)
+      .join("\n\n") || null;
+  return {
+    text: n.message?.content ?? "",
+    attachmentTypes: attachments
+      .map((a) => a.fileType)
+      .filter((t): t is string => t !== null),
+    transcribedText:
+      n.message?.transcribedText ??
+      attachments.find((a) => a.transcribedText)?.transcribedText,
+    imageDescription:
+      n.message?.imageDescription ||
+      joined(attachments.map((a) => a.imageDescription)),
+    extractedText:
+      n.message?.extractedText ||
+      joined(attachments.map((a) => a.extractedText)),
+    attachmentsUnread: n.message?.attachmentsUnread,
   };
 }
 
@@ -1087,4 +1188,28 @@ function additionalContactFields(sender: Record<string, unknown>): {
   const out: Partial<Record<AdditionalContactField, string | null>> = {};
   for (const key of ADDITIONAL_CONTACT_FIELDS) out[key] = str(bag[key]) || null;
   return { additionalAttributes: out };
+}
+
+const DELIVERY_STATUSES = new Set(["sent", "delivered", "read", "failed"]);
+
+// A message's delivery status as Chatwoot names it, or null for anything else.
+function deliveryStatusOf(raw: unknown): string | null {
+  return typeof raw === "string" && DELIVERY_STATUSES.has(raw) ? raw : null;
+}
+
+// The button a customer tapped, as the fork records it, or null for anything that is not one.
+export function buttonReplyOf(
+  raw: unknown,
+): { type: string; id: string; title: string } | null {
+  if (!isRecord(raw)) return null;
+  const type = typeof raw.type === "string" ? raw.type : "";
+  const id =
+    typeof raw.id === "string"
+      ? raw.id
+      : typeof raw.id === "number"
+        ? String(raw.id)
+        : "";
+  const title = typeof raw.title === "string" ? raw.title : "";
+  if (type === "" || (id === "" && title === "")) return null;
+  return { type, id: id || title, title };
 }

@@ -29,6 +29,7 @@ import {
 // translate('errors.credentialKindUnusableOutbound', 'The "{{kind}}" credential type is read inside this product and is never sent to another service, so it cannot authenticate a request. Pick a different credential.')
 // translate('errors.emptyVaultSecret', 'A vault secret must not be empty.')
 // translate('errors.invalidSecretType', 'That secret type is not valid.')
+// translate('errors.vaultBaseUrlProactive', 'The base URL of a credential cannot use proactive.<field>. Write it in the URL of the tool.')
 // translate('errors.invalidVaultBaseUrl', 'Base URL must be a valid http(s) URL')
 // translate('errors.invalidVaultName', 'Name must be 1 to 128 characters')
 // translate('errors.invalidVaultParamName', 'Param name contains invalid characters')
@@ -36,6 +37,10 @@ import {
 // translate('errors.invalidVaultValue', 'The secret value must be an object for this credential type')
 // translate('errors.vaultFieldRequired', 'The "{{field}}" field must not be empty')
 // translate('errors.vaultFieldUnknown', 'This credential type has no field called "{{field}}"')
+// translate('errors.vaultFieldTooShort', 'The "{{field}}" field must be at least {{min}} characters long, so it can be removed from tool responses without matching ordinary text.')
+// translate('errors.vaultFieldCount', 'A multi-field credential holds from 1 to {{max}} fields.')
+// translate('errors.vaultFieldsUnreadable', 'The attached multi-field credential cannot be read: its stored value does not decrypt, or is not a map of text fields. Fill it again in the vault.')
+// translate('errors.vaultFieldName', 'The field name "{{field}}" may use only letters, digits and _ (up to 64 characters), since a tool reads it by that name (secret.<field>).')
 // translate('errors.vaultBaseUrlRequired', 'This credential type requires a base URL.')
 // translate('errors.vaultLeafBaseUrl', 'The ERP base URL {{problem}}.')
 // translate('errors.vaultBaseUrlNotApplicable', 'The "{{kind}}" credential type does not use a base URL. The types that do are: {{kinds}}.')
@@ -45,6 +50,8 @@ import {
 // translate('errors.vaultRefNotFound', 'That vault reference does not point to any credential: {{ref}}')
 // translate('errors.vaultFieldWhitespace', 'The "{{field}}" field must not begin or end with a space or line break. Remove it and save again.')
 // translate('errors.vaultSecretWhitespace', 'A vault secret must not begin or end with a space or line break. Remove it and save again.')
+// translate('errors.vaultFieldIllFormed', 'The "{{field}}" field holds an invalid character (an unpaired UTF-16 surrogate) that cannot be sent to the provider. Type or paste the value again and save.')
+// translate('errors.vaultSecretIllFormed', 'A vault secret holds an invalid character (an unpaired UTF-16 surrogate) that cannot be sent to the provider. Type or paste the value again and save.')
 
 function ctxOrThrow(ctx: TenantContext | null): TenantContext {
   if (!ctx) throw new ForbiddenError();

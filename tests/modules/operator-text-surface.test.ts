@@ -52,13 +52,17 @@ const HUGE = "x".repeat(EXTRACTION_PROMPT_MAX + 1);
 // Every block, each carrying text over its cap, for the SECOND direction: what the walker yields at
 // runtime. It catches a site whose source spelling this file misread, which the scan cannot see.
 const EVERY_BLOCK = {
-  handoff: { instructions: HUGE },
+  handoff: {
+    instructions: HUGE,
+    destinations: [{ name: HUGE, description: HUGE }],
+  },
   availability: { awayMessage: HUGE },
   contactAuth: { denyMessage: HUGE },
   kanban: { instructions: HUGE },
   toolGuidance: Object.fromEntries(NATIVE_TOOL_NAMES.map((n) => [n, HUGE])),
   guardrails: {
     customPolicy: HUGE,
+    factualGrounding: { scopeGuidance: HUGE },
     input: { templateMessage: HUGE, handoffMessage: HUGE },
     output: {
       templateMessage: HUGE,
@@ -83,6 +87,7 @@ const collapseYielded = (path: string): string =>
     .replace(/^toolGuidance\..+$/, "toolGuidance.*")
     .replace(/^guardrails\.(input|output)\./, "guardrails.*.")
     .replace(/^followUp\.steps\[\d+\]\./, "followUp.steps[*].")
+    .replace(/^handoff\.destinations\[\d+\]\./, "handoff.destinations[*].")
     .replace(
       /^snoozedFollowUp\.cadences\[\d+\]\.steps\[\d+\]\./,
       "snoozedFollowUp.cadences[*].steps[*].",

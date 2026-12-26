@@ -27,7 +27,14 @@ import {
   UserRoundCheck,
   Volume2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button,
@@ -45,9 +52,14 @@ import {
   Select,
   SwitchField,
   Textarea,
+  useHoldSave,
 } from "@/client/components";
 import { Markdown } from "@/client/components/Markdown";
 import { useTtsCheckInfo } from "@/client/contexts/AuthContext";
+import {
+  ChatwootTargetsWarning,
+  useChatwootTargets,
+} from "@/client/hooks/useChatwootTargets";
 import { stopSampleOf, useSamplePlayer } from "@/client/hooks/useSamplePlayer";
 import { api } from "@/client/lib/api";
 import { credentialCompat } from "@/client/lib/credentialCompat";
@@ -77,6 +89,7 @@ import {
   PROMPT_PREVIEW_CONTACT,
   type PromptRenderOpts,
 } from "@/graph/prompt";
+import { diagnoseConditionalText } from "@/graph/prompt-conditions";
 import { REPLY_AS_TEXT_TOOL } from "@/graph/tools/catalog";
 import { inRange, type NumberRange } from "@/lib/number-range";
 import { clipText } from "@/lib/text";
@@ -117,6 +130,7 @@ import {
 } from "@/modules/flowlog/settings";
 import { FOLLOW_UP_MAX_STEPS } from "@/modules/followups/settings";
 import { SNOOZED_FOLLOW_UP_MAX_LABELED_CADENCES } from "@/modules/followups/snoozed-settings";
+import type { TemplateDefinition } from "@/modules/service-window/service";
 import {
   SPOKEN_NOTICE_DEFAULT,
   TTS_CHECK_MODES,
@@ -141,6 +155,7 @@ import {
   contactAuthRuleInvalid,
 } from "./contactAuthRuleForm";
 import { watcherSectionUsed } from "./editorTabs";
+import type { FollowUpModelState } from "./followUpModelFormState";
 import { HighlightedPromptEditor } from "./HighlightedPromptEditor";
 import { type InboxLabelOption, LabelPicker } from "./LabelPicker";
 import { ModelOverrideFields } from "./ModelOverrideFields";
@@ -163,10 +178,15 @@ import {
   otherInboxesBlocksSave,
 } from "./OtherInboxesFields";
 import type { ObservationState } from "./observationFormState";
+import { ConditionIssueLine } from "./PromptConditions";
 import { Section, SectionNav } from "./SectionNav";
 import {
+  EMPTY_CHOICE,
   type ServiceWindowForm,
   ServiceWindowTemplates,
+  TemplateChoiceEditor,
+  type TemplateChoiceForm,
+  useServiceWindowTemplates,
 } from "./ServiceWindowTemplates";
 import { type SignatureSeed, signatureOnToggle } from "./signatureFormState";
 import {
@@ -189,6 +209,7 @@ import {
   ttsNormalizerPickerSource,
   ttsNormalizerProviderChanged,
 } from "./ttsFormState";
+
 import type { BehaviorRefusals, Hours } from "./types";
 
 // Transcription providers (mirror src/modules/stt/providers.ts).
@@ -366,6 +387,7 @@ export interface LimitsState {
   maxTurnsPerHour: string;
   // Same reading as maxTurnsPerHour.
   maxProactivePerDay: string;
+  allowJsonReply: boolean;
 }
 
 // The summarizer's block. The four model fields are an OVERRIDE of the agent's model: all blank is
@@ -422,6 +444,7 @@ export interface FollowUpStepState {
   assignLabels: string[]; // labels added to the conversation when this step fires
   resolve: boolean; // honored only on the last step
   ignoreAppointmentPause: boolean; // fire this step even while an appointment stands
+  template: TemplateChoiceForm | null; // sent outside the 24h window in place of the step's message
 }
 
 export interface FollowUpState {
@@ -489,6 +512,8 @@ interface BehaviorTabProps {
   mode: AgentMode;
   observation: ObservationState;
   setObservation: React.Dispatch<React.SetStateAction<ObservationState>>;
+  // A Save was pressed while the Observation block still owed a choice.
+  observationAttempted: boolean;
   modelFallback: ModelFallbackState;
   setModelFallback: React.Dispatch<React.SetStateAction<ModelFallbackState>>;
   modelFallbackCredBaseUrl: string | null;
@@ -534,6 +559,10 @@ interface BehaviorTabProps {
   setSnoozedFollowUp: React.Dispatch<
     React.SetStateAction<SnoozedFollowUpState>
   >;
+  // The follow-up turns' own model, one value for both ladders, and the endpoint its credential carries.
+  followUpModel: FollowUpModelState;
+  setFollowUpModel: React.Dispatch<React.SetStateAction<FollowUpModelState>>;
+  followUpModelCredBaseUrl: string | null;
   onScheduleSaved: (savedId: string, setter: (v: string) => void) => void;
   dirty: boolean;
   saving: boolean;
@@ -938,37 +967,7 @@ function ContactAuthTeamSelect({
   onChange: (teamId: string, instanceId: string) => void;
 }) {
   const { t } = useTranslation();
-  const [data, setData] = useState<{
-    teams: Array<{ id: number; name: string }>;
-    // Every account the agent serves, so a stored target can be checked against the one it names.
-    accounts: Array<{
-      instanceId: string;
-      accountId: number;
-      accountName: string | null;
-    }>;
-  } | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { data: d } = await api.api.v1.chatwoot["agents-teams"]({
-          agentId,
-        }).get();
-        if (!cancelled) {
-          setData(
-            d
-              ? { teams: d.teams, accounts: d.accounts }
-              : { teams: [], accounts: [] },
-          );
-        }
-      } catch {
-        if (!cancelled) setData({ teams: [], accounts: [] });
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId]);
+  const data = useChatwootTargets(agentId);
   const teams = data?.teams ?? [];
   const accounts = data?.accounts ?? [];
   const listed = teams.some((tm) => String(tm.id) === value);
@@ -980,10 +979,12 @@ function ContactAuthTeamSelect({
   // decides whether a stored target is usable, the same rule as `teamTargetUsable` in
   // modules/chatwoot/webhook.ts. Counting accounts is only the fallback for a value stored without
   // one; judged by the count alone, an agent with one inbox per account would lose its team here.
+  // That fallback counts what the runtime counts: the accounts the agent answers in, a binding to an
+  // inbox Chatwoot deleted included, not the live accounts the picker offers from.
   const storedAccount = accounts.find((a) => a.instanceId === storedInstanceId);
   const storedUsable = storedInstanceId
     ? !!storedAccount
-    : accounts.length === 1;
+    : (data?.responderAccountCount ?? 0) <= 1;
   // Only judge once the listing came back with accounts. Zero means no inbox is bound yet (or the
   // read failed), which says nothing about the target and must not cost the operator their choice.
   const judged = accounts.length > 0;
@@ -1024,27 +1025,40 @@ function ContactAuthTeamSelect({
             </option>
           ))}
         </Select>
-        {data && accounts.length !== 1 && (
+        <ChatwootTargetsWarning
+          data={data}
+          needs={["teams"]}
+          incomplete={t(
+            "editor.contactAuthTeamsUnreadable",
+            "Chatwoot did not return the teams just now, so none can be listed and a saved team is kept as it is. Reload the page to try again.",
+          )}
+        />
+        {data && !data.failed && accounts.length !== 1 && (
           <span className="text-text-muted text-xs">
             {accounts.length === 0
               ? t(
                   "editor.handoffPinnedNoInbox",
                   "Attach this agent to at least one inbox in the Channels tab first, to answer or to observe it.",
                 )
-              : keptElsewhere
+              : keptElsewhere && storedAccount
                 ? t(
                     "editor.contactAuthTeamKept",
                     "This agent serves more than one Chatwoot account, so teams cannot be listed here. The saved team belongs to {{account}} and is applied only to conversations in that account; elsewhere Chatwoot's inbox routing decides.",
                     {
                       account:
-                        storedAccount?.accountName ??
-                        `#${storedAccount?.accountId}`,
+                        storedAccount.accountName ??
+                        `#${storedAccount.accountId}`,
                     },
                   )
-                : t(
-                    "editor.contactAuthTeamMultiAccount",
-                    "This agent serves more than one Chatwoot account. A team id belongs to one account, so no team can be targeted here — Chatwoot's inbox routing decides who takes a refused conversation.",
-                  )}
+                : keptElsewhere
+                  ? t(
+                      "editor.contactAuthTeamKeptLegacy",
+                      "This agent serves more than one Chatwoot account, so teams cannot be listed here. The saved team was stored without its account and is applied because this agent answers inboxes in only one account.",
+                    )
+                  : t(
+                      "editor.contactAuthTeamMultiAccount",
+                      "This agent serves more than one Chatwoot account. A team id belongs to one account, so no team can be targeted here — Chatwoot's inbox routing decides who takes a refused conversation.",
+                    )}
           </span>
         )}
       </div>
@@ -1097,9 +1111,13 @@ function FollowUpStepsEditor({
 }) {
   const { t } = useTranslation();
   const { labels, multiAccount } = useInboxLabels(agentId);
+  const { templates, loaded } = useServiceWindowTemplates(agentId);
   return (
     <StepsEditor
       steps={followUp.steps}
+      templates={templates}
+      templatesLoaded={loaded}
+      templateKind="followup"
       setSteps={(update) =>
         setFollowUp((prev) => ({ ...prev, steps: update(prev.steps) }))
       }
@@ -1115,6 +1133,7 @@ function FollowUpStepsEditor({
         assignLabels: [],
         resolve: false,
         ignoreAppointmentPause: false,
+        template: null,
       })}
     />
   );
@@ -1122,7 +1141,8 @@ function FollowUpStepsEditor({
 
 // One ladder's step cards, shared by the follow-up and the snoozed follow-up, whose steps are the
 // same shape (one step reader on the server, one step mapper in ./followUpFormState): delay + unit,
-// instructions, labels to assign, and "resolve" on the LAST step only.
+// instructions, labels to assign, the step's own template outside the 24h window, and "resolve" on the
+// LAST step only.
 function StepsEditor({
   steps,
   setSteps,
@@ -1132,8 +1152,14 @@ function StepsEditor({
   showAppointmentPause,
   firstDelayLabel,
   newStep,
+  templates,
+  templatesLoaded,
+  templateKind,
 }: {
   steps: FollowUpStepState[];
+  templates: TemplateDefinition[];
+  templatesLoaded: boolean;
+  templateKind: "followup" | "snoozed_followup";
   setSteps: (
     update: (prev: FollowUpStepState[]) => FollowUpStepState[],
   ) => void;
@@ -1154,6 +1180,10 @@ function StepsEditor({
   const addStep = () => setSteps((prev) => [...prev, newStep()]);
   const removeStep = (index: number) =>
     setSteps((prev) => prev.filter((_, i) => i !== index));
+  // Hold Save while a step's template was added and none chosen: the save would drop it.
+  useHoldSave(
+    steps.some((s) => s.template !== null && !s.template.name.trim()),
+  );
 
   return (
     <div className="flex flex-col gap-3">
@@ -1238,6 +1268,61 @@ function StepsEditor({
               />
             </FormField>
             <FormField
+              label={t(
+                "editor.followUpStepTemplate",
+                "Template outside the 24h window",
+              )}
+              group
+              description={t(
+                "editor.followUpStepTemplateHint",
+                "Optional. Sent instead of this step's message when the customer last wrote more than 24 hours ago. Without one, the step sends this situation's template, or the default.",
+              )}
+            >
+              {step.template ? (
+                <div
+                  className="flex flex-col gap-2"
+                  data-testid={`step-template-${index}`}
+                >
+                  <TemplateChoiceEditor
+                    value={step.template}
+                    onChange={(c) => updateStep(index, { template: c })}
+                    templates={templates}
+                    loaded={templatesLoaded}
+                    kind={templateKind}
+                  />
+                  <div>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => updateStep(index, { template: null })}
+                    >
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      {t(
+                        "editor.followUpStepTemplateRemove",
+                        "Remove this step's template",
+                      )}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      updateStep(index, { template: { ...EMPTY_CHOICE } })
+                    }
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    {t(
+                      "editor.followUpStepTemplateAdd",
+                      "Use a template for this step",
+                    )}
+                  </Button>
+                </div>
+              )}
+            </FormField>
+            <FormField
               label={t("editor.followUpAssignLabel", "Assign label")}
               group
               description={t(
@@ -1320,6 +1405,7 @@ function SnoozedFollowUpEditor({
   setSnoozedFollowUp,
   issues,
   stepRefusals,
+  sharedFields,
 }: {
   agentId: string;
   snoozedFollowUp: SnoozedFollowUpState;
@@ -1330,9 +1416,13 @@ function SnoozedFollowUpEditor({
   // By cadence, then by step: the server refuses a note as
   // `snoozedFollowUp.cadences[1].steps[0].instructions`.
   stepRefusals: readonly (readonly (string | null)[])[];
+  // The schedule and the model shared with the follow-up, drawn right under the switch that turns
+  // the section on, where the follow-up draws them under its own switch.
+  sharedFields?: React.ReactNode;
 }) {
   const { t } = useTranslation();
   const { labels, multiAccount } = useInboxLabels(agentId);
+  const { templates, loaded } = useServiceWindowTemplates(agentId);
   const cadences = snoozedFollowUp.cadences;
   const hasDefault = cadences.some((c) => c.label === null);
   const labeledCount = cadences.filter((c) => c.label !== null).length;
@@ -1376,6 +1466,7 @@ function SnoozedFollowUpEditor({
       />
       {snoozedFollowUp.enabled && (
         <>
+          {sharedFields}
           <div className="flex flex-col gap-1.5">
             <SwitchField
               checked={snoozedFollowUp.signature}
@@ -1529,6 +1620,9 @@ function SnoozedFollowUpEditor({
                 )}
                 <StepsEditor
                   steps={cadence.steps}
+                  templates={templates}
+                  templatesLoaded={loaded}
+                  templateKind="snoozed_followup"
                   setSteps={(update) =>
                     updateCadence(index, (c) => ({
                       ...c,
@@ -1601,9 +1695,9 @@ export const MONITORING_SECTIONS: ReadonlySet<string> = new Set([
   "attributeContext",
   "contactAuth",
   "limits",
-  // NOTE: STT and vision run for a watcher: the receiver's `watcherReads` path runs `runEagerMedia`
-  // under the observer's own settings when that route remembers the message, so their controls and
-  // configuration warnings have to be reachable.
+  // NOTE: STT and vision run for a watcher: the receiver runs `runEagerMedia` under the observer's own
+  // settings when it is the inbox's media reader, so their controls and configuration warnings have to
+  // be reachable.
   "stt",
   "vision",
 ]);
@@ -1726,6 +1820,7 @@ export function BehaviorTab({
   mode,
   observation,
   setObservation,
+  observationAttempted,
   modelFallback,
   setModelFallback,
   modelFallbackCredBaseUrl,
@@ -1752,6 +1847,9 @@ export function BehaviorTab({
   redirectSuppressesFollowUp,
   snoozedFollowUp,
   setSnoozedFollowUp,
+  followUpModel,
+  setFollowUpModel,
+  followUpModelCredBaseUrl,
   onScheduleSaved,
   dirty,
   saving,
@@ -1774,6 +1872,19 @@ export function BehaviorTab({
   // a time or schedule name would make the signature change on every message, the one property the
   // feature exists to remove.
   const signatureRef = useRef<HTMLTextAreaElement>(null);
+  // The signature's conditions, judged against Data in context as the save judges them: the tag at
+  // fault underlined in the field, and the problem written under it.
+  const signatureConditions = useMemo(
+    () =>
+      diagnoseConditionalText(signature.text, {
+        attributes: {
+          contact: attributeContext.contact,
+          conversation: attributeContext.conversation,
+        },
+      }),
+    [signature.text, attributeContext.contact, attributeContext.conversation],
+  );
+  const signatureConditionIssueId = useId();
   // How much a SELECTION would free, since an insert REPLACES it. Tracked in state because the
   // chips' disabled state is decided at render and a selection change does not otherwise cause one:
   // without it a chip stays greyed out while the very text it would overwrite sits highlighted.
@@ -2049,6 +2160,22 @@ export function BehaviorTab({
     snoozedFollowUp,
     mode,
   );
+  // The follow-up model's endpoint checks, asked while a ladder that draws its fields is on.
+  const followUpModelShown =
+    mode !== "monitoring" && (followUp.enabled || snoozedFollowUp.enabled);
+  const followUpModelBlocksSave =
+    overrideBaseUrlInvalid(
+      followUpModel,
+      agentModel,
+      followUpModelCredBaseUrl,
+      followUpModelShown,
+    ) ||
+    overrideBaseUrlUnsupported(
+      followUpModel,
+      agentModel,
+      followUpModelCredBaseUrl,
+      followUpModelShown,
+    );
   const fallbackSource = overridePickerSource(
     fallbackOverride,
     agentModel,
@@ -2220,6 +2347,39 @@ export function BehaviorTab({
   // The follow-up's schedule (`followUpHoursId`, else the agent's main one) holds BOTH ladders, so it
   // is drawn under each one that is on: an operator with only the snoozed ladder on would otherwise
   // have no way to see or change when its reminders fire.
+  // The follow-up turns' own model, drawn in both ladders' sections like the schedule above it: one
+  // value, edited from either.
+  // Drawn like the memory's summary model: a title with a "?" holding what the model does, then the
+  // fields. `note` is a line that must stay in sight (the snoozed section's "shared" reminder).
+  const followUpModelField = (help: string, note?: string) => (
+    <div className="flex flex-col gap-3">
+      <p className="flex items-center gap-1.5 text-sm font-medium">
+        {t("editor.followUpModel", "Follow-up model")}
+        <HelpPopover
+          content={help}
+          label={t("editor.followUpModel", "Follow-up model")}
+        />
+      </p>
+      {note && <p className="text-text-secondary text-xs">{note}</p>}
+      <ModelOverrideFields
+        value={followUpModel}
+        onChange={setFollowUpModel}
+        parent={agentModel}
+        credBaseUrl={followUpModelCredBaseUrl}
+        credentialError={refusals.followUpModelCredential ?? undefined}
+        sameAsLabel={t("editor.followUpModelSameAsAgent", "Same as the agent")}
+        credentialHint={t(
+          "editor.followUpModelCredentialHint",
+          "Required when the follow-ups use another provider; without its own key, no follow-up is sent.",
+        )}
+        baseURLHint={t(
+          "editor.followUpModelBaseURLHint",
+          "Required for OpenAI-compatible endpoints, unless the credential already carries one.",
+        )}
+      />
+    </div>
+  );
+
   const followUpScheduleField = (description: string) => (
     <FormField
       label={t("editor.followUpWindowField", "Allowed schedule")}
@@ -2262,7 +2422,7 @@ export function BehaviorTab({
   );
 
   return (
-    <div className="flex grow flex-col gap-4">
+    <div className="flex grow flex-col gap-4" data-problems-root="behavior">
       <div className="flex gap-6">
         <SectionNav sections={visibleSections} />
         <div className="flex min-w-0 grow flex-col gap-4">
@@ -2270,6 +2430,7 @@ export function BehaviorTab({
             <ObservationSection
               observation={observation}
               setObservation={setObservation}
+              showErrors={observationAttempted}
             />
           )}
           <Section
@@ -3563,7 +3724,19 @@ export function BehaviorTab({
                       })
                     }
                     aria-label={t("editor.signatureText", "Signature")}
+                    conditionTags={signatureConditions.tags}
+                    aria-describedby={
+                      signatureConditions.issue
+                        ? signatureConditionIssueId
+                        : undefined
+                    }
                   />
+                  {signatureConditions.issue && (
+                    <ConditionIssueLine
+                      id={signatureConditionIssueId}
+                      issue={signatureConditions.issue}
+                    />
+                  )}
                   <div className="mt-1.5 flex flex-col gap-1.5">
                     <span className="text-text-muted text-xs">
                       {t("editor.signatureVarsHint", "Insert a variable:")}
@@ -4416,6 +4589,31 @@ export function BehaviorTab({
                 </FormField>
               )}
             </div>
+            {/* Last on the tab's operational settings: almost no agent should turn it on. */}
+            {!watcher && (
+              <div className="mt-4 flex flex-col gap-1.5">
+                <SwitchField
+                  checked={limits.allowJsonReply}
+                  onCheckedChange={(v) =>
+                    setLimits({ ...limits, allowJsonReply: v })
+                  }
+                  label={t(
+                    "editor.limitsAllowJsonReply",
+                    "Allow replies with JSON",
+                  )}
+                  help={t(
+                    "editor.limitsAllowJsonReplyHelp",
+                    "A reply with JSON is almost always a mistake: the model wrote out a tool call instead of making it, and the customer would read the raw data. The Logs record every reply held back. Turn it on only if this agent really needs to send JSON to the customer.",
+                  )}
+                />
+                <p className="text-text-muted text-xs">
+                  {t(
+                    "editor.limitsAllowJsonReplyHint",
+                    "Off, the agent does not send the customer a reply with JSON. When it can, it tries again in plain text, and if that fails, nothing is sent.",
+                  )}
+                </p>
+              </div>
+            )}
           </Section>
 
           <Section
@@ -4767,12 +4965,16 @@ export function BehaviorTab({
                   ? t("editor.observabilityFullDetailUntil", {
                       defaultValue: "On until {{when}}.",
                       when:
-                        observability.fullDetailUntil?.toLocaleString() ?? "",
+                        observability.fullDetailUntil?.toLocaleString(
+                          i18n.language,
+                        ) ?? "",
                     })
                   : t("editor.observabilityFullDetailUntilUnsaved", {
                       defaultValue: "On until {{when}} once you save.",
                       when:
-                        observability.fullDetailUntil?.toLocaleString() ?? "",
+                        observability.fullDetailUntil?.toLocaleString(
+                          i18n.language,
+                        ) ?? "",
                     })
                 : null}
             </p>
@@ -4918,6 +5120,12 @@ export function BehaviorTab({
                       "Applies to the whole sequence. Steps only fire inside this schedule.",
                     ),
                   )}
+                  {followUpModelField(
+                    t(
+                      "editor.followUpModelHelp",
+                      "The model that writes the follow-ups. By default it is the agent's own model. If the model set here cannot run, no follow-up is sent.",
+                    ),
+                  )}
                   <FollowUpStepsEditor
                     stepRefusals={refusals.followUpSteps}
                     agentId={agentId}
@@ -5014,19 +5222,32 @@ export function BehaviorTab({
               "A person on the team asks the customer for something, such as an order number or a document, and snoozes the conversation in Chatwoot until the next reply. If the customer never answers, nothing else reminds them or closes it.\n\nEach step is a reminder the agent writes on that person's behalf, with no tools; the last step can add labels and resolve. The customer answering ends the reminders.\n\nSteps fire inside the follow-up's allowed schedule. To pick the pace in one click, create a Chatwoot macro that snoozes and adds a cadence's label.",
             )}
           >
-            {snoozedFollowUp.enabled &&
-              followUpScheduleField(
-                t(
-                  "editor.snoozedFollowUpScheduleHint",
-                  "Shared with the follow-up above. Reminders only fire inside this schedule.",
-                ),
-              )}
             <SnoozedFollowUpEditor
               agentId={agentId}
               snoozedFollowUp={snoozedFollowUp}
               setSnoozedFollowUp={setSnoozedFollowUp}
               issues={snoozedIssues}
               stepRefusals={refusals.snoozedFollowUpSteps}
+              sharedFields={
+                <>
+                  {followUpScheduleField(
+                    t(
+                      "editor.snoozedFollowUpScheduleHint",
+                      "Shared with the follow-up above. Reminders only fire inside this schedule.",
+                    ),
+                  )}
+                  {followUpModelField(
+                    t(
+                      "editor.snoozedFollowUpModelHelp",
+                      "The model that writes the reminders. By default it is the agent's own model. If the model set here cannot run, no reminder is sent.",
+                    ),
+                    t(
+                      "editor.snoozedFollowUpModelShared",
+                      "The same model as the follow-up above.",
+                    ),
+                  )}
+                </>
+              }
             />
           </Section>
         </div>
@@ -5053,6 +5274,7 @@ export function BehaviorTab({
               fallbackModelMissing)) ||
           // NOTE: Asked only where the section is drawn and switched on (see its declaration).
           snoozedFollowUpInvalid ||
+          followUpModelBlocksSave ||
           otherInboxesBlocksSave(otherInboxes, mode) ||
           // NOTE: A watcher draws the gate's conditions and its endpoint's fields, so a rule or a url
           // it cannot use is said there.

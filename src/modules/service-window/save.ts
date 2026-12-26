@@ -8,10 +8,13 @@ import type { LoadChatwootClientDeps } from "@/modules/chatwoot/instance";
 import { loadAgentTemplateDefinitions } from "@/modules/chatwoot/management";
 import { REMINDER_OFFSET_RANGE } from "@/modules/integrations/calendar-config-ranges";
 import {
+  appointmentVarIn,
   configuredChoices,
   misplacedAppointmentVar,
   PROACTIVE_KINDS,
   readServiceWindowConfig,
+  stepTemplateChoices,
+  type TemplateChoice,
   templateChoiceProblem,
 } from "@/modules/service-window/service";
 
@@ -25,6 +28,62 @@ function rawServiceWindow(settings: unknown): Record<string, unknown> | null {
   return block && typeof block === "object"
     ? (block as Record<string, unknown>)
     : null;
+}
+
+// The step templates this write sets or changes: one the write leaves as it was is not re-judged.
+// Steps carry no identity, and deleting a cadence or a step moves every later one, so a choice is
+// matched by its content against the stored ones, each stored choice standing for one step: a new
+// step copying a stored choice is still a new use and is judged, and so is a choice moved from one
+// ladder to the other. A step still at its stored path claims its match first, so a refusal names
+// the copy and not the step that was left alone.
+function changedStepChoices(
+  settings: unknown,
+  stored: unknown,
+): Array<{ where: string; choice: TemplateChoice }> {
+  const storedAt = new Map<string, string>();
+  const unmatched = new Map<string, number>();
+  const keyOf = (where: string, choice: TemplateChoice) =>
+    `${where.split(".")[0]} ${JSON.stringify(choice)}`;
+  for (const { where, choice } of stepTemplateChoices(stored)) {
+    const key = keyOf(where, choice);
+    storedAt.set(where, key);
+    unmatched.set(key, (unmatched.get(key) ?? 0) + 1);
+  }
+  const take = (key: string) => {
+    const left = unmatched.get(key) ?? 0;
+    if (left > 0) unmatched.set(key, left - 1);
+    return left > 0;
+  };
+  const submitted = stepTemplateChoices(settings).map((c) => ({
+    ...c,
+    key: keyOf(c.where, c.choice),
+  }));
+  const inPlace = new Set(
+    submitted.filter((c) => storedAt.get(c.where) === c.key && take(c.key)),
+  );
+  return submitted
+    .filter((c) => !inPlace.has(c) && !take(c.key))
+    .map(({ where, choice }) => ({ where, choice }));
+}
+
+// A follow-up step has no appointment, so an appointment placeholder in its template would go out
+// empty: refused like the same placeholder on the follow-up kind.
+export function assertSettingsStepTemplates(
+  settings: unknown,
+  stored: unknown,
+): void {
+  for (const { where, choice } of changedStepChoices(settings, stored)) {
+    const placeholder = appointmentVarIn(choice);
+    if (placeholder) {
+      throw new AppError(
+        `${where}: {{${placeholder}}} is an appointment placeholder, and only appointment reminders have an appointment`,
+        400,
+        "errors.serviceWindowAppointmentVar",
+        { where, placeholder: `{{${placeholder}}}` },
+        where,
+      );
+    }
+  }
 }
 
 // Whether this write changes the block at all: an untouched block is never re-judged, so a rule
@@ -43,6 +102,7 @@ export function assertSettingsServiceWindow(
   settings: unknown,
   stored: unknown,
 ): void {
+  assertSettingsStepTemplates(settings, stored);
   if (!serviceWindowChanged(settings, stored)) return;
   const raw = rawServiceWindow(settings);
   const byKind = raw?.templates;
@@ -141,9 +201,12 @@ export async function assertServiceWindowTemplatesUsable(
       JSON.stringify(c.choice),
     ]),
   );
-  const changed = configuredChoices(readServiceWindowConfig(settings)).filter(
-    (c) => before.get(c.where) !== JSON.stringify(c.choice),
-  );
+  const changed = [
+    ...configuredChoices(readServiceWindowConfig(settings)).filter(
+      (c) => before.get(c.where) !== JSON.stringify(c.choice),
+    ),
+    ...changedStepChoices(settings, stored),
+  ];
   if (changed.length === 0) return;
   const { templates, byInbox, complete } = await loadAgentTemplateDefinitions(
     ctx,

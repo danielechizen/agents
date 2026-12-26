@@ -1,3 +1,4 @@
+import { assertConditionalTexts } from "@/modules/agents/conditional-texts";
 // Agent export/import: share an agent's full configuration across tenants and instances WITHOUT
 // ever moving a secret. A Full-distribution feature.
 //
@@ -23,18 +24,24 @@ import { normalizeExpectedStatuses } from "@/graph/tools/http-status";
 import { normalizeToolName } from "@/graph/tools/toolName";
 import { checkCodeToolSyntax } from "@/lib/code-tool-syntax";
 import { parseDbId } from "@/lib/db-id";
-import { AppError, NotFoundError } from "@/lib/errors";
+import { AppError, ConflictError, NotFoundError } from "@/lib/errors";
 import {
   hasSafeStdioCommandChars,
   isMcpStdioLauncher,
   stdioCommandLauncher,
 } from "@/lib/mcp-launchers";
-import { runScopedOn, type ScopedDb, type TenantContext } from "@/lib/tenancy";
+import {
+  runScopedOn,
+  SCOPED_SNAPSHOT_TX_OPTIONS,
+  type ScopedDb,
+  type TenantContext,
+} from "@/lib/tenancy";
 import { clipText } from "@/lib/text";
 import { auditSafe } from "@/modules/agents/audit-projection";
 import {
   type CredentialFieldTab,
   collectCredentialRefWrites,
+  credentialSectionId,
   credRefSlot,
   remapCredRefAt,
   SETTINGS_CREDENTIAL_PATHS,
@@ -59,9 +66,13 @@ import {
   type WindowSpec,
 } from "@/modules/business-hours/hours";
 import {
-  isNativeDecisionTool,
-  withoutRemovedDecisionFields,
-} from "@/modules/decisions/config";
+  type BundledDataTable,
+  bundleDataTables,
+  bundledDataTableSchema,
+  importBundledTable,
+} from "@/modules/data-tables/bundle";
+import { orBusy } from "@/modules/data-tables/store";
+import { withoutRemovedDecisionFields } from "@/modules/decisions/config";
 import { parseDocumentStyle } from "@/modules/documents/blocks";
 import { documentToolName } from "@/modules/documents/slug";
 import {
@@ -72,8 +83,13 @@ import {
 import { parseAuthoredTemplate } from "@/modules/documents/validate";
 import { disarmFullDetail } from "@/modules/flowlog/settings";
 import {
+  GROUNDING_LEGACY_STORE_SCOPE,
+  isTurnRuleOperatorToolRef,
   MAX_REFERENCE_KNOWLEDGE_BASES,
+  operatorToolRef,
+  readGuardrailsConfig,
   readReferenceKnowledgeBaseIds,
+  withTurnReviewJudgeInPlace,
 } from "@/modules/guardrails/settings";
 import {
   getCatalogEntry,
@@ -90,28 +106,38 @@ import {
 } from "@/modules/n8n-export/n8n";
 import { knowledgeBaseNameUsable } from "@/modules/rag/service";
 import { armSourceSync, parseSourceInput } from "@/modules/rag/source";
+import { readActedWhen } from "@/modules/tool-definitions/acted-when";
 import { readAppointmentDeclaration } from "@/modules/tool-definitions/appointment";
 import {
   canonicalBodyShape,
   unsupportedBodyShape,
 } from "@/modules/tool-definitions/body-shape";
 import {
-  documentHoldingToolName,
   isRagToolName,
   lockToolNames,
+  lockToolNamesShared,
+  resourceHoldingToolName,
   toolHoldingName,
   toolsUnderModelName,
   toolUnderModelName,
 } from "@/modules/tool-definitions/namespace";
 import { normalizeToolShapes } from "@/modules/tool-definitions/normalize";
 import {
+  carryToolRenames,
+  moveRuleActionsOffBuiltIns,
+  recordImportedToolName,
+  toolRenamedFrom,
+} from "@/modules/tool-definitions/rename";
+import {
   effectiveMaxResponseChars,
   storableResponseTemplate,
 } from "@/modules/tool-definitions/response-template";
 import {
+  assertProactiveNames,
+  assertSecretPlaceholdersFit,
   type HttpToolMethod,
   readHttpMethod,
-  relativeTemplateHasBase,
+  relativeTemplateProblem,
   TOOL_LABEL_MAX,
   urlTemplateProblem,
 } from "@/modules/tool-definitions/service";
@@ -140,6 +166,7 @@ import {
   AGENT_SELECT,
   type AgentDto,
   assertPromptSize,
+  declaredOperatorTools,
   dropUnusableImportedSettingsInPlace,
   normalizeAgentKind,
   requireTenant,
@@ -181,6 +208,8 @@ const exportedGrantSchema = z.discriminatedUnion("source", [
   // the slug the bundle asks for, and the grant lands as a `documentGrantNotFound` warning naming
   // it. No enabledTools: a template grant exposes exactly one tool.
   z.object({ source: z.literal("DOCUMENT"), documentTemplate: z.string() }),
+  // By slug too: it is the tool's name, and here it never changes.
+  z.object({ source: z.literal("DATA_TABLE"), dataTable: z.string() }),
 ]);
 
 // A grant whose SOURCE this build has never heard of (a newer release added it) is dropped with a
@@ -238,6 +267,8 @@ const exportedHttpToolSchema = z.object({
   expectedStatuses: z.array(z.number()).optional(),
   // Optional: a bundle from before the column carries nothing, which is what every tool declared then.
   appointment: z.record(z.string(), z.unknown()).nullable().optional(),
+  // How its response says the call acted, for a turn review rule. Optional for older bundles.
+  actedWhen: z.record(z.string(), z.unknown()).nullable().optional(),
   // The NAME of the GENERIC integration this tool hands `{{conversation_ref}}` for, bundled beside it
   // in `integrations`. By name because an id is tenant-local; optional for older bundles.
   conversationRefIntegration: z.string().nullable().optional(),
@@ -246,6 +277,9 @@ const exportedHttpToolSchema = z.object({
   // Whether a clip of this tool's response is logged at info instead of alerting. Absent or null, an
   // older bundle's case, is false: a tool alerts until its operator says otherwise.
   silenceTruncationAlert: z.boolean().nullable().optional(),
+  // Whether the tool's arguments and result are kept out of the flow log and Langfuse. Carried, since a tool the operator marked would otherwise arrive recording everything;
+  // absent or null, an older bundle's case, is false.
+  sensitive: z.boolean().nullable().optional(),
 });
 // An operator-authored code tool. The body is its wiring, the way an HTTP tool's request is, and it
 // travels so the grant points at something. No credential: the sandbox reaches nothing outside the
@@ -268,6 +302,7 @@ const exportedCodeToolSchema = z.object({
   enabled: z.boolean().optional(),
   // As on an HTTP tool: absent or null is false.
   silenceTruncationAlert: z.boolean().nullable().optional(),
+  sensitive: z.boolean().nullable().optional(),
 });
 const exportedMcpServerSchema = z.object({
   name: z.string(),
@@ -362,6 +397,8 @@ const exportedComponentsSchema = z.object({
   integrations: z.array(exportedIntegrationSchema),
   // Optional for back-compat: an export written before document templates existed simply has none.
   documentTemplates: z.array(exportedDocumentTemplateSchema).optional(),
+  // Optional for back-compat, like the two above.
+  dataTables: z.array(bundledDataTableSchema).optional(),
   knowledgeBases: z.array(exportedKnowledgeBaseSchema),
   businessHours: z.array(exportedBusinessHoursSchema).optional(),
 });
@@ -421,6 +458,37 @@ type ExportedBusinessHours = z.infer<typeof exportedBusinessHoursSchema>;
 // A structured import warning: a stable `code` the editor localizes, optional interpolation `params`,
 // and an optional deep-link `target` so the banner can offer a "review/resolve" action (mirrors the
 // config-health panel). The backend stays i18n-agnostic; all message text lives in the client locale.
+// Whether the row a reuse binds the agent to records what the bundle marked sensitive: the import never
+// changes a shared tool, so a source tool whose values were kept out of the flow log and Langfuse would
+// have them recorded here. Said as its own warning, naming the downgrade (docs/logs.md, "Sensitive
+// tools win over the switch"). Read by the row's id when the reuse already holds it; only the insert
+// that lost a race has to find the row by its model-facing name.
+async function reusedNotSensitive(
+  db: ScopedDb,
+  reused: { id: bigint } | { name: string },
+  kind: "http" | "code",
+): Promise<boolean> {
+  let id: bigint;
+  if ("id" in reused) {
+    id = reused.id;
+  } else {
+    const match = await toolUnderModelName(db, reused.name, kind);
+    if (match.kind !== "one") return false;
+    id = match.id;
+  }
+  const row =
+    kind === "http"
+      ? await db.toolDefinition.findUnique({
+          where: { id },
+          select: { sensitive: true },
+        })
+      : await db.codeToolDefinition.findUnique({
+          where: { id },
+          select: { sensitive: true },
+        });
+  return row !== null && !row.sensitive;
+}
+
 export type ImportWarningTarget =
   | { kind: "vault" }
   // An agent-level credential field (model/stt/tts/vision/guardrails): deep-links to the exact editor
@@ -432,6 +500,8 @@ export type ImportWarningTarget =
   | { kind: "mcp"; name: string }
   | { kind: "integration"; catalogType: string; name: string }
   | { kind: "document"; name: string }
+  // By slug.
+  | { kind: "dataTable"; name: string }
   | { kind: "knowledge"; name: string };
 
 export interface ImportWarning {
@@ -502,7 +572,13 @@ export function credentialFieldTargets(
   add(modelConfig.credentialRef, "general", "general-model");
   for (const { path, tab, sectionId } of SETTINGS_CREDENTIAL_PATHS) {
     const slot = credRefSlot(settings, path);
-    if (slot) add(slot.holder[slot.key], tab, sectionId);
+    if (slot) {
+      add(
+        slot.holder[slot.key],
+        tab,
+        credentialSectionId(path, sectionId, settings),
+      );
+    }
   }
   return out;
 }
@@ -511,13 +587,20 @@ export function credentialFieldTargets(
 // import warning about a stored ref name it (`settings.tts.credentialRef`). The sibling above keys
 // the same map by credential NAME, which only works while the ref is still portable — after the
 // remap there are no names left, only `vault:<id>`.
-export function fieldTargetForPath(path: string): ImportWarningTarget {
+export function fieldTargetForPath(
+  path: string,
+  settings: unknown,
+): ImportWarningTarget {
   if (path === "modelConfig.credentialRef") {
     return { kind: "agentField", tab: "general", sectionId: "general-model" };
   }
   for (const { path: p, tab, sectionId } of SETTINGS_CREDENTIAL_PATHS) {
     if (`settings.${p.join(".")}` === path) {
-      return { kind: "agentField", tab, sectionId };
+      return {
+        kind: "agentField",
+        tab,
+        sectionId: credentialSectionId(p, sectionId, settings),
+      };
     }
   }
   return { kind: "vault" };
@@ -581,6 +664,16 @@ function blankDocumentContent(data: AgentExport): AgentExport {
   // one reaches a code tool, and an export carrying it would hand it to every instance the bundle
   // lands on.
   for (const ct of clone.components?.codeTools ?? []) ct.code = "";
+  // A table's rows are tenant content like a document's text, and its descriptions and options are
+  // prose. Names, slug and types stay scanned.
+  for (const table of clone.components?.dataTables ?? []) {
+    table.description = null;
+    delete table.rows;
+    for (const c of table.columns) {
+      c.description = null;
+      c.options = [];
+    }
+  }
   // A document template's blocks and style are TENANT PROSE, exactly like a knowledge-base
   // document's text, and the scanner cannot tell an operator writing "api_key=abcdef" in a quote's
   // terms from a leaked credential. Left in, that quote makes its own agent unexportable — the
@@ -642,6 +735,141 @@ function referenceBasesByName(
 
 // In place, on the bag about to be stored: the names back to this tenant's ids, a name with no base
 // here dropped with a warning, and any id the bundle carries dropped, since it was another tenant's.
+// The grounding block always names its scope on export, blank for the default, so an import can tell a
+// bundle written before the scope existed (no key) from one that chose the default.
+function groundingScopeNamed(
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const fg = groundingBlock(settings);
+  if (!fg || "scopeGuidance" in fg) return settings;
+  const gr = settings.guardrails as Record<string, unknown>;
+  return {
+    ...settings,
+    guardrails: { ...gr, factualGrounding: { ...fg, scopeGuidance: "" } },
+  };
+}
+
+// A turn review block always names its reviewer on export, as the source reads it, since an import
+// stores a block with no `judge` without the reviewer.
+function turnReviewJudgeNamed(
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const gr = settings.guardrails;
+  if (!gr || typeof gr !== "object" || Array.isArray(gr)) return settings;
+  const tr = (gr as Record<string, unknown>).turnReview;
+  if (!tr || typeof tr !== "object" || Array.isArray(tr) || "judge" in tr)
+    return settings;
+  const judge = readGuardrailsConfig(settings).turnReview.judge;
+  return {
+    ...settings,
+    guardrails: { ...gr, turnReview: { ...tr, judge } },
+  };
+}
+
+// A turn review rule names an operator's tool by its ref (`http:<id>`), which is tenant-local, so the
+// bundle carries the tool's name instead, marked as an HTTP tool's (`http-tool:<name>`): an operator's
+// tool may carry a pack tool's name, and a bare name would come back as the pack's. A ref whose tool
+// is gone is left out: it excused nothing here and would excuse nothing there.
+const BUNDLED_HTTP_TOOL = "http-tool:";
+async function turnRuleToolsByName(
+  db: ScopedDb,
+  settings: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const gr = settings.guardrails as Record<string, unknown> | undefined;
+  const tr = gr?.turnReview as Record<string, unknown> | undefined;
+  if (!tr || !Array.isArray(tr.rules)) return settings;
+  const listOf = (r: Record<string, unknown>): unknown[] =>
+    Array.isArray(r.unlessTools)
+      ? r.unlessTools
+      : r.unlessTool == null
+        ? []
+        : [r.unlessTool];
+  const rules = tr.rules.map((r) =>
+    r && typeof r === "object" && !Array.isArray(r)
+      ? (r as Record<string, unknown>)
+      : null,
+  );
+  const ids = rules.flatMap((r) =>
+    r
+      ? listOf(r).flatMap((v) => {
+          const id = isTurnRuleOperatorToolRef(v)
+            ? parseDbId(v.slice("http:".length))
+            : null;
+          return id === null ? [] : [id];
+        })
+      : [],
+  );
+  if (ids.length === 0) return settings;
+  const rows = await db.toolDefinition.findMany({
+    where: { id: { in: [...new Set(ids)] } },
+    select: { id: true, name: true },
+  });
+  const nameByRef = new Map(
+    rows.map((t) => [operatorToolRef(t.id), `${BUNDLED_HTTP_TOOL}${t.name}`]),
+  );
+  const next = tr.rules.map((rule, i) => {
+    const r = rules[i];
+    if (!r) return rule;
+    const tools = listOf(r).flatMap((v) =>
+      isTurnRuleOperatorToolRef(v)
+        ? nameByRef.has(v)
+          ? [nameByRef.get(v) as string]
+          : []
+        : [v],
+    );
+    const { unlessTool: _single, ...rest } = r;
+    return Array.isArray(r.unlessTools) || r.unlessTool != null
+      ? { ...rest, unlessTools: tools }
+      : rule;
+  });
+  return {
+    ...settings,
+    guardrails: { ...gr, turnReview: { ...tr, rules: next } },
+  };
+}
+
+// The way back: each operator tool's name, as the bundle carries it, to the ref of the tool that answers
+// to it here (under the name the import stored it by, when it had to store it under another) and
+// declares when it acted. A name with none, and any ref the bundle carries (another tenant's), is
+// blanked, so the drop that follows takes it out and names its place. A bare name is left to that
+// drop too, so a product name stays the product's. In place.
+async function turnRuleToolsByRef(
+  db: ScopedDb,
+  settings: unknown,
+  renamedHttp: ReadonlyMap<string, string>,
+): Promise<void> {
+  const tr = (settings as { guardrails?: { turnReview?: unknown } } | null)
+    ?.guardrails?.turnReview as { rules?: unknown } | undefined;
+  if (!tr || !Array.isArray(tr.rules)) return;
+  const declared = await declaredOperatorTools(db);
+  const asRef = (v: unknown): unknown => {
+    const entry = typeof v === "string" ? v.trim() : v;
+    if (isTurnRuleOperatorToolRef(entry)) return "";
+    if (typeof entry !== "string" || !entry.startsWith(BUNDLED_HTTP_TOOL))
+      return v;
+    const name = entry.slice(BUNDLED_HTTP_TOOL.length);
+    // By the bundle's exact spelling, as the grants are: two bundled tools whose names normalize alike
+    // were stored under two names, and a normalized key would send both rules to one of them.
+    const ref = declared.refOfName(renamedHttp.get(name) ?? name);
+    return ref !== undefined && declared.refs.has(ref) ? ref : "";
+  };
+  for (const rule of tr.rules) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+    const r = rule as Record<string, unknown>;
+    if (Array.isArray(r.unlessTools)) r.unlessTools = r.unlessTools.map(asRef);
+    else if (r.unlessTool != null) r.unlessTool = asRef(r.unlessTool);
+  }
+}
+
+// In place: a grounding block from a bundle exported before the scope existed reviewed under the
+// previous core's store rule, so it gets that rule as its scope, as the migration gave the agents
+// stored then.
+export function legacyGroundingScopeInPlace(settings: unknown): void {
+  const fg = groundingBlock(settings);
+  if (fg && !("scopeGuidance" in fg))
+    fg.scopeGuidance = GROUNDING_LEGACY_STORE_SCOPE;
+}
+
 async function referenceBasesById(
   db: ScopedDb,
   settings: unknown,
@@ -695,10 +923,14 @@ export async function exportAgent(
   ctx: TenantContext,
   id: bigint,
   base: PrismaClient = basePrisma,
-  opts: { includeComponents?: boolean; includeDocuments?: boolean } = {},
+  opts: {
+    includeComponents?: boolean;
+    includeDocuments?: boolean;
+    includeTableRows?: boolean;
+  } = {},
 ): Promise<AgentExport> {
   requireTenant(ctx);
-  const data = await runScopedOn(base, ctx, async (db) => {
+  const read = async (db: ScopedDb) => {
     const agent = await db.agent.findUnique({
       where: { id },
       select: {
@@ -742,12 +974,14 @@ export async function exportAgent(
         mcpServerConnectionId: true,
         integrationInstanceId: true,
         documentTemplateId: true,
+        dataTableId: true,
         codeToolDefinitionId: true,
         toolDefinition: { select: { name: true } },
         codeToolDefinition: { select: { name: true } },
         mcpServerConnection: { select: { name: true } },
         integrationInstance: { select: { catalogType: true, name: true } },
         documentTemplate: { select: { slug: true } },
+        dataTable: { select: { slug: true } },
       },
     });
 
@@ -838,6 +1072,11 @@ export async function exportAgent(
             });
           }
           break;
+        case "DATA_TABLE":
+          if (g.dataTable) {
+            tools.push({ source: "DATA_TABLE", dataTable: g.dataTable.slug });
+          }
+          break;
       }
     }
 
@@ -911,6 +1150,11 @@ export async function exportAgent(
             where: { id: { in: documentTemplateIds } },
           })
         : [];
+      const dataTables = await bundleDataTables(
+        db,
+        grants.flatMap((g) => (g.dataTableId === null ? [] : [g.dataTableId])),
+        opts.includeTableRows === true,
+      );
       const allIntegrationIds = [
         ...new Set([...integrationIds, ...refIntegrationIds]),
       ];
@@ -1025,6 +1269,7 @@ export async function exportAgent(
             string,
             unknown
           > | null,
+          actedWhen: (r.actedWhen ?? null) as Record<string, unknown> | null,
           conversationRefIntegration:
             r.conversationRefIntegrationId != null
               ? (integrationNameById.get(
@@ -1033,6 +1278,7 @@ export async function exportAgent(
               : null,
           maxResponseChars: r.maxResponseChars,
           silenceTruncationAlert: r.silenceTruncationAlert,
+          sensitive: r.sensitive,
         })),
         codeTools: codeRows.map((r) => ({
           name: r.name,
@@ -1044,6 +1290,7 @@ export async function exportAgent(
           // off for a reason, and the column default would turn it back on at the destination.
           enabled: r.enabled,
           silenceTruncationAlert: r.silenceTruncationAlert,
+          sensitive: r.sensitive,
         })),
         mcpServers: mcpRows.map((r) => ({
           name: r.name,
@@ -1084,6 +1331,7 @@ export async function exportAgent(
           requiresApproval: r.requiresApproval,
           approvalTtlHours: r.approvalTtlHours,
         })),
+        dataTables,
         knowledgeBases: kbRows.map((r) => ({
           name: r.name,
           description: r.description,
@@ -1156,9 +1404,13 @@ export async function exportAgent(
       string,
       unknown
     >;
-    const settings = referenceBasesByName(
-      withoutCallsAgentId(exported),
-      kbNameById,
+    const settings = await turnRuleToolsByName(
+      db,
+      turnReviewJudgeNamed(
+        groundingScopeNamed(
+          referenceBasesByName(withoutCallsAgentId(exported), kbNameById),
+        ),
+      ),
     );
 
     // Translate component credential refs id→name (deletes the ref when the id no longer resolves).
@@ -1181,6 +1433,7 @@ export async function exportAgent(
           // than spread, so a component the rebuild forgets is exported as a grant pointing at
           // nothing and the import can only drop it with a warning.
           documentTemplates: componentsRaw.documentTemplates,
+          dataTables: componentsRaw.dataTables,
           codeTools: componentsRaw.codeTools,
           businessHours: componentsRaw.businessHours,
         }
@@ -1230,7 +1483,9 @@ export async function exportAgent(
       },
       ...(components ? { components } : {}),
     } satisfies AgentExport;
-  });
+  };
+  // One snapshot, so the rows of a table are of the columns the file declares.
+  const data = await runScopedOn(base, ctx, read, SCOPED_SNAPSHOT_TX_OPTIONS);
 
   // Belt-and-suspenders: refuse to emit if any concrete secret-shaped value slipped in (a stray
   // apiKey in modelConfig, etc.). credentialRef values are vault NAMES, which the scanner allows.
@@ -1299,9 +1554,14 @@ export async function importAgent(
   }
   const exp = parsed.data.agent;
   const components = parsed.data.components;
+  // NOTE: As a save judges them, against the selection the export carries: an import is a new agent.
+  assertConditionalTexts({
+    systemPrompt: exp.systemPrompt,
+    settings: exp.settings,
+  });
   const warnings: ImportWarning[] = [];
 
-  const imported = await runScopedOn(base, ctx, async (db) => {
+  const work = runScopedOn(base, ctx, async (db) => {
     // Recreate bundled business-hours schedules FIRST so the agent's hours / follow-up names resolve
     // below (instead of falling back to a same-name match or being left unset).
     if (components?.businessHours?.length) {
@@ -1474,7 +1734,7 @@ export async function importAgent(
         warnings.push({
           code: "credentialKindUnusable",
           params: { field: write.path, kind: facts.kind },
-          target: fieldTargetForPath(write.path),
+          target: fieldTargetForPath(write.path, settings),
         });
       }
     }
@@ -1483,6 +1743,8 @@ export async function importAgent(
     // at the keyboard and can trim it), but a bundle authored somewhere else would be rejected whole
     // over a long note, and the readers would clip it on every read anyway. Clamping also keeps the
     // imported agent saveable: an over-cap value stored here would make its first save fail.
+    legacyGroundingScopeInPlace(settings);
+    withTurnReviewJudgeInPlace(settings, undefined);
     for (const clipped of clampOversizedTextInPlace(settings)) {
       warnings.push({
         code: "guidanceClipped",
@@ -1513,14 +1775,23 @@ export async function importAgent(
     if (clearOtherInboxesInPlace(settings)) {
       warnings.push({ code: "otherInboxesCleared" });
     }
+    // The closed handoff list names teams and agents by this deployment's ids, scoped by an instance id
+    // that may match an unrelated account where the bundle lands: cleared, with its account, so the
+    // model sees the live list there until the operator picks again.
+    if (clearHandoffDestinationsInPlace(settings)) {
+      warnings.push({ code: "handoffDestinationsCleared" });
+    }
 
     // The names this bundle grants as its OWN tools, HTTP or code. Read straight off the parsed
     // bundle (no database), because it decides what a settings key MEANS: a rule keyed
     // `assign_label` on an agent that grants a custom tool of that name is about that tool, not
     // about a native that held the name in an older release.
+    // By the name the model calls them, which is how every settings key names a tool.
     const customToolNames = new Set(
       exp.tools.flatMap((g) =>
-        g && (g.source === "HTTP" || g.source === "CODE") ? [g.tool] : [],
+        g && (g.source === "HTTP" || g.source === "CODE")
+          ? [normalizeToolName(g.tool)]
+          : [],
       ),
     );
 
@@ -1535,6 +1806,7 @@ export async function importAgent(
     let renamed: RenamedComponents = {
       httpTools: new Map(),
       codeTools: new Map(),
+      refusedTables: new Set(),
     };
     if (components) {
       const resolveCredName = (
@@ -1543,11 +1815,47 @@ export async function importAgent(
         name && !isVaultIdRef(name) ? (refByName.get(name) ?? null) : null;
       renamed = await createMissingComponents(
         db,
+        ctx,
         tenantId,
         components,
         resolveCredName,
         warnings,
       );
+    }
+    // A granted tool the bundle names but the tenant no longer has under that name, because it was
+    // renamed here since the export (by an operator, or off a name that became native): the grant
+    // and every setting naming it go to the row now holding it. Not when the bundle names that row's
+    // current name for a grant of its own, or another grant already went there: two distinct tools
+    // would land on one row, and the grant stays unresolved instead, which the import reports.
+    // The rename takes this lock before it reads the agents whose references it moves, so it either
+    // commits before the names below are resolved or waits for this agent to be stored and moves its
+    // references too. Shared, so imports do not queue behind each other.
+    await lockToolNamesShared(db);
+    const bundledNames = (source: string) =>
+      new Set(
+        exp.tools.flatMap((t) =>
+          t &&
+          (t.source === "HTTP" || t.source === "CODE") &&
+          t.source === source
+            ? [normalizeToolName(t.tool)]
+            : [],
+        ),
+      );
+    for (const g of exp.tools) {
+      if (!g || (g.source !== "HTTP" && g.source !== "CODE")) continue;
+      const kind = g.source === "HTTP" ? "http" : "code";
+      const map = kind === "http" ? renamed.httpTools : renamed.codeTools;
+      if (map.has(g.tool)) continue;
+      if ((await toolUnderModelName(db, g.tool, kind)).kind !== "none")
+        continue;
+      const row = await toolRenamedFrom(db, g.tool, kind);
+      if (!row) continue;
+      const target = normalizeToolName(row.name);
+      const aliased = [...map.values()].some(
+        (n) => normalizeToolName(n) === target,
+      );
+      if (aliased || bundledNames(g.source).has(target)) continue;
+      map.set(g.tool, row.name);
     }
 
     // Import DISABLED and in TEST mode — the operator reviews, re-links any missing references +
@@ -1565,7 +1873,7 @@ export async function importAgent(
     }
     // Copied before the pass below edits it in place: the bag above is still read after the row is
     // written (`carriesRetiredTaxonomy`), and the blocks the passes above did not rebuild are shared.
-    const storable = structuredClone(
+    let storable = structuredClone(
       disarmFullDetail(
         stripRetiredLabelKeys(
           withoutRemovedDecisionFields(
@@ -1581,6 +1889,13 @@ export async function importAgent(
     // What create would refuse (a closed value outside its domain, half a fallback, a tool guard
     // that cannot parse), asked of the bag AS IT WILL BE STORED, after the renames and strips above.
     // Named one by one up to a point and counted past it: a bundle can carry thousands of entries.
+    // A rule still calling a built-in that is not a rule action has no tool behind it here, and the
+    // reader would refuse the whole block over it.
+    storable = (await moveRuleActionsOffBuiltIns(
+      db,
+      storable,
+    )) as typeof storable;
+    await turnRuleToolsByRef(db, storable, renamed.httpTools);
     const unusable = dropUnusableImportedSettingsInPlace(storable);
     let named = 0;
     for (const field of unusable.paths) {
@@ -1670,6 +1985,19 @@ export async function importAgent(
     if (e instanceof DryRunRollback) return e.result;
     throw e;
   });
+  // Creating a table waits for the workspace's other writes to its tables, such as a CSV import. The
+  // code of a wait that used up the transaction is the one of an import too slow for it, so the
+  // sentence covers both.
+  const imported = await (components?.dataTables?.length
+    ? orBusy(
+        work,
+        () =>
+          new ConflictError(
+            "the import ran out of time and nothing was imported: the file may be too large, or another change to this account's tables was still running; try again in a moment, and if it repeats, export the agent without the rows of its tables",
+            "errors.agentImportTimedOut",
+          ),
+      )
+    : work);
   // NOTE: An import can be the moment a tenant first has an inbound surface (every imported
   // integration gets a route token), and the boot arm only reaches tenants that had one then. After
   // the commit and never on a dry run; best-effort, like the arm on `createIntegrationInstance`.
@@ -2052,6 +2380,11 @@ async function storedToolName(
   taken: Set<string>,
   claimed: Set<string>,
   heldByOtherKind: (name: string) => Promise<boolean>,
+  // A row of the SAME kind under a candidate suffix is some other tool: the bundled one is not
+  // stored onto it. The row this kind was stored under before, by an earlier import or a rename,
+  // is `renamedFrom`'s, and reusing it is what keeps a second import of one bundle on one row.
+  heldBySameKind: (name: string) => Promise<boolean>,
+  renamedFrom: (name: string) => Promise<string | null>,
 ): Promise<string> {
   // The bundle's own spelling is not necessarily a name the model can be offered. A provider
   // refuses the WHOLE function list over one that is empty, spaced or past 64 characters, so an
@@ -2060,11 +2393,33 @@ async function storedToolName(
   // Normalized to the identifier the console derives from a label, which is also what makes it
   // reportable: a name that moves here moves through the same rename machinery as any other.
   const base = normalizeToolName(bundled);
+  // The row of this kind a recorded rename moved off the name, unless THIS bundle carries its current
+  // name for another of its tools (`taken` holds them): that tool would then be pushed off its own
+  // name. Reusing it is what keeps a tool renamed here since the export on one row.
+  const renamedHere = async (): Promise<string | null> => {
+    const before = await renamedFrom(base);
+    return before !== null && !taken.has(before) && !(await mustMove(before))
+      ? before
+      : null;
+  };
   // ONE loop over every kind that owns a name, because they are the same question: a name the model
   // would answer with someone else's tool. Natives and RAG are built-ins (RAG's exist whenever a
   // knowledge base is granted, and both services refuse them where a name is typed);
   // `heldByOtherKind` is the caller's — the other tool table, plus the document templates, stored
   // and bundled.
+  const mustMove = async (n: string): Promise<boolean> =>
+    isNativeToolName(n) ||
+    isRagToolName(n) ||
+    claimed.has(n) ||
+    (await heldByOtherKind(n));
+  if (!(await mustMove(base))) {
+    // A same-kind row under the name is reused by the caller. With none, the name was left by a
+    // rename here, and the row now under its new name is the bundled tool, not a new copy of it.
+    if (await heldBySameKind(base)) return base;
+    return (await renamedHere()) ?? base;
+  }
+  const before = await renamedHere();
+  if (before !== null) return before;
   let name = base;
   while (
     isNativeToolName(name) ||
@@ -2074,7 +2429,8 @@ async function storedToolName(
     // and "a_b") are not one entry twice. `claimed` carries only names a row exists under, so an
     // entry the loop skipped frees the name again.
     claimed.has(name) ||
-    (await heldByOtherKind(name))
+    (await heldByOtherKind(name)) ||
+    (name !== base && (await heldBySameKind(name)))
   ) {
     taken.add(name);
     name = renamedToolName(base, taken);
@@ -2125,6 +2481,88 @@ function readBundledTemplate(
 interface RenamedComponents {
   httpTools: Map<string, string>;
   codeTools: Map<string, string>;
+  // The slugs of the bundled tables that were not stored nor matched: a warning already says why,
+  // and no grant goes to whatever table holds the slug here.
+  refusedTables: Set<string>;
+}
+
+// The bundled tables, each created or matched by its slug. Returns the slugs of the refused ones.
+async function importTables(
+  db: ScopedDb,
+  ctx: TenantContext,
+  tenantId: bigint,
+  tables: BundledDataTable[],
+  warnings: ImportWarning[],
+): Promise<Set<string>> {
+  const refused = new Set<string>();
+  for (const table of tables) {
+    const { name, slug } = table;
+    const target = { kind: "dataTable" as const, name: slug };
+    const out = await importBundledTable(db, ctx, tenantId, table);
+    switch (out.kind) {
+      case "reused":
+        warnings.push(
+          out.differs.length > 0
+            ? {
+                code: "dataTableReusedDiffers",
+                params: { name, columns: out.differs.join(", ") },
+                target,
+              }
+            : { code: "dataTableReused", params: { name }, target },
+        );
+        if (out.notSensitive) {
+          warnings.push({
+            code: "dataTableReusedNotSensitive",
+            params: { name },
+            target,
+          });
+        }
+        if (out.off) {
+          warnings.push({
+            code: "dataTableReusedOff",
+            params: { name },
+            target,
+          });
+        }
+        break;
+      case "created":
+        if (out.name !== name.replace(/\s+/g, " ").trim()) {
+          warnings.push({
+            code: "dataTableRenamed",
+            params: { name, renamed: out.name },
+            target,
+          });
+        }
+        if (out.rowsRefused !== null) {
+          warnings.push({
+            code: "dataTableRowsRefused",
+            params: { name: out.name, reason: out.rowsRefused },
+            target,
+          });
+        }
+        break;
+      default:
+        refused.add(slug);
+        warnings.push(
+          out.kind === "incompatible"
+            ? {
+                code: "dataTableIncompatible",
+                params: { name, columns: out.columns.join(", ") },
+                target,
+              }
+            : out.kind === "toolTaken"
+              ? {
+                  code: "dataTableToolNameTaken",
+                  params: { name, tool: out.tool },
+                }
+              : {
+                  code: "dataTableInvalid",
+                  params: { name, reason: out.reason },
+                },
+        );
+    }
+  }
+  return refused;
 }
 
 // Creates the bundled components missing on the target tenant. Existing same-name components are
@@ -2135,6 +2573,7 @@ interface RenamedComponents {
 // re-indexing, surfaced by the editor's live "needs indexing" alert rather than a one-shot warning.
 async function createMissingComponents(
   db: ScopedDb,
+  ctx: TenantContext,
   tenantId: bigint,
   components: ExportedComponents,
   resolveCredName: (name: string | null | undefined) => string | null,
@@ -2145,6 +2584,14 @@ async function createMissingComponents(
   // concurrent tool create could commit into that table between the question and the insert
   // (namespace.ts). One acquisition covers every name this import claims.
   await lockToolNames(db);
+  // Before the tool loops, which then move a bundled tool off any name these tables hold.
+  const refusedTables = await importTables(
+    db,
+    ctx,
+    tenantId,
+    components.dataTables ?? [],
+    warnings,
+  );
   // The `send_<slug>` tools the bundle's own templates will publish, carried by the tool loops
   // because the templates are inserted after them. Only templates that will actually CLAIM one: a
   // template the loop below skips publishes nothing, and a tool renamed off its name would be renamed
@@ -2227,7 +2674,12 @@ async function createMissingComponents(
           // bundle's own templates count too: they are inserted after this loop, so the database
           // cannot be asked about them yet.
           bundledDocumentNames.has(n) ||
-          (await documentHoldingToolName(db, n)) !== null,
+          (await resourceHoldingToolName(db, n)) !== null,
+        async (n) => (await toolUnderModelName(db, n, "http")).kind !== "none",
+        async (n) => {
+          const row = await toolRenamedFrom(db, n, "http");
+          return row ? normalizeToolName(row.name) : null;
+        },
       ));
     chosen.set(tdef.name, name);
     taken.add(name);
@@ -2273,6 +2725,15 @@ async function createMissingComponents(
         params: { name },
         target: { kind: "tool", name },
       });
+      if (
+        tdef.sensitive &&
+        (await reusedNotSensitive(db, { id: existing }, "http"))
+      )
+        warnings.push({
+          code: "httpToolReusedNotSensitive",
+          params: { name },
+          target: { kind: "tool", name },
+        });
       continue;
     }
     // The import writes straight to the DB, so it canonicalizes authoring shapes too (a bundle
@@ -2312,13 +2773,46 @@ async function createMissingComponents(
     // And the pairing the write asks, on the row about to be stored. A relative template (`/...`)
     // with no credential base URL makes `buildHttpTool` THROW out of `buildHttpTools`, a bare `.map`
     // in the toolset literal, so the agent would lose every tool, not just this one. So it is
-    // skipped, not left to be completed later like a pending credential.
+    // skipped, not left to be completed later like a pending credential. A base URL with a
+    // placeholder in its host is skipped too: the runtime refuses every call of that tool.
     const credentialRef = resolveCredName(tdef.credentialRef);
     if (
-      !(await relativeTemplateHasBase(db, storedUrlTemplate, credentialRef))
+      (await relativeTemplateProblem(db, storedUrlTemplate, credentialRef)) !==
+      null
     ) {
       warnings.push({
         code: "httpToolUrlTemplateUnusable",
+        params: { name: tdef.name },
+        target: { kind: "tool", name: tdef.name },
+      });
+      continue;
+    }
+    // A `proactive.*` name the write refuses: the token would go out as literal text.
+    try {
+      assertProactiveNames(shapes);
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      warnings.push({
+        code: "httpToolProactiveUnusable",
+        params: { name: tdef.name },
+        target: { kind: "tool", name: tdef.name },
+      });
+      continue;
+    }
+    // The `{{secret}}` / `{{secret.<field>}}` pairing the REST and MCP writes refuse, against the
+    // credential this import resolved: a tool that renders an empty credential on every call is
+    // skipped like the unusable URL above. The check only reads, so catching its refusal leaves the
+    // import's transaction intact.
+    try {
+      await assertSecretPlaceholdersFit(
+        db,
+        { ...shapes, method },
+        credentialRef,
+      );
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      warnings.push({
+        code: "httpToolSecretUnusable",
         params: { name: tdef.name },
         target: { kind: "tool", name: tdef.name },
       });
@@ -2358,6 +2852,11 @@ async function createMissingComponents(
           // otherwise stores a declaration the runtime would silently ignore.
           appointment: (readAppointmentDeclaration(tdef.appointment) ??
             Prisma.DbNull) as unknown as Prisma.InputJsonValue,
+          // The same reader, so a declaration the runtime would not honor is not stored.
+          actedWhen: (readActedWhen(
+            tdef.actedWhen,
+            readAppointmentDeclaration(tdef.appointment),
+          ) ?? Prisma.DbNull) as unknown as Prisma.InputJsonValue,
           ackEnabled: tdef.ackEnabled,
           ackMessage: tdef.ackMessage ?? null,
           // NOTE: clamped into the band rather than refused: the service refuses, but a bundle cannot
@@ -2367,6 +2866,7 @@ async function createMissingComponents(
               ? null
               : effectiveMaxResponseChars(tdef.maxResponseChars),
           silenceTruncationAlert: tdef.silenceTruncationAlert ?? false,
+          sensitive: tdef.sensitive ?? false,
           credentialRef,
           enabled: true,
         },
@@ -2381,6 +2881,12 @@ async function createMissingComponents(
         params: { name },
         target: { kind: "tool", name },
       });
+      if (tdef.sensitive && (await reusedNotSensitive(db, { name }, "http")))
+        warnings.push({
+          code: "httpToolReusedNotSensitive",
+          params: { name },
+          target: { kind: "tool", name },
+        });
       continue;
     }
     landed();
@@ -2425,7 +2931,12 @@ async function createMissingComponents(
         async (n) =>
           (await toolsUnderModelName(db, n)).httpIds.length > 0 ||
           bundledDocumentNames.has(n) ||
-          (await documentHoldingToolName(db, n)) !== null,
+          (await resourceHoldingToolName(db, n)) !== null,
+        async (n) => (await toolUnderModelName(db, n, "code")).kind !== "none",
+        async (n) => {
+          const row = await toolRenamedFrom(db, n, "code");
+          return row ? normalizeToolName(row.name) : null;
+        },
       ));
     chosenCode.set(tdef.name, name);
     taken.add(name);
@@ -2465,6 +2976,15 @@ async function createMissingComponents(
         params: { name },
         target: { kind: "codeTool", name },
       });
+      if (
+        tdef.sensitive &&
+        (await reusedNotSensitive(db, { id: existing }, "code"))
+      )
+        warnings.push({
+          code: "codeToolReusedNotSensitive",
+          params: { name },
+          target: { kind: "codeTool", name },
+        });
       continue;
     }
     // The import writes straight to the DB (not via the service), so the schema is
@@ -2494,7 +3014,9 @@ async function createMissingComponents(
           reason:
             w.kind === "syntax"
               ? `line ${w.line}, column ${w.column}: ${w.message}`
-              : "the code never returns a value",
+              : w.kind === "proactiveRead"
+                ? `line ${w.line}: context.proactive is read without naming a field`
+                : "the code never returns a value",
         },
         target: { kind: "codeTool", name },
       });
@@ -2514,6 +3036,7 @@ async function createMissingComponents(
           code: tdef.code,
           enabled: tdef.enabled ?? true,
           silenceTruncationAlert: tdef.silenceTruncationAlert ?? false,
+          sensitive: tdef.sensitive ?? false,
         },
       ],
       skipDuplicates: true,
@@ -2527,6 +3050,12 @@ async function createMissingComponents(
         params: { name },
         target: { kind: "codeTool", name },
       });
+      if (tdef.sensitive && (await reusedNotSensitive(db, { name }, "code")))
+        warnings.push({
+          code: "codeToolReusedNotSensitive",
+          params: { name },
+          target: { kind: "codeTool", name },
+        });
       continue;
     }
     landed();
@@ -2941,7 +3470,21 @@ async function createMissingComponents(
     // A freshly created KB is silent (only reused ones warn). Imported-but-unindexed documents surface
     // through the editor's live "needs indexing" alert (config-health), not a one-shot import warning.
   }
-  return { httpTools: renamedHttpTools, codeTools: renamedCodeTools };
+  for (const [kind, map] of [
+    ["http", renamedHttpTools],
+    ["code", renamedCodeTools],
+  ] as const) {
+    for (const [from, to] of map) {
+      const row = await toolUnderModelName(db, to, kind);
+      if (row.kind === "one")
+        await recordImportedToolName(db, { kind, id: row.id, from, to });
+    }
+  }
+  return {
+    httpTools: renamedHttpTools,
+    codeTools: renamedCodeTools,
+    refusedTables,
+  };
 }
 
 // Cuts `settings.setLabels.protected` down to the ceiling, IN PLACE, and answers how many entries
@@ -3106,103 +3649,49 @@ function renameNativeToolsInProse(
 function renameNativeToolKeys(
   settings: unknown,
   renamed: RenamedComponents,
-  // The names the bundle grants as HTTP or CODE tools. A legacy native name is only legacy while
-  // nothing else answers to it: a bundle from an agent with its own tool under that name means that
-  // tool by the key, and moving the guard to the native would leave the custom tool unguarded.
+  // The names the bundle grants as HTTP or CODE tools, as the model calls them. A legacy native
+  // name is only legacy while nothing else answers to it: a bundle from an agent with its own tool
+  // under that name means that tool by the key, and moving the guard to the native would leave the
+  // custom tool unguarded.
   customToolNames: ReadonlySet<string>,
 ): unknown {
   if (!settings || typeof settings !== "object" || Array.isArray(settings))
     return settings;
-  const bag = settings as Record<string, unknown>;
   // Two moves, and the order matters. A bundle can carry BOTH a custom tool named `set_labels`
   // and the native under its old name; in one pass the native's rule finds `set_labels` taken and is
   // discarded, and the custom tool's rule stays on a key that now names the native. Settling the
-  // custom rename first empties the key. The bundle's own name is the key (what `RenamedComponents`
-  // maps), since the tool is renamed only because this import could not store it under that name.
+  // custom rename first empties the key, and it moves every reference the rename routine moves.
   const stored = new Map<string, string>();
   for (const m of [renamed.httpTools, renamed.codeTools])
     for (const [from, to] of m) if (from !== to) stored.set(from, to);
-  const moves: ((name: string) => string)[] = [
-    (name) => stored.get(name) ?? name,
-    (name) => (customToolNames.has(name) ? name : currentNativeToolName(name)),
-  ];
+  const bag = carryToolRenames(settings, stored) as Record<string, unknown>;
+  // A key the move above just settled on a custom row means that row, even when its name is one a
+  // native carried in an older release: moving it again would leave the row unguarded.
+  const settled = new Set([...stored.values()].map(normalizeToolName));
+  const legacy = (name: string): string =>
+    customToolNames.has(name) || settled.has(name)
+      ? name
+      : currentNativeToolName(name);
   let out = bag;
   for (const key of ["toolGuidance", "toolPreconditions"] as const) {
     const map = bag[key];
     if (!map || typeof map !== "object" || Array.isArray(map)) continue;
-    let entries = map as Record<string, unknown>;
+    const entries = map as Record<string, unknown>;
+    // Null-prototype, like every other reader of these bags: `__proto__` as a key on a plain
+    // object mutates the prototype instead of storing a rule.
+    const next = Object.create(null) as Record<string, unknown>;
     let touched = false;
-    for (const move of moves) {
-      // Null-prototype, like every other reader of these bags: `__proto__` as a key on a plain
-      // object mutates the prototype instead of storing a rule.
-      const next = Object.create(null) as Record<string, unknown>;
-      let movedHere = false;
-      for (const [name, value] of Object.entries(entries)) {
-        const to = move(name);
-        if (to !== name) movedHere = true;
-        // A key already carrying the destination name is not overwritten by the source's value:
-        // it is the operator's most recent word, the same rule the migration applies.
-        if (to !== name && Object.hasOwn(entries, to)) continue;
-        next[to] = value;
-      }
-      if (movedHere) {
-        entries = next;
-        touched = true;
-      }
+    for (const [name, value] of Object.entries(entries)) {
+      const to = legacy(name);
+      if (to !== name) touched = true;
+      // A key already carrying the destination name is not overwritten by the source's value:
+      // it is the operator's most recent word, the same rule the migration applies.
+      if (to !== name && Object.hasOwn(entries, to)) continue;
+      next[to] = value;
     }
-    if (touched) out = { ...out, [key]: entries };
+    if (touched) out = { ...out, [key]: next };
   }
-  return renameDecisionActionTools(out, stored);
-}
-
-// A decisions rule names a custom tool by the name the model calls it (normalizeToolName): a tool
-// the import stored under another name takes its rules with it, or they report `not_granted`.
-export function renameDecisionActionTools(
-  bag: Record<string, unknown>,
-  stored: ReadonlyMap<string, string>,
-): Record<string, unknown> {
-  const mon = bag.monitoring;
-  if (!mon || typeof mon !== "object" || Array.isArray(mon)) return bag;
-  const block = (mon as Record<string, unknown>).decisions;
-  if (!block || typeof block !== "object" || Array.isArray(block)) return bag;
-  const rules = (block as Record<string, unknown>).rules;
-  if (!Array.isArray(rules) || stored.size === 0) return bag;
-  const byModelName = new Map(
-    [...stored].map(([from, to]) => [
-      normalizeToolName(from),
-      normalizeToolName(to),
-    ]),
-  );
-  let touched = false;
-  const next = rules.map((rule) => {
-    const action =
-      rule && typeof rule === "object"
-        ? (rule as Record<string, unknown>).action
-        : undefined;
-    const tool =
-      action && typeof action === "object"
-        ? (action as Record<string, unknown>).tool
-        : undefined;
-    // A native action names the watcher's own write, never a bundled tool that shared its name.
-    const to =
-      typeof tool === "string" && !isNativeDecisionTool(tool)
-        ? byModelName.get(tool)
-        : undefined;
-    if (to === undefined || to === tool) return rule;
-    touched = true;
-    return {
-      ...(rule as Record<string, unknown>),
-      action: { ...(action as Record<string, unknown>), tool: to },
-    };
-  });
-  if (!touched) return bag;
-  return {
-    ...bag,
-    monitoring: {
-      ...(mon as Record<string, unknown>),
-      decisions: { ...(block as Record<string, unknown>), rules: next },
-    },
-  };
+  return out;
 }
 
 async function buildGrantRows(
@@ -3429,6 +3918,32 @@ async function buildGrantRows(
         });
         break;
       }
+      case "DATA_TABLE": {
+        if (renamed.refusedTables.has(g.dataTable)) break;
+        const table = await db.dataTable.findFirst({
+          where: { slug: g.dataTable },
+          select: { id: true },
+        });
+        if (!table) {
+          warnings.push({
+            code: "dataTableGrantNotFound",
+            params: { name: g.dataTable },
+            target: { kind: "dataTable", name: g.dataTable },
+          });
+          break;
+        }
+        // NOTE: two grants on one table are one, for the reason the HTTP arm gives.
+        if (rows.some((r) => r.dataTableId === table.id)) break;
+        rows.push({
+          tenantId,
+          agentId,
+          source: "DATA_TABLE",
+          dataTableId: table.id,
+          enabledTools: [],
+          knowledgeBaseIds: [],
+        });
+        break;
+      }
       case "INTEGRATION": {
         const inst = await db.integrationInstance.findFirst({
           where: { catalogType: g.catalogType, name: g.integration },
@@ -3461,7 +3976,24 @@ async function buildGrantRows(
   return rows;
 }
 
-// True when there was a selection to clear.
+// True when there were destinations to clear. The account goes whatever the list holds: an emptied
+// list keeps no account, or a later list saved without one would inherit the source's.
+function clearHandoffDestinationsInPlace(
+  settings: Record<string, unknown>,
+): boolean {
+  const block = settings.handoff;
+  if (!block || typeof block !== "object" || Array.isArray(block)) return false;
+  const b = block as Record<string, unknown>;
+  const had = Array.isArray(b.destinations) && b.destinations.length > 0;
+  if (!had && b.destinationsInstanceId == null) return false;
+  settings.handoff = {
+    ...b,
+    ...(had ? { destinations: [] } : {}),
+    destinationsInstanceId: null,
+  };
+  return had;
+}
+
 function clearOtherInboxesInPlace(settings: Record<string, unknown>): boolean {
   const block = settings.otherInboxes;
   if (!block || typeof block !== "object" || Array.isArray(block)) return false;

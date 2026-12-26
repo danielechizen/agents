@@ -3,10 +3,15 @@ import type {
   StructuredToolInterface,
   ToolRunnableConfig,
 } from "@langchain/core/tools";
-import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import type { PrismaClient } from "@/../generated/prisma/client";
 import logger from "@/api/lib/logger";
+import {
+  channelQuotes,
+  findQuoteTarget,
+  QUOTE_MARK,
+  type QuoteChannel,
+} from "@/graph/quote";
 import {
   applyResolveLabels,
   type ResolveLabelsResult,
@@ -22,11 +27,12 @@ import {
   type SkipReplyReason,
 } from "@/graph/silence";
 import { SKIP_NOTE_DETAIL_MAX as SKIP_DETAIL_MAX } from "@/graph/skip-handover";
-import { failableTool, toolFailure } from "@/graph/tools/failure";
+import { failableTool, outcomeTool, toolFailure } from "@/graph/tools/failure";
 import { withKeyedQueue } from "@/lib/locks";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import { clipText } from "@/lib/text";
 import { xmlAttr, xmlEscape } from "@/lib/xml";
+import { overlayMediaAnnotations } from "@/modules/chatwoot/annotations";
 import {
   type AttributeRefusal,
   type AttributeRefusalReporter,
@@ -52,6 +58,7 @@ import {
   withConversationLabels,
 } from "@/modules/chatwoot/labels";
 import { literalForChatwoot } from "@/modules/chatwoot/liquid";
+import { parseChatwootMessages } from "@/modules/chatwoot/messages";
 import {
   attributesForModel,
   type ChatwootVocab,
@@ -76,7 +83,11 @@ import {
   openingAsksMessage,
   subjectAsksSummary,
 } from "@/modules/cross-inbox-case/settings";
-import type { HandoffConfig } from "@/modules/handoff/settings";
+import {
+  type HandoffConfig,
+  type HandoffDestination,
+  matchHandoffDestination,
+} from "@/modules/handoff/settings";
 import {
   type HandoffTargets,
   matchHandoffTarget,
@@ -103,12 +114,18 @@ import {
   partsInTimezone,
 } from "../time";
 import { CalculatorError, evaluateExpression } from "./calculator";
-import type { NativeToolName } from "./catalog";
+import type {
+  ConversationPriorityValue,
+  HandoffDestinationReporter,
+  NativeToolName,
+  PriorityCallReporter,
+} from "./catalog";
 import {
   INBOX_NATIVES,
   isUnsupported,
   type NativeHandlers,
   type NativeSupport,
+  NOTE_TURN_NATIVES,
   OBSERVER_NATIVES,
   PLAYGROUND_NATIVES,
 } from "./channel-natives";
@@ -120,12 +137,27 @@ import { modelVisibleLabels, SHOWN_LABELS_MAX } from "./label-view";
 // (fail-closed: a tool not in the allowlist is never exposed to the model).
 
 import {
+  type AsCall,
+  acted,
+  asThisCall,
+  didNothing,
+  handedBack,
+  type Outcome,
+} from "./call-scope";
+import {
+  CONVERSATION_PRIORITY_VALUES,
   HANDOFF_DONE_PREFIX,
   HANDOFF_TOOL_NAME,
   OPEN_CASE_HANDED_MARK,
   OPEN_CASE_TOOL_NAME,
   RESOLVE_DONE,
 } from "./catalog";
+import {
+  type BasisRefusal,
+  type BasisRefusalReporter,
+  basisRefusal,
+  basisShape,
+} from "./declared-basis";
 import type { NoEffectReporter } from "./effect-free";
 import { type FenceReporter, fenceReporterOf } from "./fence-report";
 import { describeLabelWrite, type LabelWriteReporter } from "./label-writes";
@@ -190,28 +222,37 @@ export interface TurnState {
   // `declinedToSpeak` is: the shape is spelled out by hand at several call sites, and absent means
   // exactly what it says — nobody recorded an ack.
   spokeOutsideTheReply?: boolean;
+  // The part of the above that answers the customer: a tool that delivered what they asked for (a
+  // Drive file), as opposed to an acknowledgement, which only says an answer is coming. Settling an
+  // older message as answered reads this, and the turn limit reads the field above.
+  answeredOutsideTheReply?: boolean;
+  // The message the reply quotes, recorded by `quote_message` (the last call wins) and sent by the
+  // runtime as the `in_reply_to` of the reply's first message. `snippet` is the text it was found by.
+  quote?: { messageId: number; snippet: string };
 }
 
 // Isolated from TurnState on purpose: reactive turns and proactive nudges share handoff delivery,
 // while resolve/image post-actions have different semantics on those two paths.
+// The fields a transfer records are `readonly`: the claim of `reserveHandoff` below is their one
+// writer.
 export interface HandoffTurnState {
   // The closing line the model wants the customer to read before the transfer. RECORDED here, never
   // sent from the tool: the runtime is the single writer of customer-facing text, so this line goes
   // out through the same output guardrail, the same modality choice and the same pacing as any other
   // reply. Null when the model supplied none.
-  customerMessage: string | null;
+  readonly customerMessage: string | null;
   // The conversation left `pending`, so the human queue owns it and the bot is done talking.
-  completed: boolean;
+  readonly completed: boolean;
   // The model was OFFERED the argument and passed it EMPTY, which is how it says "this case
   // receives no reply at all". Distinct from `customerMessage === null`, which is also
   // what a muted turn and a transfer that threw leave behind: this one is a decision, and the
   // runtime honours it by sending nothing rather than falling back to the model's own next text.
   // Optional because the turn-state shape is spelled out by hand at five call sites that build the
   // toolset, and absent is exactly what it means: nobody declared anything.
-  declinedToSpeak?: boolean;
+  readonly declinedToSpeak?: boolean;
   // `customerMessage` is the operator's hand-over message, set by an output check that handed the
   // conversation over, not a line the model wrote: it keeps Chatwoot's Liquid instead of being escaped.
-  lineByOperator?: boolean;
+  readonly lineByOperator?: boolean;
   // THIS turn changed the conversation's owner itself: its transfer, or the nudge's IMMEDIATE close
   // (the reactive turn defers its close past the graph). Two marks, because they answer different
   // things: `ownerChanged` is set when a change LANDED and never cleared, and `ownerChangesInFlight`
@@ -222,7 +263,99 @@ export interface HandoffTurnState {
   // person taking over.
   ownerChanged?: boolean;
   ownerChangesInFlight?: number;
+  // A transfer of this turn is on its way: the reservation, taken before its first write and
+  // given back if it fails, so of the transfers of one step only one runs.
+  readonly transferring?: boolean;
 }
+
+// A caller's withdrawal fence, as a tool asks it (`NativeToolCtx.stillWanted`).
+export type StillWanted = (asked?: {
+  afterOwnTransfer?: boolean;
+}) => Promise<boolean>;
+
+// What a transfer leaves for the caller to deliver: the line, whose it is, and whether no line was
+// a decision (`declinedToSpeak`).
+export interface HandoffRecord {
+  line: string | null;
+  byOperator: boolean;
+  silent: boolean;
+}
+
+// What a path holds while it transfers the conversation: the turn's one reservation.
+export interface HandoffClaim {
+  // The transfer landed. Records it and ends the reservation.
+  complete(record?: HandoffRecord): void;
+  // Gives the reservation back: the transfer failed or was called off. Nothing after `complete`.
+  release(): void;
+}
+
+type OwnHandoffState = {
+  -readonly [K in keyof HandoffTurnState]: HandoffTurnState[K];
+};
+// THE ONE DOOR to a turn's transfer, for every path that can hand the conversation over: the
+// model's `handoff_to_human`, the fallback of a case that failed to open, a guardrail's or the
+// turn limit's hand-over, the nudge's. A turn transfers once, and its line is delivered only after
+// the graph, so a second path that ran beside or after the first sent a second status change, or
+// wrote over a line the customer was still owed. Taken BEFORE the first write to Chatwoot, and
+// synchronously, so of the calls of one step only one holds it. A path that gets no claim gives
+// up at once and sends nothing of the transfer: no status, no assignment, no line. Only the
+// claim records, so nothing else writes.
+export function reserveHandoff(
+  state: HandoffTurnState,
+): HandoffClaim | "completed" | "in_flight" {
+  if (state.completed) return "completed";
+  if (state.transferring) return "in_flight";
+  const own = state as OwnHandoffState;
+  own.transferring = true;
+  let held = true;
+  const end = () => {
+    if (!held) return;
+    held = false;
+    own.transferring = false;
+  };
+  return {
+    complete(record) {
+      if (!held) return;
+      if (record) {
+        own.customerMessage = record.line;
+        own.lineByOperator = record.byOperator;
+        own.declinedToSpeak = record.silent;
+      }
+      own.completed = true;
+      end();
+    },
+    release: end,
+  };
+}
+
+// A hand-over the runtime makes itself, under the reservation: `send` writes to Chatwoot and
+// says whether the transfer landed. `already`: the turn had transferred, and nothing was sent.
+// `in_flight`: another path of the turn is transferring right now, nothing was sent, and whether
+// the conversation leaves `pending` is not known yet. NOBODY WAITS for a reservation: a path
+// that stood behind another would act, once free, on fences it asked before the wait.
+export type ClaimedTransfer = "handed" | "failed" | "already" | "in_flight";
+export async function transferUnderClaim(
+  state: HandoffTurnState,
+  record: HandoffRecord | undefined,
+  send: () => Promise<boolean>,
+): Promise<ClaimedTransfer> {
+  const claim = reserveHandoff(state);
+  if (claim === "completed") return "already";
+  if (claim === "in_flight") return "in_flight";
+  try {
+    const handed = await send();
+    if (handed) claim.complete(record);
+    return handed ? "handed" : "failed";
+  } finally {
+    claim.release();
+  }
+}
+
+// Whether the conversation IS with a person by this turn: this path transferred it, or the turn
+// already had. A transfer still in flight is not one: it can fail, so a caller that read it as
+// done would report a hand-over that never happened and mark the owner as changed by the turn.
+export const handoffLanded = (result: ClaimedTransfer): boolean =>
+  result === "handed" || result === "already";
 
 export function ownerChangedByTurn(state: HandoffTurnState): boolean {
   return state.ownerChanged === true || (state.ownerChangesInFlight ?? 0) > 0;
@@ -304,6 +437,27 @@ export function turnReachedTheCustomer(sent: {
   );
 }
 
+// WHETHER AN ANSWER REACHED THE CUSTOMER, which is narrower than the above: what settles an older
+// message as answered. A slow-tool acknowledgement reached the customer and answered nothing. A refused
+// send whose reconciliation read failed is `unconfirmed`, since it may have landed. Null: nothing went
+// out, or only an acknowledgement.
+export type AnswerDelivery = "delivered" | "unconfirmed";
+
+export function answerDeliveryOf(sent: {
+  balloons: number | null;
+  attachment: boolean;
+  answeredOutsideTheReply?: boolean;
+  sendUnconfirmed: boolean;
+}): AnswerDelivery | null {
+  if (
+    sent.balloons != null ||
+    sent.attachment ||
+    sent.answeredOutsideTheReply === true
+  )
+    return "delivered";
+  return sent.sendUnconfirmed ? "unconfirmed" : null;
+}
+
 // WHETHER THIS TURN PUT SOMETHING IN FRONT OF THE CUSTOMER, asked of the turn's own state rather than
 // of which tools ran, for the marker `skip_reply` leaves on the operator's timeline. The tool's name
 // cannot answer it: `handoff_to_human` with a `customerMessage` speaks, and with an empty one nobody
@@ -366,6 +520,15 @@ export interface PendingAttachment {
 export interface ToolCtx {
   client: ChatwootClient;
   conversationId: number;
+  // The inbox's channel, for `quote_message`: only a channel that turns `in_reply_to` into a quote is
+  // offered one (graph/quote.ts `channelQuotes`). Absent ⇒ the channel is not known to quote.
+  quoteChannel?: QuoteChannel;
+  // The Chatwoot instance, with `tenantId`, keys the in-process media overlay `quote_message` reads a
+  // voice note's transcription from. Absent ⇒ only the transcription on the page is read.
+  instanceId?: bigint;
+  // An observer turn a person's private note started (observe/job.ts): its only output is a private
+  // note (`NOTE_TURN_NATIVES`), whatever the agent was granted.
+  noteTurn?: boolean;
   // Absent (nudge turns, playground, hand-built ctx) ⇒ resolve_conversation toggles immediately.
   // Only runLoadedTurn passes it.
   turnState?: TurnState;
@@ -380,10 +543,15 @@ export interface ToolCtx {
   transferWithSummary?: boolean;
   // Per-agent handoff targeting (route | pinned | agent_choice). Absent ⇒ route (current behavior).
   handoff?: HandoffConfig;
-  // For agent_choice: the live agents/teams (resolved at turn prep), surfaced in the tool description
-  // so the model picks a real name, and used to resolve that name → id. Absent ⇒ resolved live at
-  // call time (and the description falls back to generic text).
+  // For agent_choice: the conversation's inbox members and the teams (resolved at turn prep), surfaced
+  // in the tool description so the model picks a real name, and used to resolve that name → id.
+  // Absent ⇒ nothing was offered (the description falls back to generic text) and no name resolves.
   handoffTargets?: HandoffTargets;
+  // For agent_choice: the operator's closed list for this turn (`handoffDestinationsFor`). Non-empty,
+  // it replaces `handoffTargets`: the model names one of these, and nothing else is assigned.
+  handoffDestinations?: HandoffDestination[];
+  // Called when the closed list decided where a call went. prepare.ts binds it to an info `tool` line.
+  onHandoffDestination?: HandoffDestinationReporter;
   // For set_voice_preference (a DB write to Contact.voiceReply, RLS-scoped). Absent on paths
   // without a mirrored contact (the tool then no-ops with a message).
   tenantId?: bigint;
@@ -460,6 +628,9 @@ export interface ToolCtx {
   // WHICH LABELS IT MAY REMOVE, from `settings.setLabels.removal`: `allowed` limits removal to the
   // list above (an empty list removes nothing). Absent ⇒ `any`. See applyLabelDelta.
   labelRemoval?: "any" | "allowed";
+  // THE PRIORITIES `set_conversation_priority` MAY SET, from
+  // `settings.setConversationPriority.allowed`; empty or absent ⇒ every priority.
+  allowedPriorities?: readonly ConversationPriorityValue[];
   // THE ATTRIBUTES `set_custom_attribute` MAY WRITE, from `settings.setCustomAttribute.allowed`;
   // empty or absent ⇒ any key. Each key is also held to its Chatwoot definition (attribute-rules.ts).
   writableAttributes?: Array<{
@@ -471,7 +642,10 @@ export interface ToolCtx {
   // `/reset` clears the episode's labels in this very queue, so a write admitted at the boundary can
   // still land on a conversation the operator has just been told was cleared. Absent ⇒ the write
   // proceeds, which is what every caller that has no fence to offer means.
-  stillWanted?: () => Promise<boolean>;
+  // `afterOwnTransfer`: the asker is a transfer that has just changed the status itself, so a
+  // fence that reads "the conversation is no longer where the run found it" as a withdrawal (an
+  // observation of a resolved conversation) does not count that change against it.
+  stillWanted?: StillWanted;
   // This conversation's kanban card context (board + current step + available steps + card snapshot),
   // resolved at turn prep when kanban_move_card is granted. Lets kanban_move_card take a STEP NAME (the
   // model can't know ids), surface the funnel state, and set_custom_attribute target the task. Absent ⇒
@@ -557,9 +731,19 @@ export interface ToolCtx {
   // Threaded beside `onNoEffect` because it is the same kind of fact arriving from the same place:
   // what the call did, told by the handler that knows, rather than parsed out of its sentence.
   onLabelsWritten?: LabelWriteReporter;
+  // Called by `set_conversation_priority` with the priority a call asked for and whether it was
+  // written or refused by the allowed list. prepare.ts binds it to a `tool` line carrying the value.
+  onPriorityCall?: PriorityCallReporter;
   // Called by `set_custom_attribute` when it refused a write, before anything reached Chatwoot.
   // prepare.ts binds it to an info `tool` line; the value never travels, only the rule it broke.
   onAttributeRefused?: AttributeRefusalReporter;
+  // The agent's `kanban.requireBasis`: `kanban_move_card` asks the model what the conversation says
+  // about the target step and refuses a move it marks as no reason to move (declared-basis.ts).
+  // Absent or false, the tool has no such argument and refuses nothing over one.
+  kanbanRequireBasis?: boolean;
+  // Called by a write tool that refused a call on the basis it declared (declared-basis.ts), before
+  // anything was written. prepare.ts binds it to an info `tool` line carrying the declared value.
+  onBasisRefused?: BasisRefusalReporter;
 }
 
 // Assembles a tool's final model-facing description in a fixed order: the static capability text,
@@ -579,12 +763,23 @@ function withOperatorNote(
   return parts.join("\n\n");
 }
 
-// Renders the agent_choice routing targets as an XML block (agents then teams, each group capped so a
-// large account doesn't bloat the prompt; overflow noted as <more count="N"/>). The <agent>/<team>
-// names are the valid values for the `assignTo` arg. Empty ⇒ "" (description falls back to generic).
+// Each group of agent_choice targets is capped so a large account doesn't bloat the prompt. The
+// capped list is THE OFFER: it is what the description shows and the only list a pick resolves
+// against, so a name past the cap, which the model never saw, does not resolve.
+const HANDOFF_TARGETS_CAP = 25;
+function offeredHandoffTargets(targets: HandoffTargets): HandoffTargets {
+  return {
+    agents: targets.agents.slice(0, HANDOFF_TARGETS_CAP),
+    teams: targets.teams.slice(0, HANDOFF_TARGETS_CAP),
+  };
+}
+
+// Renders the agent_choice routing targets as an XML block (agents then teams, each group capped,
+// overflow noted as <more count="N"/>). The <agent>/<team> names are the valid values for the
+// `assignTo` arg. Empty ⇒ "" (description falls back to generic).
 function handoffTargetsXml(targets: HandoffTargets | undefined): string {
   if (!targets) return "";
-  const CAP = 25;
+  const CAP = HANDOFF_TARGETS_CAP;
   const render = (tag: "agent" | "team", names: string[]): string[] => {
     const out = names
       .slice(0, CAP)
@@ -611,31 +806,109 @@ function handoffTargetsXml(targets: HandoffTargets | undefined): string {
   return `<handoff_targets>\n${lines.join("\n")}\n</handoff_targets>`;
 }
 
-function handoffTool(ctx: ToolCtx) {
+// Renders the operator's closed list: each destination by the name the model passes as `assignTo`,
+// with its "when to use it" as the element's text and the default marked.
+function handoffDestinationsXml(destinations: HandoffDestination[]): string {
+  const lines = destinations.map(
+    (d) =>
+      `  <destination${xmlAttr("name", d.name)}${d.isDefault ? ' default="true"' : ""}>${xmlEscape(d.description ?? "")}</destination>`,
+  );
+  return `<handoff_destinations>\n${lines.join("\n")}\n</handoff_destinations>`;
+}
+
+// How every native tool is built: `outcomeTool` and `failableTool` (failure.ts), whose handlers
+// answer an `Outcome`, so each answer says whether the call acted or did nothing.
+const nativeTool = outcomeTool;
+const nativeFailable = failableTool;
+
+// The answer to a call refused on its declared basis, said to everyone who counts calls: the flow
+// line with the value declared, the caller's no-effect counter and the call's own report. `state`
+// is where things stand, so the model can answer the question it was asked.
+function refusedOnBasis(
+  ctx: ToolCtx,
+  config: ToolRunnableConfig | undefined,
+  tool: NativeToolName,
+  refusal: BasisRefusal,
+  state = "",
+): Outcome {
+  ctx.onBasisRefused?.({ tool, basis: refusal.basis });
+  ctx.onNoEffect?.(tool);
+  fenceReporterOf(config)?.({ noEffect: true });
+  return didNothing(state ? `${refusal.sentence} ${state}` : refusal.sentence);
+}
+
+// Whether this agent asks for a declared basis. The one native with a list is the kanban move
+// (NATIVE_BASIS), so the switch is the agent's kanban setting.
+function asksBasisOf(ctx: ToolCtx): boolean {
+  return ctx.kanbanRequireBasis === true;
+}
+
+function handoffTool(ctx: ToolCtx, offers: Offers = everyTool) {
   const mode = ctx.handoff?.mode ?? "route";
   const agentChoice = mode === "agent_choice";
   // Live target names, surfaced as an XML block at the end of the description so the model routes to a
   // REAL agent/team without the operator having to list them in the prompt. Empty when none were
   // resolved (degrade to generic text + a private note on a miss, never a silent no-op).
-  const targetsXml = agentChoice ? handoffTargetsXml(ctx.handoffTargets) : "";
-  const coreDescription = agentChoice
-    ? targetsXml
-      ? "Escalate the conversation to a human agent. Set `assignTo` to one of the agents/teams listed in `<handoff_targets>` below to route there; omit it to fall back to default routing. Optionally include a short summary (posted as a private note)."
-      : "Escalate the conversation to a human agent. Optionally include a short summary (posted as a private note) and `assignTo` — the name of the agent or team to route to (use one of the names from your instructions); omit it to fall back to default routing."
-    : "Escalate the conversation to a human agent. Optionally include a short summary that is posted as a private note before the handoff. Use when the customer needs human help or asks for it.";
+  // The closed list, when one applies: present and empty means the list left nothing this
+  // conversation can reach, which is still the operator's offer, not the live roster.
+  const destinations =
+    agentChoice && ctx.handoffDestinations ? ctx.handoffDestinations : null;
+  const fallback = destinations?.find((d) => d.isDefault) ?? null;
+  const targetsXml = destinations
+    ? destinations.length
+      ? handoffDestinationsXml(destinations)
+      : ""
+    : agentChoice
+      ? handoffTargetsXml(ctx.handoffTargets)
+      : "";
+  // Offered only when the handler posts it: with the summary off, a `reason` would be written for
+  // nobody, and the model could tell the customer it passed the context on.
+  const posted = ctx.transferWithSummary !== false;
+  // No `assignTo` to offer when nothing can be picked: no target listed this turn, or a closed list
+  // that left nothing this conversation can reach.
+  const pickable = destinations
+    ? destinations.length > 0
+    : agentChoice && !!targetsXml;
+  const routing =
+    destinations?.length === 0
+      ? "No destination is offered for this conversation, so it goes to the inbox's default routing."
+      : destinations
+        ? `Set \`assignTo\` to the name of the destination in \`<handoff_destinations>\` below whose description fits the case; no other name is accepted. ${fallback ? `Omit it and the conversation goes to ${fallback.name}.` : "Omit it and the conversation goes to default routing."}`
+        : agentChoice
+          ? targetsXml
+            ? "Set `assignTo` to one of the agents/teams listed in `<handoff_targets>` below to route there; omit it to fall back to default routing."
+            : "No agent or team could be listed for this turn, so the conversation goes to default routing."
+          : "";
+  const speaks = !ctx.client?.muted;
   // Always ask for a customer-facing reply before the handoff so the persona does not go
   // silent, EXCEPT on a muted turn: the line is RECORDED on `handoffState` for the caller to deliver,
   // and an observation throws its final output away, so the model would be told the customer was
   // answered. The observation still carries a `handoffState` (so `resolve_conversation` sees the
   // transfer), but nothing reads the line back out; the argument goes with the sentence.
-  const speaks = !ctx.client?.muted;
-  const baseDescription = speaks
-    ? `${coreDescription} \`customerMessage\` is REQUIRED: write the reply the customer will read (e.g. that a human will continue). Pass an EMPTY STRING only when this case must receive no reply at all — a formal or legal notice, an automated platform notification, or a customer already being handled by a human elsewhere.`
-    : `${coreDescription} This turn does NOT answer the customer, so the transfer is silent to them: there is no message to write and none is sent.`;
-  const reasonField = z
-    .string()
-    .optional()
-    .describe("Short private-note summary for the human taking over.");
+  const baseDescription = [
+    "Hand this conversation over to the human team. After this call the conversation leaves you and waits for a person, and you stop answering it until the team hands it back to you.",
+    "Use it when the customer asks for a person, or needs something you cannot resolve with your other tools.",
+    offers("private_note") &&
+      "To leave a record for the team while you keep answering, use private_note instead.",
+    routing,
+    posted &&
+      "`reason` is posted as an internal note before the transfer; its description says what goes in it.",
+    speaks
+      ? "`customerMessage` is required, and its description says what to write."
+      : "This turn does NOT answer the customer, so the transfer is silent to them: there is no message to write and none is sent.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const reasonField = posted
+    ? {
+        reason: z
+          .string()
+          .optional()
+          .describe(
+            "Internal note for the person who takes over, posted in this conversation before the transfer. The customer never sees it, but everyone on the team who opens the conversation does. Write only the facts that person needs to continue: what the customer wants and what was already checked or done. If the customer limited what may be passed on, the note holds only the facts they allowed, stated plainly. Do not copy the customer's instructions about the note into it, and do not mention that anything was left out, kept private or asked to be omitted. For example, when the customer says to pass on the order number and the delay but keep the reason out, write 'Order 123: pickup delayed.' and nothing about a reason, a limit or a request.",
+          ),
+      }
+    : {};
   // REQUIRED, so a model that forgot and a deliberate silence are different calls. Declared
   // empty, the silence is a decision visible in the tool's own log line (`describeShape` reports
   // `string(0)`; an omitted argument does not appear). A call without it is refused by the schema
@@ -646,16 +919,73 @@ function handoffTool(ctx: ToolCtx) {
         customerMessage: z
           .string()
           .describe(
-            "The message the CUSTOMER receives, sent before the transfer (e.g. that a human will continue). Pass an EMPTY STRING only when this case must receive no reply at all (formal/legal notice, automated platform notification, customer already being handled by a human elsewhere).",
+            "The message the customer receives in this conversation right before the transfer, e.g. that a person will continue from here. Pass an EMPTY STRING only when this case must receive no reply at all: a formal or legal notice, an automated platform notification, or a customer already being handled by a person elsewhere.",
           ),
       }
     : {};
-  return tool(
+  // The closed list's half of the assignment: the named destination, else the default, else Chatwoot
+  // routing. A name off the list is never assigned; it is reported, and said in a private note. The
+  // caller has just checked the run is still wanted, so the assignment goes first, with no other await
+  // in between, and the note after it: a note that fails neither skips the assignment nor fails the
+  // handoff.
+  async function assignDestination(
+    list: HandoffDestination[],
+    assignTo: string | undefined,
+    wanted: (afterOwnTransfer?: boolean) => Promise<boolean>,
+  ): Promise<string> {
+    const asked = assignTo?.trim() || null;
+    const picked = asked ? matchHandoffDestination(list, asked) : null;
+    const target = picked ?? fallback;
+    // Reported once Chatwoot took the assignment: a refused one throws to the caller, which logs it
+    // as the assignment's failure.
+    if (target?.kind === "agent")
+      await ctx.client.assignToAgent(ctx.conversationId, target.id);
+    else if (target) await ctx.client.assignTeam(ctx.conversationId, target.id);
+    ctx.onHandoffDestination?.({
+      asked,
+      outcome: picked ? "chosen" : target ? "fallback" : "routing",
+      destination: target
+        ? { kind: target.kind, id: target.id, name: target.name }
+        : null,
+    });
+    // The note is one more write, so the withdrawal fence is asked again before it.
+    if (asked && !picked && (await wanted(true))) {
+      try {
+        await ctx.client.sendPrivateNote(
+          ctx.conversationId,
+          target
+            ? `Tentei encaminhar para "${literalForChatwoot(asked)}", que não está entre os destinos oferecidos nesta conversa. Encaminhei para o destino padrão, ${literalForChatwoot(target.name)}.`
+            : `Tentei encaminhar para "${literalForChatwoot(asked)}", que não está entre os destinos oferecidos nesta conversa. Deixei no roteamento padrão.`,
+        );
+      } catch (e) {
+        logger.warn(
+          "handoff destination note failed (conv=%d): %s",
+          ctx.conversationId,
+          e instanceof Error ? e.message : String(e),
+        );
+        ctx.onSideEffectError?.({
+          tool: "handoff_to_human",
+          phase: "destination_note",
+          detail: { mode },
+          err: e,
+        });
+      }
+    }
+    if (!target)
+      return asked
+        ? ` "${asked}" is not one of the destinations; left for default routing.`
+        : "";
+    if (picked) return ` Assigned to ${target.name}.`;
+    return asked
+      ? ` "${asked}" is not one of the destinations; sent to the default, ${target.name}.`
+      : ` Sent to the default destination, ${target.name}.`;
+  }
+  return nativeTool(
     async (
       {
-        reason,
-        assignTo,
-        customerMessage,
+        reason: rawReason,
+        assignTo: rawAssignTo,
+        customerMessage: rawCustomerMessage,
       }: {
         reason?: string;
         assignTo?: string;
@@ -665,117 +995,172 @@ function handoffTool(ctx: ToolCtx) {
       },
       config?: ToolRunnableConfig,
     ) => {
-      // NOTE: Transfer-with-summary: a private note for the human BEFORE handing off, gated by the
-      // per-agent toggle (default on).
-      if (reason && ctx.transferWithSummary !== false) {
-        // NOTE: The model's words, escaped for Chatwoot's Liquid.
-        await ctx.client.sendPrivateNote(
-          ctx.conversationId,
-          literalForChatwoot(reason),
+      // The loose shape (nothing to pick) lets an undeclared field through unvalidated, so each one is
+      // read only as a string, and `customerMessage` only on a turn that speaks: on a muted turn the
+      // field is not offered and a value sent anyway is not a line for the customer.
+      const reason = typeof rawReason === "string" ? rawReason : undefined;
+      const assignTo =
+        typeof rawAssignTo === "string" ? rawAssignTo : undefined;
+      const customerMessage =
+        speaks && typeof rawCustomerMessage === "string"
+          ? rawCustomerMessage
+          : undefined;
+      // ONE TRANSFER PER TURN. Once the conversation is with a person, or on its way, a second
+      // call changes nothing: not the note, not the status, and above all not the line the first
+      // one left for the customer, which is only delivered after the graph. Before this, a later
+      // call with an empty `customerMessage` replaced that line with silence.
+      const claim = ctx.handoffState ? reserveHandoff(ctx.handoffState) : null;
+      // Said as a call with no effect to whoever asked, the model's graph or a rule's runner.
+      const skipped = (text: string) => {
+        ctx.onNoEffect?.(HANDOFF_TOOL_NAME);
+        fenceReporterOf(config)?.({ noEffect: true });
+        return didNothing(text);
+      };
+      if (claim === "completed") {
+        return skipped(
+          "This conversation was already handed off to a human in this turn. Nothing was changed, and the message of that transfer stands.",
         );
-        // Said the moment it is filed: whatever ends this call afterwards (a throw, the tick's
-        // deadline), the note is in the conversation.
-        fenceReporterOf(config)?.({ committed: true });
-        // NOTE: ASKED AGAIN between the note and the status change, only when the note was sent: the
-        // graph's ask at the tool boundary came before this wait, and an observation holds no thread
-        // claim to keep a `/reset` or a detach out of it. The note stays filed; this stops the pair
-        // below (out of `pending`, then assigned), a routing change on an episode the operator was
-        // just told was cleared. Same rule `set_labels` applies in its queue and
-        // `resolve_conversation` after its read.
-        if (ctx.stillWanted && !(await ctx.stillWanted())) {
-          return "Did not hand off (the run was called off while the note was in flight); the note was already filed.";
-        }
       }
-      // NOTE: Set status `open` → the conversation leaves `pending`, so the attribution gate stops the
-      // bot and the human queue picks it up.
-      await ownStatusChange(ctx, () =>
-        ctx.client.toggleStatus(ctx.conversationId, "open"),
-      );
-      fenceReporterOf(config)?.({ committed: true });
-      // NOTE: Only here: everything above can throw, and a handoff that did not reach this line has
-      // not happened; the assignment below is best-effort, as the conversation is already out of
-      // `pending`. The closing line comes from THIS invocation's argument: a model whose first
-      // attempt threw calls again, and a successful retry with no line must not deliver the first
-      // one's promise. Recorded rather than sent from the tool, so it passes the output guardrail,
-      // TTS and the pacing every reply gets; the cost is that the customer reads it just after the
-      // transfer instead of just before, which Chatwoot does not show them.
-      if (ctx.handoffState) {
-        // BOTH fields come from THIS invocation, so a second successful call cannot leave the first
-        // one's promise standing next to its own silence: the turn would then be holding a line to
-        // deliver and a declaration not to, and whichever the runtime asked about first would win.
-        const spoken = customerLine(customerMessage);
-        ctx.handoffState.customerMessage = spoken || null;
-        ctx.handoffState.lineByOperator = false;
-        ctx.handoffState.declinedToSpeak = speaks && !spoken;
-        ctx.handoffState.completed = true;
+      // Still running: whether it transferred is that call's to say, and it may yet fail.
+      if (claim === "in_flight") {
+        return skipped(
+          "Another call of this same step is still transferring this conversation, so this one did nothing. Whether the conversation was handed off is in THAT call's result: read it before telling the customer anything.",
+        );
       }
-
-      // Optional targeting (best-effort: the handoff already happened, so an assignment failure must
-      // not break the turn). In `route` mode nothing is assigned (Chatwoot routes).
-      let assigned = "";
+      // The withdrawal fence, asked again after EACH wait of this call and before the write that
+      // follows it (the status after the note, the assignment after the status): the graph's ask
+      // at the tool boundary came before those waits. The reservation is taken with no wait, so
+      // the first write still stands on that ask.
+      const wanted = async (afterOwnTransfer = false) =>
+        !ctx.stillWanted || (await ctx.stillWanted({ afterOwnTransfer }));
+      const held: HandoffClaim | null = claim;
       try {
-        if (mode === "pinned") {
-          if (ctx.handoff?.targetAgentId) {
-            await ctx.client.assignToAgent(
-              ctx.conversationId,
-              ctx.handoff.targetAgentId,
+        return await transfer();
+      } finally {
+        held?.release();
+      }
+      async function transfer(): Promise<Outcome> {
+        // NOTE: Transfer-with-summary: a private note for the human BEFORE handing off, gated by the
+        // per-agent toggle (default on).
+        if (reason && ctx.transferWithSummary !== false) {
+          // NOTE: The model's words, escaped for Chatwoot's Liquid.
+          await ctx.client.sendPrivateNote(
+            ctx.conversationId,
+            literalForChatwoot(reason),
+          );
+          // Said the moment it is filed: whatever ends this call afterwards (a throw, the tick's
+          // deadline), the note is in the conversation.
+          fenceReporterOf(config)?.({ committed: true });
+          // NOTE: ASKED AGAIN between the note and the status change, only when the note was sent: the
+          // graph's ask at the tool boundary came before this wait, and an observation holds no thread
+          // claim to keep a `/reset` or a detach out of it. The note stays filed; this stops the pair
+          // below (out of `pending`, then assigned), a routing change on an episode the operator was
+          // just told was cleared. Same rule `set_labels` applies in its queue and
+          // `resolve_conversation` after its read.
+          if (!(await wanted())) {
+            return didNothing(
+              "Did not hand off (the run was called off while the note was in flight); the note was already filed.",
             );
-            assigned = " Assigned to the configured agent.";
-          } else if (ctx.handoff?.targetTeamId) {
-            await ctx.client.assignTeam(
-              ctx.conversationId,
-              ctx.handoff.targetTeamId,
-            );
-            assigned = " Assigned to the configured team.";
-          }
-        } else if (agentChoice && assignTo?.trim()) {
-          // Resolve against the list grounded at turn prep; fall back to a live read only if it was
-          // not pre-resolved (e.g. the prep-time fetch failed).
-          const targets = ctx.handoffTargets ?? {
-            agents: await ctx.client.listAgents(),
-            teams: await ctx.client.listTeams(),
-          };
-          const target = matchHandoffTarget(targets, assignTo);
-          if (target?.kind === "agent") {
-            await ctx.client.assignToAgent(ctx.conversationId, target.id);
-            assigned = ` Assigned to ${target.name}.`;
-          } else if (target?.kind === "team") {
-            await ctx.client.assignTeam(ctx.conversationId, target.id);
-            assigned = ` Assigned to team ${target.name}.`;
-          } else {
-            // NOTE: No match: surface it instead of failing silently — a private note tells the human the
-            // intended target, and the conversation falls back to default routing.
-            await ctx.client.sendPrivateNote(
-              ctx.conversationId,
-              `Tentei encaminhar para "${literalForChatwoot(assignTo)}", mas não encontrei um agente ou time com esse nome no Chatwoot. Deixei no roteamento padrão.`,
-            );
-            assigned = ` No agent/team named "${assignTo}" was found; left for default routing.`;
           }
         }
-      } catch (e) {
-        logger.warn(
-          "handoff assignment failed (conv=%s): %s",
-          String(ctx.conversationId),
-          e instanceof Error ? e.message : String(e),
+        // NOTE: Set status `open` → the conversation leaves `pending`, so the attribution gate stops the
+        // bot and the human queue picks it up.
+        await ownStatusChange(ctx, () =>
+          ctx.client.toggleStatus(ctx.conversationId, "open"),
         );
-        ctx.onSideEffectError?.({
-          tool: "handoff_to_human",
-          phase: "assign",
-          detail: { mode },
-          err: e,
+        fenceReporterOf(config)?.({ committed: true });
+        // The closing line comes from THIS invocation, which holds the turn's reservation: a call
+        // that threw before this line left nothing behind, so a retry starts clean. Recorded and
+        // not sent from the tool, so it passes the output guardrail, TTS and the pacing every
+        // reply gets. The assignment below is best-effort: the conversation already left `pending`.
+        const spoken = customerLine(customerMessage);
+        held?.complete({
+          line: spoken || null,
+          byOperator: false,
+          silent: speaks && !spoken,
         });
+
+        // Optional targeting (best-effort: the handoff already happened, so an assignment failure must
+        // not break the turn). In `route` mode nothing is assigned (Chatwoot routes).
+        let assigned = "";
+        try {
+          // After this call's own status change, said so: the open conversation is its doing.
+          if (!(await wanted(true))) {
+            assigned = " Not assigned (the run was called off).";
+          } else if (mode === "pinned") {
+            // The operator's choice, assigned as configured: the editor offers only the members of
+            // this agent's inboxes and names a saved agent it no longer offers as unavailable.
+            if (ctx.handoff?.targetAgentId) {
+              await ctx.client.assignToAgent(
+                ctx.conversationId,
+                ctx.handoff.targetAgentId,
+              );
+              assigned = " Assigned to the configured agent.";
+            } else if (ctx.handoff?.targetTeamId) {
+              await ctx.client.assignTeam(
+                ctx.conversationId,
+                ctx.handoff.targetTeamId,
+              );
+              assigned = " Assigned to the configured team.";
+            }
+          } else if (destinations) {
+            assigned = await assignDestination(destinations, assignTo, wanted);
+          } else if (agentChoice && assignTo?.trim()) {
+            // Resolved only against the list offered this turn (capped as the description shows
+            // it). No list was offered when the turn prep could not read one: then no name resolves,
+            // rather than a list fetched after the model chose, which it never saw.
+            const target = ctx.handoffTargets
+              ? matchHandoffTarget(
+                  offeredHandoffTargets(ctx.handoffTargets),
+                  assignTo,
+                )
+              : null;
+            if (target?.kind === "agent") {
+              // Only a name from the list offered this turn resolves: the model cannot reach anyone
+              // outside the conversation's inbox.
+              await ctx.client.assignToAgent(ctx.conversationId, target.id);
+              assigned = ` Assigned to ${target.name}.`;
+            } else if (target?.kind === "team") {
+              await ctx.client.assignTeam(ctx.conversationId, target.id);
+              assigned = ` Assigned to team ${target.name}.`;
+            } else {
+              // Not among the names offered this turn: past the cap, outside the inbox's members, a
+              // list that could not be read, or no such person. The note says only what is known,
+              // and the conversation falls back to default routing.
+              await ctx.client.sendPrivateNote(
+                ctx.conversationId,
+                `Tentei encaminhar para "${literalForChatwoot(assignTo)}", mas esse nome não estava entre os agentes e times oferecidos neste turno. Deixei no roteamento padrão.`,
+              );
+              assigned = ` "${assignTo}" was not among the agents and teams offered this turn; left for default routing.`;
+            }
+          }
+        } catch (e) {
+          logger.warn(
+            "handoff assignment failed (conv=%s): %s",
+            String(ctx.conversationId),
+            e instanceof Error ? e.message : String(e),
+          );
+          ctx.onSideEffectError?.({
+            tool: "handoff_to_human",
+            phase: "assign",
+            detail: { mode },
+            err: e,
+          });
+        }
+        // WHAT THE MODEL READS AFTER TRANSFERRING, one sentence per case, each a promise the
+        // product keeps: the declared silence is enforced by `handoffDeclaredSilence` above, so "no
+        // message will be sent" is not advice. None of them tells the model to stay silent: a model
+        // obeys that as an instruction. When a line IS supplied, `runtime.ts` blanks the model's own
+        // text (the duplicate-reply guard), which does not depend on this sentence.
+        const silenceNote = !speaks
+          ? " This turn does not answer the customer, so nothing is sent to them."
+          : customerLine(customerMessage)
+            ? " The message you wrote will be delivered to the customer; do not repeat it."
+            : " No message will be sent to the customer, as you indicated.";
+        return acted(
+          `${HANDOFF_DONE_PREFIX} (status set to open).${assigned}${silenceNote}`,
+        );
       }
-      // WHAT THE MODEL READS AFTER TRANSFERRING, one sentence per case, each a promise the
-      // product keeps: the declared silence is enforced by `handoffDeclaredSilence` above, so "no
-      // message will be sent" is not advice. None of them tells the model to stay silent: a model
-      // obeys that as an instruction. When a line IS supplied, `runtime.ts` blanks the model's own
-      // text (the duplicate-reply guard), which does not depend on this sentence.
-      const silenceNote = !speaks
-        ? " This turn does not answer the customer, so nothing is sent to them."
-        : customerLine(customerMessage)
-          ? " The message you wrote will be delivered to the customer; do not repeat it."
-          : " No message will be sent to the customer, as you indicated.";
-      return `${HANDOFF_DONE_PREFIX} (status set to open).${assigned}${silenceNote}`;
     },
     {
       // NOTE: From the catalog, because the hand-back decision matches results by this exact name
@@ -790,24 +1175,44 @@ function handoffTool(ctx: ToolCtx) {
       // NOTE: The two shapes differ ONLY by `assignTo`, and the shared fields are defined once above:
       // written twice, the `agent_choice` copy could regain `.optional()` with no test noticing,
       // because the test exercises the other shape.
-      schema: agentChoice
-        ? z.object({
-            reason: reasonField,
-            ...customerMessageField,
-            assignTo: z
-              .string()
-              .optional()
-              .describe(
-                "Name of the agent or team to route to; see the tool description for the valid names. Omit to use default routing.",
-              ),
-          })
-        : z.object({ reason: reasonField, ...customerMessageField }),
+      // NOTE: With the closed list, the enum is declared to the provider and NOT parsed: a name off the
+      // list reaches the handler and goes to the default, instead of the schema refusing the transfer.
+      // NOTE: Without anything to pick, `assignTo` is not offered, and the object stays loose so a name
+      // the model passes anyway still reaches the handler, which says in a note that it was not offered.
+      schema: !agentChoice
+        ? z.object({ ...reasonField, ...customerMessageField })
+        : !pickable
+          ? z.looseObject({ ...reasonField, ...customerMessageField })
+          : destinations
+            ? z.object({
+                ...reasonField,
+                ...customerMessageField,
+                assignTo: z
+                  .string()
+                  .meta({ enum: destinations.map((d) => d.name) })
+                  .optional()
+                  .describe(
+                    fallback
+                      ? `One of the destination names in the tool description. Omit to send it to ${fallback.name}.`
+                      : "One of the destination names in the tool description. Omit to use default routing.",
+                  ),
+              })
+            : z.object({
+                ...reasonField,
+                ...customerMessageField,
+                assignTo: z
+                  .string()
+                  .optional()
+                  .describe(
+                    "Name of the agent or team to route to; see the tool description for the valid names. Omit to use default routing.",
+                  ),
+              }),
     },
   );
 }
 
-function privateNoteTool(ctx: ToolCtx) {
-  return tool(
+function privateNoteTool(ctx: ToolCtx, offers: Offers = everyTool) {
+  return nativeTool(
     async ({ content }: { content: string }, config?: ToolRunnableConfig) => {
       await ctx.client.sendPrivateNote(
         ctx.conversationId,
@@ -815,13 +1220,25 @@ function privateNoteTool(ctx: ToolCtx) {
       );
       // Said as it lands: a deadline can end the call before it returns, and the note is still filed.
       fenceReporterOf(config)?.({ committed: true });
-      return "Private note posted (visible to agents, not the customer).";
+      return acted(
+        "Private note posted (visible to agents, not the customer).",
+      );
     },
     {
       name: "private_note",
-      description:
-        "Leave an internal note for the human team (NOT visible to the customer). Use it to record context a human will need later — a special request, a caveat, something to follow up on. To escalate to a human right now, use handoff_to_human instead.",
-      schema: z.object({ content: z.string().min(1) }),
+      description: withOperatorNote(
+        `Post an internal note in this conversation for the human team. The customer never sees it, but everyone on the team who opens the conversation does. Use it to record something a person will need later, such as a special request, a caveat or a follow-up, while you keep answering.${offers("handoff_to_human") ? " To pass the conversation to a person now, use handoff_to_human." : ""}`,
+        ctx,
+        "private_note",
+      ),
+      schema: z.object({
+        content: z
+          .string()
+          .min(1)
+          .describe(
+            "The note, written for a team member who did not read the conversation. If the customer limited what may be passed on, the note holds only the facts they allowed, stated plainly. Do not copy the customer's instructions about the note into it, and do not mention that anything was left out, kept private or asked to be omitted. For example, when the customer says to pass on the order number and the delay but keep the reason out, write 'Order 123: pickup delayed.' and nothing about a reason, a limit or a request.",
+          ),
+      }),
     },
   );
 }
@@ -1055,12 +1472,12 @@ function setCustomAttributeTool(ctx: ToolCtx) {
   let turnstile: Promise<void> = Promise.resolve();
   const listed = !!ctx.vocab || writable.length > 0;
   const description = listed
-    ? `Set a custom attribute on the conversation, the contact${taskScope ? ", or this conversation's kanban card" : ""}. Use \`scope\` to choose; the known keys (and allowed values for list types) per scope are listed in \`<known_attributes>\` below.`
-    : "Set a custom attribute on the conversation (scope='conversation', default) or the contact (scope='contact').";
+    ? `Set a custom attribute on ${scopesPhrase(taskScope)}. The team sees it where it was written: on the conversation or the contact in its inbox${taskScope ? ", or on the card in the kanban board" : ""}. Use \`scope\` to choose; the known keys (and allowed values for list types) per scope are listed in \`<known_attributes>\` below.`
+    : `Set a custom attribute on the conversation (scope='conversation', default), the contact (scope='contact')${taskScope ? " or this conversation's kanban card (scope='task')" : ""}. The team sees it where it was written: on the conversation or the contact in its inbox${taskScope ? ", or on the card in the kanban board" : ""}.`;
   const attributesXml = listed
     ? knownAttributesXml(convDefs, contactDefs, taskScope ? taskDefs : null)
     : undefined;
-  return tool(
+  return nativeTool(
     async (
       {
         key: rawKey,
@@ -1103,7 +1520,7 @@ function setCustomAttributeTool(ctx: ToolCtx) {
         const def = defs?.find((d) => d.key === key);
         // Every refusal is decided here, before any lookup or write: a refused value never reaches
         // Chatwoot or the mirror, so a precondition on the same key keeps reading the previous state.
-        const refuse = (rule: AttributeRefusal["rule"]): string => {
+        const refuse = (rule: AttributeRefusal["rule"]): Outcome => {
           noEffect();
           // Only operator vocabulary goes on the line. A key the model invented is its own text,
           // and a phone number or a name fits a slug just as well as a field does.
@@ -1113,7 +1530,9 @@ function setCustomAttributeTool(ctx: ToolCtx) {
             rule,
             ...(known ? { key } : {}),
           });
-          return attributeRefusalText(target, key, rule, def, writable);
+          return didNothing(
+            attributeRefusalText(target, key, rule, def, writable),
+          );
         };
         if (writable.length > 0 && !writableHas(target, key))
           return refuse("not_allowed");
@@ -1131,7 +1550,9 @@ function setCustomAttributeTool(ctx: ToolCtx) {
         if (scope === "task") {
           if (!ctx.kanban) {
             noEffect();
-            return "Could not set the task attribute (this conversation has no linked card).";
+            return didNothing(
+              "Could not set the task attribute (this conversation has no linked card).",
+            );
           }
           try {
             await admitted(
@@ -1144,19 +1565,21 @@ function setCustomAttributeTool(ctx: ToolCtx) {
           } catch (e) {
             if (e instanceof ChatwootCalledOffError) {
               noEffect();
-              return CALLED_OFF_ATTRIBUTE;
+              return didNothing(CALLED_OFF_ATTRIBUTE);
             }
             throw e;
           }
           // Written: said now, before the mirror, which a deadline can still interrupt.
           fenceReporterOf(config)?.({ committed: true });
           await mirrorAttributeWrite(ctx, "task", key, value);
-          return `Task attribute ${key} ${clear ? "cleared" : "set"}.`;
+          return acted(`Task attribute ${key} ${clear ? "cleared" : "set"}.`);
         }
         if (scope === "contact") {
           if (!ctx.base || ctx.tenantId == null || ctx.contactDbId == null) {
             noEffect();
-            return "Could not set the contact attribute (no contact in scope).";
+            return didNothing(
+              "Could not set the contact attribute (no contact in scope).",
+            );
           }
           const tenantId = ctx.tenantId;
           const contactDbId = ctx.contactDbId;
@@ -1173,7 +1596,9 @@ function setCustomAttributeTool(ctx: ToolCtx) {
           });
           if (!contact?.chatwootContactId) {
             noEffect();
-            return "Could not set the contact attribute (contact not linked to Chatwoot).";
+            return didNothing(
+              "Could not set the contact attribute (contact not linked to Chatwoot).",
+            );
           }
           // NOTE: ASKED AGAIN, after the lookup and before the write: the graph's ask happens at
           // DISPATCH, and this handler waits on a database read after it. A contact attribute outlives
@@ -1181,7 +1606,9 @@ function setCustomAttributeTool(ctx: ToolCtx) {
           // agent was switched off) is one nothing later corrects.
           if (ctx.stillWanted && !(await ctx.stillWanted())) {
             noEffect();
-            return "Could not set the contact attribute (the run was called off while this write waited).";
+            return didNothing(
+              "Could not set the contact attribute (the run was called off while this write waited).",
+            );
           }
           try {
             await admitted(
@@ -1197,13 +1624,15 @@ function setCustomAttributeTool(ctx: ToolCtx) {
           } catch (e) {
             if (e instanceof ChatwootCalledOffError) {
               noEffect();
-              return CALLED_OFF_ATTRIBUTE;
+              return didNothing(CALLED_OFF_ATTRIBUTE);
             }
             throw e;
           }
           fenceReporterOf(config)?.({ committed: true });
           await mirrorAttributeWrite(ctx, "contact", key, value);
-          return `Contact attribute ${key} ${clear ? "cleared" : "set"}.`;
+          return acted(
+            `Contact attribute ${key} ${clear ? "cleared" : "set"}.`,
+          );
         }
         try {
           await admitted(
@@ -1222,13 +1651,15 @@ function setCustomAttributeTool(ctx: ToolCtx) {
         } catch (e) {
           if (e instanceof ChatwootCalledOffError) {
             noEffect();
-            return CALLED_OFF_ATTRIBUTE;
+            return didNothing(CALLED_OFF_ATTRIBUTE);
           }
           throw e;
         }
         fenceReporterOf(config)?.({ committed: true });
         await mirrorAttributeWrite(ctx, "conversation", key, value);
-        return `Conversation attribute ${key} ${clear ? "cleared" : "set"}.`;
+        return acted(
+          `Conversation attribute ${key} ${clear ? "cleared" : "set"}.`,
+        );
       } finally {
         admit();
       }
@@ -1242,8 +1673,19 @@ function setCustomAttributeTool(ctx: ToolCtx) {
         attributesXml,
       ),
       schema: z.object({
-        key: z.string().min(1),
-        value: z.string(),
+        key: z
+          .string()
+          .min(1)
+          .describe(
+            listed
+              ? "The attribute key, as listed in `<known_attributes>` for the chosen scope."
+              : "The attribute key.",
+          ),
+        value: z
+          .string()
+          .describe(
+            "The value to save, as text. For a list attribute, one of its `values`. Replaces the current value.",
+          ),
         scope: scopeSchema
           .optional()
           .describe(
@@ -1258,6 +1700,18 @@ function setCustomAttributeTool(ctx: ToolCtx) {
       }),
     },
   );
+}
+
+// The scopes a label or attribute write reaches, as one phrase: the card only when the conversation
+// has one.
+// Whether this turn offers a native tool, for a description that sends the model to another one.
+type Offers = (name: NativeToolName) => boolean;
+const everyTool: Offers = () => true;
+
+function scopesPhrase(taskScope: boolean): string {
+  return taskScope
+    ? "the conversation, the contact, or this conversation's kanban card"
+    : "the conversation or the contact";
 }
 
 // The account's existing labels as an XML block (the valid/preferred values for the `label` arg),
@@ -1433,9 +1887,9 @@ function recordShown(
   ctx.shownLabels[scope] = modelVisibleLabels(next);
 }
 
-// WHAT IS ON THE CONVERSATION RIGHT NOW, per scope, as the model sees it. This block and the `add`
-// argument's sentence read the SAME `ctx.shownLabels`, and it lives in the tool description rather
-// than the system prompt so the two are one value in one place. No write is computed from it; it
+// WHAT IS ON THE CONVERSATION RIGHT NOW, per scope, as the model sees it: the one place the model
+// reads `ctx.shownLabels`, in the tool description rather than the system prompt, so the value and
+// the tool that changes it sit together. No write is computed from it; it
 // decides whether the model asks for the canonical value or invents a synonym. A scope absent here
 // (read failed or never made) renders no element, since an empty one would claim there are none.
 function currentLabelsXml(shown: ToolCtx["shownLabels"]): string {
@@ -1447,26 +1901,11 @@ function currentLabelsXml(shown: ToolCtx["shownLabels"]): string {
     els.push(
       list.length === 0
         ? `  <${scope} empty="true"/>`
-        : `  <${scope}>${list.map((l) => xmlEscape(l)).join(", ")}</${scope}>`,
+        : `  <${scope}${list.length >= SHOWN_LABELS_MAX ? ' truncated="true"' : ""}>${list.map((l) => xmlEscape(l)).join(", ")}</${scope}>`,
     );
   }
   if (els.length === 0) return "";
   return `<current_labels>\n${els.join("\n")}\n</current_labels>`;
-}
-
-// The same reading `currentLabelsXml` renders, as one sentence for the ARGUMENT's own description,
-// per scope: a second reader written by hand drifts, and a `contact` call shown the conversation's
-// labels is an invitation to copy them onto the contact. An absent scope is left OUT rather than
-// reported empty, as in the block: "there are none" and "we did not read it" are different claims.
-function shownLabelsSentence(shown: ToolCtx["shownLabels"]): string {
-  if (!shown) return "";
-  const parts: string[] = [];
-  for (const scope of ["conversation", "contact", "task"] as const) {
-    const list = shown[scope];
-    if (!list) continue;
-    parts.push(`${scope}: ${list.length ? list.join(", ") : "(none)"}`);
-  }
-  return parts.length ? ` Currently set — ${parts.join("; ")}.` : "";
 }
 
 // WHICH CALLS ONE TURN MAY DISPATCH TOGETHER, because their tool commits calls that arrive together
@@ -1489,11 +1928,13 @@ export function sharedWriteKey(
 interface PendingLabelDelta {
   add: string[];
   remove: string[];
-  resolve: (report: string) => void;
+  resolve: (report: Outcome) => void;
   reject: (reason: unknown) => void;
   // The call's own fence reporter (fence-report.ts): the batch is written by whichever call opened
   // it, so each delta carries its caller's.
   fenced?: FenceReporter;
+  // The same for the delta's own answer, which names no call: said as the caller (call-scope.ts).
+  asCall: AsCall;
 }
 
 // Which fence of `applyLabelDelta` held part or all of one call, told to the caller that asked. A
@@ -1606,17 +2047,36 @@ function setLabelsTool(ctx: ToolCtx) {
         ? " Removing any label is still allowed."
         : "";
   const baseDescription = [
-    `Add or remove labels (tags) on the conversation, the contact${taskScope ? ", or this conversation's kanban card" : ""}. Use scope to choose (default 'conversation').`,
-    "Name ONLY what changes: a label you do not name is left exactly as it is. There is no need to repeat the labels that should stay, and repeating them is not harmless — it is a request to have them, which puts back one somebody has just taken off.",
+    `Add or remove labels (tags) on ${scopesPhrase(taskScope)}. Use scope to choose (default 'conversation'). This writes to the team's inbox, where the labels are visible to the team.`,
+    "Name ONLY what changes: a label you do not name is left exactly as it is, so never repeat labels that should stay.",
     "To swap a value, name the old one in `remove` and the new one in `add` in the same call.",
     currentXml &&
-      "What is set right now is in `<current_labels>` below; a scope not listed there could not be read.",
+      "What was set when this turn started is in `<current_labels>` below (a scope not listed there could not be read): to answer which labels are set, read it there, with no call. After a change in this turn, this tool's result has the new labels.",
+    currentXml.includes('truncated="true"') &&
+      'A scope marked truncated="true" shows only its first labels, so a label missing from it may still be set.',
     labelsXml &&
       !(allowedList.length && allowedMode === "refuse") &&
       "Prefer an EXISTING label from `<existing_labels>` below; a label that is not listed is created.",
   ]
     .filter(Boolean)
     .join(" ");
+  // What a call of the batch is answered, said as that call: the batch runs in the context of the
+  // call that opened it. A call that moved nothing acted only when nothing it named was refused
+  // (the labels already were what it asked).
+  const refusedSome = (o: {
+    refusedAdd: string[];
+    refusedRemove: string[];
+    heldRemove?: string[];
+    refusedOutside?: string[];
+    refusedForeign?: string[];
+  }) =>
+    o.refusedAdd.length > 0 ||
+    o.refusedRemove.length > 0 ||
+    (o.heldRemove ?? []).length > 0 ||
+    (o.refusedOutside ?? []).length > 0 ||
+    (o.refusedForeign ?? []).length > 0;
+  const unmoved = (o: Parameters<typeof refusedSome>[0], text: string) =>
+    refusedSome(o) ? didNothing(text) : acted(text);
   // One entry of the conversation's label queue, shared with the observer's verdict and the nudge's
   // own merge: the endpoint replaces the whole set, so an unqueued read-then-POST erases what
   // another writer added between the two. Every call the entry holds is applied to ONE read, one
@@ -1675,7 +2135,7 @@ function setLabelsTool(ctx: ToolCtx) {
           ctx.onNoEffect?.("set_labels");
           reportLabelFence(o.delta.fenced, o);
           logRefusedOnly("conversation", o);
-          o.delta.resolve(report(o));
+          o.delta.resolve(o.delta.asCall(() => unmoved(o, report(o))));
         }
         return;
       }
@@ -1690,7 +2150,11 @@ function setLabelsTool(ctx: ToolCtx) {
           ctx.onNoEffect?.("set_labels");
           o.delta.fenced?.({ noEffect: true });
           o.delta.resolve(
-            "Could not set the labels (the run was called off while this write waited its turn).",
+            o.delta.asCall(() =>
+              didNothing(
+                "Could not set the labels (the run was called off while this write waited its turn).",
+              ),
+            ),
           );
         }
         return;
@@ -1707,7 +2171,9 @@ function setLabelsTool(ctx: ToolCtx) {
           if (first) {
             reportLabelFence(first.delta.fenced, first);
             logRefusedOnly("conversation", first);
-            first.delta.resolve(report(first));
+            first.delta.resolve(
+              first.delta.asCall(() => unmoved(first, report(first))),
+            );
           }
           return;
         }
@@ -1739,7 +2205,11 @@ function setLabelsTool(ctx: ToolCtx) {
           ctx.onNoEffect?.("set_labels");
           logRefusedOnly("conversation", o);
         }
-        o.delta.resolve(report(o));
+        o.delta.resolve(
+          moved(o)
+            ? acted(report(o))
+            : o.delta.asCall(() => unmoved(o, report(o))),
+        );
       }
     } catch (err) {
       close();
@@ -1757,7 +2227,7 @@ function setLabelsTool(ctx: ToolCtx) {
       await writeConversationLabels(one);
     }
   };
-  return tool(
+  return nativeTool(
     async (
       args: {
         add?: string[];
@@ -1781,16 +2251,24 @@ function setLabelsTool(ctx: ToolCtx) {
       const legacy = (args as { labels?: unknown }).labels;
       if (Array.isArray(legacy)) {
         noEffect();
-        return "Could not set the labels: this tool no longer takes a complete `labels` list. Name only what changes, with `add` and `remove` — a label you do not name is left as it is.";
+        return didNothing(
+          "Could not set the labels: this tool no longer takes a complete `labels` list. Name only what changes, with `add` and `remove` — a label you do not name is left as it is.",
+        );
       }
-      if (add.length === 0 && remove.length === 0) {
+      // A blank entry names nothing: `applyLabelDelta` trims it away, and a delta of blanks would
+      // otherwise read as labels that already were what the call asked.
+      if (![...add, ...remove].some((l) => l.trim() !== "")) {
         noEffect();
-        return "Could not set the labels (neither `add` nor `remove` named anything).";
+        return didNothing(
+          "Could not set the labels (neither `add` nor `remove` named anything).",
+        );
       }
       if (scope === "task") {
         if (!ctx.kanban) {
           noEffect();
-          return "Could not set the labels (this conversation has no linked card).";
+          return didNothing(
+            "Could not set the labels (this conversation has no linked card).",
+          );
         }
         // THE CARD IS READ FRESH, like the other two scopes: one GET by id, since the id is in
         // hand. The turn-prep snapshot would make "not named, not touched" false on this scope. A
@@ -1807,7 +2285,9 @@ function setLabelsTool(ctx: ToolCtx) {
             : [];
         } catch {
           noEffect();
-          return "Could not set the labels (the card could not be read just now). Try again.";
+          return didNothing(
+            "Could not set the labels (the card could not be read just now). Try again.",
+          );
         }
         const {
           next,
@@ -1835,23 +2315,34 @@ function setLabelsTool(ctx: ToolCtx) {
           ctx.onNoEffect?.("set_labels");
           recordShown(ctx, "task", next);
           logRefusedOnly("task", { next, refusedForeign });
-          return labelWriteReport(
-            "kanban card",
-            added,
-            removed,
-            next,
-            refusedAdd,
-            refusedRemove,
-            heldRemove,
-            refusedOutside,
-            refusedForeign,
+          return unmoved(
+            {
+              refusedAdd,
+              refusedRemove,
+              heldRemove,
+              refusedOutside,
+              refusedForeign,
+            },
+            labelWriteReport(
+              "kanban card",
+              added,
+              removed,
+              next,
+              refusedAdd,
+              refusedRemove,
+              heldRemove,
+              refusedOutside,
+              refusedForeign,
+            ),
           );
         }
         // NOTE: ASKED AGAIN, after the GET and before the write, for the reason the two sibling
         // scopes state: the read is a WAIT, and `/reset` can retire the run while it is in flight.
         if (ctx.stillWanted && !(await ctx.stillWanted())) {
           noEffect();
-          return "Could not set the card labels (the run was called off while this write waited).";
+          return didNothing(
+            "Could not set the card labels (the run was called off while this write waited).",
+          );
         }
         await ctx.client.setKanbanTaskLabels(ctx.kanban.taskId, next);
         fenced?.({ committed: true });
@@ -1867,22 +2358,26 @@ function setLabelsTool(ctx: ToolCtx) {
         // its own call has already moved.
         ctx.kanban.card.labels = [...next];
         recordShown(ctx, "task", next);
-        return labelWriteReport(
-          "kanban card",
-          added,
-          removed,
-          next,
-          refusedAdd,
-          refusedRemove,
-          heldRemove,
-          refusedOutside,
-          refusedForeign,
+        return acted(
+          labelWriteReport(
+            "kanban card",
+            added,
+            removed,
+            next,
+            refusedAdd,
+            refusedRemove,
+            heldRemove,
+            refusedOutside,
+            refusedForeign,
+          ),
         );
       }
       if (scope === "contact") {
         if (!ctx.base || ctx.tenantId == null || ctx.contactDbId == null) {
           noEffect();
-          return "Could not set the contact labels (no contact in scope).";
+          return didNothing(
+            "Could not set the contact labels (no contact in scope).",
+          );
         }
         const tenantId = ctx.tenantId;
         const contactDbId = ctx.contactDbId;
@@ -1906,7 +2401,9 @@ function setLabelsTool(ctx: ToolCtx) {
         );
         if (!contact?.chatwootContactId) {
           noEffect();
-          return "Could not set the contact labels (contact not linked to Chatwoot).";
+          return didNothing(
+            "Could not set the contact labels (contact not linked to Chatwoot).",
+          );
         }
         const chatwootContactId = contact.chatwootContactId;
         const current = await ctx.client.getContactLabels(chatwootContactId);
@@ -1933,16 +2430,25 @@ function setLabelsTool(ctx: ToolCtx) {
           ctx.onNoEffect?.("set_labels");
           recordShown(ctx, "contact", next);
           logRefusedOnly("contact", { next, refusedForeign });
-          return labelWriteReport(
-            "contact",
-            added,
-            removed,
-            next,
-            refusedAdd,
-            refusedRemove,
-            heldRemove,
-            refusedOutside,
-            refusedForeign,
+          return unmoved(
+            {
+              refusedAdd,
+              refusedRemove,
+              heldRemove,
+              refusedOutside,
+              refusedForeign,
+            },
+            labelWriteReport(
+              "contact",
+              added,
+              removed,
+              next,
+              refusedAdd,
+              refusedRemove,
+              heldRemove,
+              refusedOutside,
+              refusedForeign,
+            ),
           );
         }
         // NOTE: ASKED AGAIN, after the GET and before the write, the same rule as every handler
@@ -1950,7 +2456,9 @@ function setLabelsTool(ctx: ToolCtx) {
         // has no queue, and the read above is just as much a wait.
         if (ctx.stillWanted && !(await ctx.stillWanted())) {
           noEffect();
-          return "Could not set the contact labels (the run was called off while this write waited).";
+          return didNothing(
+            "Could not set the contact labels (the run was called off while this write waited).",
+          );
         }
         await ctx.client.setContactLabels(contact.chatwootContactId, next);
         fenced?.({ committed: true });
@@ -1962,28 +2470,31 @@ function setLabelsTool(ctx: ToolCtx) {
           }),
         );
         recordShown(ctx, "contact", next);
-        return labelWriteReport(
-          "contact",
-          added,
-          removed,
-          next,
-          refusedAdd,
-          refusedRemove,
-          heldRemove,
-          refusedOutside,
-          refusedForeign,
+        return acted(
+          labelWriteReport(
+            "contact",
+            added,
+            removed,
+            next,
+            refusedAdd,
+            refusedRemove,
+            heldRemove,
+            refusedOutside,
+            refusedForeign,
+          ),
         );
       }
       // ONE WRITE FOR THE CALLS THAT ARRIVE TOGETHER: a call that finds this turn's own entry at
       // the TAIL of the label queue, its read still out, joins that entry. Only the tail can be
       // joined, so a call is never merged ahead of a writer queued in between.
-      return new Promise<string>((resolve, reject) => {
+      return new Promise<Outcome>((resolve, reject) => {
         const mine: PendingLabelDelta = {
           add,
           remove,
           resolve,
           reject,
           ...(fenced ? { fenced } : {}),
+          asCall: asThisCall(),
         };
         const alone = ctx.writesAlone?.() === true;
         const tail = alone
@@ -2019,9 +2530,7 @@ function setLabelsTool(ctx: ToolCtx) {
           .array(z.string())
           .optional()
           .describe(
-            `Labels to ADD, e.g. ['vip']. Only these are added; everything already on the scope stays.${shownLabelsSentence(
-              ctx.shownLabels,
-            )}`,
+            "Labels to ADD, e.g. ['vip']. Only these are added; everything already on the scope stays.",
           ),
         remove: z
           .array(z.string())
@@ -2065,9 +2574,59 @@ function reportResolveLabels(ctx: ToolCtx, result: ResolveLabelsResult) {
   }
 }
 
+// Sets the current conversation's Chatwoot priority, the field the team sorts and filters its queue
+// by. `none` clears it. The allowed list is stated in the description and enforced here, since the
+// schema stays the whole enum: a refusal tells the model which values it may use.
+function setConversationPriorityTool(ctx: ToolCtx) {
+  const allowed = ctx.allowedPriorities?.length ? ctx.allowedPriorities : null;
+  const base = `Set this conversation's priority in the support inbox, which the human team sees as an icon in the conversation list and can sort and filter by. One of urgent, high, medium, low, or none to clear it. Typical use: mark a case urgent right before handing it off, so the team sees it first.${
+    allowed
+      ? ` The only priorities you may set are: ${allowed.join(", ")}. Any other value is refused and nothing changes.`
+      : ""
+  }`;
+  return nativeTool(
+    async (
+      { priority }: { priority: ConversationPriorityValue },
+      config?: ToolRunnableConfig,
+    ) => {
+      if (allowed && !allowed.includes(priority)) {
+        ctx.onPriorityCall?.({ priority, outcome: "refused" });
+        ctx.onNoEffect?.("set_conversation_priority");
+        fenceReporterOf(config)?.({
+          fence: "allowed_priorities",
+          partial: false,
+        });
+        return didNothing(
+          `Priority not changed: "${priority}" is not one this agent may set. Allowed: ${allowed.join(", ")}.`,
+        );
+      }
+      await ctx.client.togglePriority(
+        ctx.conversationId,
+        priority === "none" ? null : priority,
+      );
+      fenceReporterOf(config)?.({ committed: true });
+      ctx.onPriorityCall?.({ priority, outcome: "set" });
+      return acted(
+        priority === "none"
+          ? "Conversation priority cleared."
+          : `Conversation priority set to ${priority}.`,
+      );
+    },
+    {
+      name: "set_conversation_priority",
+      description: withOperatorNote(base, ctx, "set_conversation_priority"),
+      schema: z.object({
+        priority: z
+          .enum(CONVERSATION_PRIORITY_VALUES)
+          .describe("urgent, high, medium or low; none clears the priority"),
+      }),
+    },
+  );
+}
+
 function resolveConversationTool(ctx: ToolCtx) {
   const deferred = ctx.turnState !== undefined;
-  return tool(
+  return nativeTool(
     async () => {
       // NOTE: THE TRANSFER OF THIS TURN ALREADY HAPPENED, so the conversation belongs to the human
       // queue and closing it is not ours to do. The reactive runtime drops a DEFERRED intent after a
@@ -2076,7 +2635,9 @@ function resolveConversationTool(ctx: ToolCtx) {
       // the queue the transfer just put it in. Asked before both branches, so the model reads what
       // happened rather than a schedule cancelled out of sight.
       if (ctx.handoffState?.completed) {
-        return "Did not resolve: this turn transferred the conversation to a human, so it is theirs to close, not yours.";
+        return didNothing(
+          "Did not resolve: this turn transferred the conversation to a human, so it is theirs to close, not yours.",
+        );
       }
       const ts = ctx.turnState;
       if (ts) {
@@ -2087,7 +2648,9 @@ function resolveConversationTool(ctx: ToolCtx) {
         ts.resolveByModel = true;
         ts.resolveLabels = ctx.resolveLabels ?? [];
         ts.resolveCaseHold = ctx.resolveCaseHold ?? null;
-        return "Resolve scheduled: the conversation will be marked resolved after your final reply in this turn is delivered.";
+        return acted(
+          "Resolve scheduled: the conversation will be marked resolved after your final reply in this turn is delivered.",
+        );
       }
       // The row id and tenant are absent on hand-built contexts (and the playground never reaches a
       // real Chatwoot), so an unrecordable close is left unattributed rather than guessed at.
@@ -2112,7 +2675,9 @@ function resolveConversationTool(ctx: ToolCtx) {
       // cleared. Only an explicit `false` stops it: a fence that could not answer is not a withdrawal.
       if (ctx.stillWanted && !(await ctx.stillWanted())) {
         ctx.onNoEffect?.("resolve_conversation");
-        return "Did not resolve the conversation (the run was called off while this read was in flight).";
+        return didNothing(
+          "Did not resolve the conversation (the run was called off while this read was in flight).",
+        );
       }
       // Before the toggle, for the reason the deferred path writes them before its own: Chatwoot
       // reads the survey rules when the status changes.
@@ -2139,7 +2704,9 @@ function resolveConversationTool(ctx: ToolCtx) {
         if (!labelled.dispatched) {
           ctx.onNoEffect?.("resolve_conversation");
         }
-        return "Did not resolve the conversation (the run was called off while this read was in flight).";
+        return didNothing(
+          "Did not resolve the conversation (the run was called off while this read was in flight).",
+        );
       }
       await ownStatusChange(ctx, () =>
         ctx.client.toggleStatus(ctx.conversationId, "resolved"),
@@ -2154,13 +2721,19 @@ function resolveConversationTool(ctx: ToolCtx) {
           base: ctx.base,
         });
       }
-      return RESOLVE_DONE;
+      return acted(RESOLVE_DONE);
     },
     {
       name: "resolve_conversation",
-      description: deferred
-        ? "Mark the conversation as resolved when the customer's request is fully handled. The status change is applied automatically after your final reply this turn is delivered — write any closing confirmation as your normal reply."
-        : "Mark the conversation as resolved when the customer's request is fully handled.",
+      description: withOperatorNote(
+        `Mark this conversation as resolved in the team's inbox. Use it only when the customer's request is fully handled and nothing is pending on either side, e.g. the customer confirmed or said goodbye. Do not use it after handing the conversation off, while waiting for something from the customer, or to end a conversation you could not resolve. ${
+          deferred
+            ? "The status changes after your final reply of this turn is delivered, so write any closing message as your normal reply."
+            : "The status changes as soon as you call it."
+        }`,
+        ctx,
+        "resolve_conversation",
+      ),
       schema: z.object({}),
     },
   );
@@ -2187,13 +2760,22 @@ function kanbanMoveContextXml(k: KanbanContext): string {
       lines.push(
         s.description
           ? `    <step${xmlAttr("name", s.name)}${status}>${xmlEscape(s.description)}</step>`
-          : `    <step${status}>${xmlEscape(s.name)}</step>`,
+          : `    <step${xmlAttr("name", s.name)}${status}/>`,
       );
     }
     lines.push("  </available_steps>");
   }
   lines.push("</kanban_card>");
   return lines.join("\n");
+}
+
+// The longest card description `<current_card>` shows whole. A longer one is shown cut, and
+// update_kanban_task's `description` replaces the whole field, so a rewrite from the cut text would
+// drop the rest: the tool returns the whole description before the first such write of the turn.
+const CARD_DESCRIPTION_SHOWN_MAX = 80;
+
+function descriptionShownCut(description: string): boolean {
+  return description.length > CARD_DESCRIPTION_SHOWN_MAX;
 }
 
 // THIS card's current EDITABLE fields as an XML block for update_kanban_task — the exact set the tool
@@ -2206,7 +2788,9 @@ function kanbanCardFieldsXml(k: KanbanContext): string {
   if (c.title) lines.push(`  <title>${xmlEscape(c.title)}</title>`);
   if (c.description)
     lines.push(
-      `  <description>${xmlEscape(truncate(c.description, 80))}</description>`,
+      descriptionShownCut(c.description)
+        ? `  <description truncated="true">${xmlEscape(truncate(c.description, CARD_DESCRIPTION_SHOWN_MAX))}</description>`
+        : `  <description>${xmlEscape(c.description)}</description>`,
     );
   if (c.priority) lines.push(`  <priority>${xmlEscape(c.priority)}</priority>`);
   if (c.startDate)
@@ -2227,27 +2811,86 @@ function kanbanMoveTool(ctx: ToolCtx) {
   // Move grounds on the funnel position (current step + available steps), surfaced in the XML block;
   // it deliberately does NOT re-list the card's editable fields — update_kanban_task owns those.
   const baseDescription = k
-    ? "Move this conversation's kanban card to another funnel step. Pass the target step's name as `targetStep`, picking one from `<available_steps>` below (the card's board and current step are shown there too)."
-    : "Move this conversation's kanban card to another funnel step. This conversation has no linked card, so there is nothing to move.";
+    ? k.steps.length
+      ? "Move this conversation's kanban card to another funnel step. Pass the target step's name as `targetStep`, picking one from `<available_steps>` below (the card's board and current step are shown there too)."
+      : "Move this conversation's kanban card to another funnel step. This card's steps could not be listed, so there is no step to move it to."
+    : "Move this conversation's kanban card to another funnel step. This conversation has no kanban card, so this tool does nothing, and there is no step you can read. If the customer asks about the status of an order or a card, this tool cannot answer it: use another tool that can, or tell them you cannot see it from here.";
   const contextXml = k ? kanbanMoveContextXml(k) : undefined;
-  return tool(
-    async ({ targetStep }: { targetStep: string }) => {
+  const asksBasis = asksBasisOf(ctx);
+  return nativeFailable(
+    async (
+      { basis, targetStep }: { basis?: unknown; targetStep: string },
+      config?: ToolRunnableConfig,
+    ) => {
       if (!ctx.kanban) {
         ctx.onNoEffect?.("kanban_move_card");
-        return "This conversation has no linked kanban card, so there is nothing to move.";
+        return didNothing(
+          "This conversation has no linked kanban card, so there is nothing to move.",
+        );
       }
       const step = matchKanbanStep(ctx.kanban.steps, targetStep);
       if (!step) {
         ctx.onNoEffect?.("kanban_move_card");
-        return `Unknown funnel step "${targetStep}". Available: ${ctx.kanban.steps
-          .map((s) => s.name)
-          .join(", ")}.`;
-      }
-      if (step.id === ctx.kanban.currentStepId) {
-        ctx.onNoEffect?.("kanban_move_card");
-        return `The card is already in "${step.name}".`;
+        return didNothing(
+          `Unknown funnel step "${targetStep}". Available: ${ctx.kanban.steps
+            .map((s) => s.name)
+            .join(", ")}.`,
+        );
       }
       const taskId = ctx.kanban.taskId;
+      const noReason = basisRefusal("kanban_move_card", basis);
+      // Asked once, before any wait: the answer decides the read below and the ask after it.
+      const inHand = step.id === ctx.kanban.currentStepId;
+      // Where the card is, for a refusal to say. Always read, never the step in hand.
+      let standsIn: string | null = null;
+      if (inHand || noReason) {
+        // The step in hand was read before the model wrote, and an operator or an automation may
+        // have moved the card since: read again before saying the card is where the call asked,
+        // or where it is.
+        let live: number;
+        try {
+          const fresh = (await ctx.client.getKanbanTask(taskId)) as {
+            board_step_id?: unknown;
+          } | null;
+          live = Number(fresh?.board_step_id);
+        } catch (e) {
+          // A refusal stands without the read: it writes nothing, and says less.
+          if (noReason && !inHand)
+            return refusedOnBasis(ctx, config, "kanban_move_card", noReason);
+          // Nothing was moved, and the read that failed is the integration failing: said as a
+          // tool failure, so the flow log and the failure alerts see it.
+          ctx.onNoEffect?.("kanban_move_card");
+          return toolFailure(
+            `Could not move the card: it could not be read just now (${e instanceof Error ? e.message : String(e)}). Try again.`,
+          );
+        }
+        if (live === step.id) {
+          ctx.onNoEffect?.("kanban_move_card");
+          // Already where the call asked: nothing to write, and the answer the model wanted.
+          return acted(`The card is already in "${step.name}".`);
+        }
+        standsIn = ctx.kanban.steps.find((s) => s.id === live)?.name ?? null;
+      }
+      // After the two answers above, which are what a question about the card is owed: an
+      // unknown step named back, and "already there" when it is. Before every write.
+      if (noReason)
+        return refusedOnBasis(
+          ctx,
+          config,
+          "kanban_move_card",
+          noReason,
+          standsIn ? `The card is in "${standsIn}".` : "",
+        );
+      if (inHand) {
+        // Asked again: that read is a wait, and the graph's ask at the tool boundary came before
+        // it. A turn withdrawn meanwhile must not move the card back.
+        if (ctx.stillWanted && !(await ctx.stillWanted())) {
+          ctx.onNoEffect?.("kanban_move_card");
+          return didNothing(
+            "Could not move the card (the run was called off while this write waited).",
+          );
+        }
+      }
       await ctx.client.moveKanbanTask(taskId, step.id);
       // NOTE: Best-effort fleet event (ids only, no PII).
       if (ctx.base && ctx.tenantId != null) {
@@ -2273,7 +2916,7 @@ function kanbanMoveTool(ctx: ToolCtx) {
           });
         }
       }
-      return `Moved the card to "${step.name}".`;
+      return acted(`Moved the card to "${step.name}".`);
     },
     {
       name: "kanban_move_card",
@@ -2284,10 +2927,15 @@ function kanbanMoveTool(ctx: ToolCtx) {
         contextXml,
       ),
       schema: z.object({
+        ...basisShape("kanban_move_card", asksBasis),
         targetStep: z
           .string()
           .min(1)
-          .describe("The funnel step to move the card to, by name."),
+          .describe(
+            k?.steps.length
+              ? "The step to move the card to, by its `name` in `<available_steps>`."
+              : "The step to move the card to, by name.",
+          ),
       }),
     },
   );
@@ -2297,23 +2945,37 @@ function kanbanMoveTool(ctx: ToolCtx) {
 // scheduled dates) BY a partial patch. The card id is resolved at turn prep (ctx.kanban.taskId, never
 // a tool arg) and the card's current values are surfaced (describeCard) so the model can update only
 // what changed. Field set CONFIRMED against the Pro fork chatwoot-pro-main (tasks#update task_params +
-// Task::PRIORITIES). Moving steps, labels, attributes and the monetary `value` have their own tools, so
-// they are deliberately out of scope here. No linked card ⇒ the tool says so and does nothing.
+// Task::PRIORITIES). Steps, labels, attributes and the monetary `value` are out of scope here. No
+// linked card ⇒ the tool says so and does nothing.
 function updateKanbanTaskTool(ctx: ToolCtx) {
   const k = ctx.kanban;
-  const baseDescription = `Update this conversation's kanban card: its title, description, priority (one of urgent/high/medium/low) and/or scheduled dates. Provide ONLY the fields you want to change; the card's current values are shown in \`<current_card>\` below. Dates are ISO 8601 (e.g. "2026-06-20" or "2026-06-20T14:00:00-03:00") and the start date must not be after the due date. To move the card between funnel steps, add a label, set a custom attribute or change the amount, use the dedicated tools instead.`;
+  const baseDescription = k
+    ? `Update this conversation's kanban card: its title, description, priority (one of urgent/high/medium/low) and/or scheduled dates. Provide ONLY the fields you want to change; the card's current values are shown in \`<current_card>\` below. Dates are ISO 8601 (e.g. "2026-06-20" or "2026-06-20T14:00:00-03:00") and the start date must not be after the due date. To move the card between funnel steps, add a label, set a custom attribute or change the amount, use the dedicated tools instead.`
+    : "Change fields of this conversation's kanban card. This conversation has no kanban card, so this tool does nothing.";
   const contextXml = k ? kanbanCardFieldsXml(k) : undefined;
-  return tool(
-    async (input: {
-      title?: string;
-      description?: string;
-      priority?: "urgent" | "high" | "medium" | "low";
-      dueDate?: string;
-      startDate?: string;
-    }) => {
+  // The graph step whose calls got the whole description back, once one did, and whether a later
+  // step has written since. The tools are built per turn, so each turn refuses its first write of a
+  // description the block showed cut. Every such call of that step is refused: calls written together
+  // were all written from the cut text, and only a step after it can have read the whole one. Called
+  // outside a graph there is no step, and each call is a step of its own.
+  let returnedAtStep: { step: unknown } | null = null;
+  let wholeDescriptionRead = false;
+  return nativeTool(
+    async (
+      input: {
+        title?: string;
+        description?: string;
+        priority?: "urgent" | "high" | "medium" | "low";
+        dueDate?: string;
+        startDate?: string;
+      },
+      config?: ToolRunnableConfig,
+    ) => {
       if (!ctx.kanban) {
         ctx.onNoEffect?.("update_kanban_task");
-        return "This conversation has no linked kanban card, so there is nothing to update.";
+        return didNothing(
+          "This conversation has no linked kanban card, so there is nothing to update.",
+        );
       }
       const fields: {
         title?: string;
@@ -2330,10 +2992,34 @@ function updateKanbanTaskTool(ctx: ToolCtx) {
       if (input.dueDate !== undefined) fields.dueDate = input.dueDate;
       if (Object.keys(fields).length === 0) {
         ctx.onNoEffect?.("update_kanban_task");
-        return "No fields provided. Set at least one of title, description, priority, dueDate or startDate.";
+        return didNothing(
+          "No fields provided. Set at least one of title, description, priority, dueDate or startDate.",
+        );
+      }
+      const current = ctx.kanban.card.description;
+      const step = config?.metadata?.langgraph_step;
+      if (
+        returnedAtStep &&
+        !(step !== undefined && step === returnedAtStep.step)
+      ) {
+        wholeDescriptionRead = true;
+      }
+      if (
+        fields.description !== undefined &&
+        !wholeDescriptionRead &&
+        current &&
+        descriptionShownCut(current)
+      ) {
+        returnedAtStep ??= { step };
+        ctx.onNoEffect?.("update_kanban_task");
+        return handedBack(
+          `Nothing was written. \`<current_card>\` showed only the start of the card description, and \`description\` replaces the whole field. The whole current description is below. To change it, call update_kanban_task again with the whole description it should have.\n<current_description>${xmlEscape(current)}</current_description>`,
+        );
       }
       await ctx.client.updateKanbanTask(ctx.kanban.taskId, fields);
-      return `Updated the kanban card (${Object.keys(fields).join(", ")}).`;
+      return acted(
+        `Updated the kanban card (${Object.keys(fields).join(", ")}).`,
+      );
     },
     {
       name: "update_kanban_task",
@@ -2480,7 +3166,7 @@ async function mirrorContactFieldsWrite(
 function updateContactTool(ctx: ToolCtx, writable: ContactField[]) {
   const shape: Partial<Record<ContactField, z.ZodOptional<z.ZodString>>> = {};
   for (const f of writable) shape[f] = CONTACT_FIELD_SCHEMA[f].optional();
-  return failableTool(
+  return nativeFailable(
     async (input: Partial<Record<ContactField, string>>) => {
       const written: Partial<Record<ContactField, string>> = {};
       const refused: string[] = [];
@@ -2505,7 +3191,9 @@ function updateContactTool(ctx: ToolCtx, writable: ContactField[]) {
       }
       if (!ctx.base || ctx.tenantId == null || ctx.contactDbId == null) {
         ctx.onNoEffect?.("update_contact");
-        return "Could not update the contact (no contact in scope).";
+        return didNothing(
+          "Could not update the contact (no contact in scope).",
+        );
       }
       const tenantId = ctx.tenantId;
       const contactDbId = ctx.contactDbId;
@@ -2517,13 +3205,17 @@ function updateContactTool(ctx: ToolCtx, writable: ContactField[]) {
       );
       if (!contact?.chatwootContactId) {
         ctx.onNoEffect?.("update_contact");
-        return "Could not update the contact (contact not linked to Chatwoot).";
+        return didNothing(
+          "Could not update the contact (contact not linked to Chatwoot).",
+        );
       }
       // NOTE: Asked after the lookup and before the write, as set_custom_attribute does: a contact's
       // data outlives the conversation, so a write after a `/reset` is one nothing later corrects.
       if (ctx.stillWanted && !(await ctx.stillWanted())) {
         ctx.onNoEffect?.("update_contact");
-        return "Could not update the contact (the run was called off while this write waited).";
+        return didNothing(
+          "Could not update the contact (the run was called off while this write waited).",
+        );
       }
       const additional: Partial<Record<AdditionalContactField, string>> = {};
       for (const [f, v] of Object.entries(written) as [
@@ -2552,7 +3244,9 @@ function updateContactTool(ctx: ToolCtx, writable: ContactField[]) {
       } catch (e) {
         if (e instanceof ChatwootCalledOffError) {
           ctx.onNoEffect?.("update_contact");
-          return "Could not update the contact (the run was called off while this write waited its turn).";
+          return didNothing(
+            "Could not update the contact (the run was called off while this write waited its turn).",
+          );
         }
         if (
           e instanceof ChatwootApiError &&
@@ -2567,7 +3261,7 @@ function updateContactTool(ctx: ToolCtx, writable: ContactField[]) {
         }
         throw e;
       }
-      return `Contact updated: ${Object.keys(written).join(", ")}.`;
+      return acted(`Contact updated: ${Object.keys(written).join(", ")}.`);
     },
     {
       name: "update_contact",
@@ -2586,41 +3280,58 @@ function updateContactTool(ctx: ToolCtx, writable: ContactField[]) {
 // Records the customer's audio-vs-text reply preference on the Contact (TTS "preference" mode). A
 // DB write (RLS-scoped), not a Chatwoot call — the elegant replacement for the n8n custom attribute.
 function setVoicePreferenceTool(ctx: ToolCtx) {
-  return tool(
+  return nativeTool(
     async ({ preference }: { preference: "audio" | "text" | "default" }) => {
       if (!ctx.base || ctx.tenantId == null || ctx.contactDbId == null) {
         ctx.onNoEffect?.("set_voice_preference");
-        return "Could not record the preference (no contact in scope).";
+        return didNothing(
+          "Could not record the preference (no contact in scope).",
+        );
       }
       const contactId = ctx.contactDbId;
       // "default" clears the preference (null) → the reply mirrors the customer's own format
       // (text→text, audio→audio), which is exactly how `shouldReplyWithAudio` treats null.
       const value =
         preference === "audio" ? true : preference === "text" ? false : null;
-      await runScopedOn(ctx.base, sysCtx(ctx.tenantId), (db) =>
+      const saving = await runScopedOn(ctx.base, sysCtx(ctx.tenantId), (db) =>
         db.contact.updateMany({
           where: { id: contactId },
           data: { voiceReply: value },
         }),
       );
+      // The row is where the preference lives: a contact gone since the turn was prepared stored
+      // nothing.
+      if (saving.count === 0) {
+        ctx.onNoEffect?.("set_voice_preference");
+        return didNothing(
+          "Could not record the preference (the contact is no longer there).",
+        );
+      }
       const saved =
         preference === "default"
           ? "Voice preference reset: replies now mirror what the customer sends (audio→audio, text→text)."
           : `Voice preference saved: the customer prefers ${preference} replies.`;
-      if (!ctx.replyIsAudioWith) return saved;
-      return `${saved} The reply you are writing now will be sent as ${
-        ctx.replyIsAudioWith(value) ? "a voice note" : "a text message"
-      }.`;
+      if (!ctx.replyIsAudioWith) return acted(saved);
+      return acted(
+        `${saved} The reply you are writing now will be sent as ${
+          ctx.replyIsAudioWith(value) ? "a voice note" : "a text message"
+        }.`,
+      );
     },
     {
       name: "set_voice_preference",
-      description: `Record whether THIS customer prefers replies as audio (voice notes), as text, or to RESET to the default (mirror what the customer sent — audio gets audio, text gets text). Call when the customer states a preference (e.g. 'me manda áudio', 'prefiro texto', 'tanto faz'/'pode ser dos dois jeitos' → default). Takes effect only when the agent's reply mode is 'preference'. The customer's current stored preference is shown in \`<current_preference>\` below ("not set" ⇒ replies mirror the customer).\n\n<current_preference>${
-        ctx.contactVoiceReply === true
-          ? "audio"
-          : ctx.contactVoiceReply === false
-            ? "text"
-            : "not set"
-      }</current_preference>`,
+      description: withOperatorNote(
+        "Save how THIS customer wants replies: audio (voice notes), text, or default (mirror the customer: audio gets audio, text gets text). Call it when the customer states a preference, e.g. 'me manda áudio', 'prefiro texto', or 'tanto faz' for default. Saving it changes replies only when this agent is set to follow the preference, and whether it was saved is in this tool's result: confirm to the customer only what the result says. The value saved when this turn started is in `<current_preference>` below (\"not set\" means none was saved): to answer what it is, read it there, with no call, or from this tool's result if you saved one in this turn.",
+        ctx,
+        "set_voice_preference",
+        `<current_preference>${
+          ctx.contactVoiceReply === true
+            ? "audio"
+            : ctx.contactVoiceReply === false
+              ? "text"
+              : "not set"
+        }</current_preference>`,
+      ),
       schema: z.object({
         preference: z
           .enum(["audio", "text", "default"])
@@ -2637,44 +3348,147 @@ function setVoicePreferenceTool(ctx: ToolCtx) {
 // reacting with the same emoji again removes it. Pair with skip_reply when a reaction is the whole
 // response (e.g. the customer sent just "ok"/👍).
 function reactToMessageTool(ctx: ToolCtx) {
-  return failableTool(
+  return nativeFailable(
     async ({ emoji }: { emoji: string }) => {
       const e = emoji.trim();
-      if (!e) return "Provide an emoji to react with.";
+      if (!e) return didNothing("Provide an emoji to react with.");
       try {
         const latest = await ctx.client.getLatestIncomingMessage(
           ctx.conversationId,
         );
         if (latest == null) {
-          return "No customer message found to react to.";
+          return didNothing("No customer message found to react to.");
         }
         // NOTE: The customer's last message is itself a reaction → WhatsApp can't react to a reaction, and
         // reacting would target the wrong (penultimate) message. Refuse without calling the API.
         if (latest.isReaction) {
-          return "The customer's last message is a reaction (emoji), and you can't react to a reaction. Do not react now.";
+          return didNothing(
+            "The customer's last message is a reaction (emoji), and you can't react to a reaction. Do not react now.",
+          );
         }
         // NOTE: ASKED AGAIN, after the lookup that found the message to react to. A reaction is on the
         // customer's phone, so this is the same question every customer-facing send asks before it
         // goes out — and the lookup above is a wait after the graph's ask at dispatch.
         if (ctx.stillWanted && !(await ctx.stillWanted())) {
           ctx.onNoEffect?.("react_to_message");
-          return "Could not add the reaction (the run was called off while this write waited).";
+          return didNothing(
+            "Could not add the reaction (the run was called off while this write waited).",
+          );
         }
         await ctx.client.addMessageReaction(ctx.conversationId, latest.id, e);
-        return `Reacted with ${e} to the customer's last message.`;
+        return acted(`Reacted with ${e} to the customer's last message.`);
       } catch {
         return toolFailure("Could not add the reaction.");
       }
     },
     {
       name: "react_to_message",
-      description:
+      description: withOperatorNote(
         "React to the customer's LAST message with a single emoji (a WhatsApp reaction), instead of (or in addition to) a text reply. Use for lightweight acknowledgements — e.g. the customer sent just 'ok', 'obrigado' or an emoji. Reacting with the same emoji again removes it, so don't re-react if you already reacted recently. Do NOT react when the customer's last message is itself a reaction (you can't react to a reaction — the tool will refuse). To answer with a reaction ALONE (no text), call skip_reply afterwards.",
+        ctx,
+        "react_to_message",
+      ),
       schema: z.object({
         emoji: z
           .string()
           .min(1)
           .describe("A single emoji to react with (e.g. 👍, ❤️, 😂)."),
+      }),
+    },
+  );
+}
+
+const QUOTE_MESSAGE_DESCRIPTION =
+  "Make your next reply go out QUOTING a message of this conversation (WhatsApp's reply-to-message), so the customer sees which message you are talking about. Use it when the customer typed what they should have done by tapping a button of a message (e.g. wrote 'confirmar' instead of tapping Confirmar): quote that message and ask for the tap, instead of resending it. Also use it when you answer about one specific earlier message. `text` is a piece of that message's text, copied as you see it in the conversation; `occurrence` picks among messages that contain the same text (1 = the most recent, 2 = the one before). This sends nothing by itself: after it, write your reply normally, without repeating the quoted text and without any quote marker. Never resend the quoted message.";
+
+// Records the message the reply quotes. Nothing is sent here: the runtime sends the reply's first
+// message with `in_reply_to`, through the same gates as any reply. The model names the message by its
+// words and never sees an id. See docs/chatwoot.md, "Quoting a message".
+function quoteMessageTool(ctx: ToolCtx) {
+  return nativeTool(
+    async (
+      { text, occurrence }: { text: string; occurrence?: number },
+      config: ToolRunnableConfig,
+    ) => {
+      const conv = String(ctx.conversationId);
+      if (!ctx.turnState) {
+        return didNothing(
+          "Quoting is not available on this turn. Nothing was quoted: answer without quoting.",
+        );
+      }
+      if (!channelQuotes(ctx.quoteChannel)) {
+        logger.info(
+          {
+            conversationId: conv,
+            quoteSkipped: "channel",
+            channelType: ctx.quoteChannel?.channelType ?? null,
+            whatsappProvider: ctx.quoteChannel?.whatsappProvider ?? null,
+          },
+          "quote_message: this channel does not quote, the reply goes without a quote",
+        );
+        return didNothing(
+          "This channel cannot quote a message. Nothing was quoted: answer without quoting.",
+        );
+      }
+      let rows: ReturnType<typeof parseChatwootMessages>;
+      try {
+        rows = parseChatwootMessages(
+          await ctx.client.getMessages(ctx.conversationId),
+        );
+      } catch (e) {
+        logger.warn(
+          { conversationId: conv, err: e instanceof Error ? e.message : e },
+          "quote_message: the conversation could not be read",
+        );
+        return didNothing(
+          "Could not read the conversation to find that message. Nothing was quoted: answer without quoting.",
+        );
+      }
+      if (ctx.tenantId != null && ctx.instanceId != null)
+        overlayMediaAnnotations(ctx.tenantId, ctx.instanceId, rows);
+      const target = findQuoteTarget(rows, text, occurrence ?? 1);
+      if (!target) {
+        logger.info(
+          { conversationId: conv, quoteSkipped: "no_match" },
+          "quote_message: no message of the conversation contains the text, the reply goes without a quote",
+        );
+        return didNothing(
+          "No message of this conversation contains that text. Nothing was quoted: answer without quoting, or call again with words copied from the message.",
+        );
+      }
+      ctx.turnState.quote = { messageId: target.id, snippet: target.snippet };
+      const said = `Your next reply will go out quoting this message: "${target.snippet}". Write the reply normally, without repeating that text or any quote marker.`;
+      const id = config?.toolCall?.id;
+      if (!id) return acted(said);
+      return new ToolMessage({
+        content: said,
+        tool_call_id: id,
+        name: "quote_message",
+        additional_kwargs: { [QUOTE_MARK]: target.snippet },
+      });
+    },
+    {
+      name: "quote_message",
+      description: withOperatorNote(
+        QUOTE_MESSAGE_DESCRIPTION,
+        ctx,
+        "quote_message",
+      ),
+      schema: z.object({
+        text: z
+          .string()
+          .min(1)
+          .describe(
+            "A piece of the text of the message to quote, copied as it appears in the conversation.",
+          ),
+        occurrence: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe(
+            "Which of the messages containing that text: 1 = the most recent (default), 2 = the one before, and so on.",
+          ),
       }),
     },
   );
@@ -2701,7 +3515,7 @@ function skipReplyTool(ctx: ToolCtx) {
   // to put a person on the conversation is named instead, the contract `handoff_to_human` already
   // gives the same turn.
   const speaks = !ctx.client?.muted;
-  return tool(
+  return nativeTool(
     async (
       { reason, detail }: { reason: SkipReplyReason; detail?: string },
       config: ToolRunnableConfig,
@@ -2715,7 +3529,7 @@ function skipReplyTool(ctx: ToolCtx) {
       // direct-tool-output passthrough `failableTool` uses; without a tool_call in scope (a direct
       // invocation with plain args) it degrades to the plain string, as that one does.
       const id = config?.toolCall?.id;
-      if (!id) return ack;
+      if (!id) return acted(ack);
       return new ToolMessage({
         content: ack,
         tool_call_id: id,
@@ -2736,12 +3550,15 @@ function skipReplyTool(ctx: ToolCtx) {
     },
     {
       name: "skip_reply",
-      description: speaks
-        ? ctx.proactive
-          ? SKIP_REPLY_PROACTIVE_DESCRIPTION
-          : SKIP_REPLY_DESCRIPTION
-        : "Record that this turn adds nothing, then output NO text (end your turn). This turn does not answer the customer, and `reason` is only recorded: nothing is handed over by it. To put a person on the conversation, call handoff_to_human.",
-
+      description: withOperatorNote(
+        speaks
+          ? ctx.proactive
+            ? SKIP_REPLY_PROACTIVE_DESCRIPTION
+            : SKIP_REPLY_DESCRIPTION
+          : "Record that this turn adds nothing, then output NO text (end your turn). This turn does not answer the customer, and `reason` is only recorded: nothing is handed over by it. To put a person on the conversation, call handoff_to_human.",
+        ctx,
+        "skip_reply",
+      ),
       schema: z.object({
         reason: ctx.proactive
           ? z.enum(SKIP_REPLY_REASONS)
@@ -2753,7 +3570,9 @@ function skipReplyTool(ctx: ToolCtx) {
           .max(SKIP_DETAIL_MAX)
           .optional()
           .describe(
-            'One short sentence for the team about what this is (e.g. "DMARC report from a mail server"). Shown only when the conversation is handed over.',
+            speaks
+              ? 'One short sentence for the team about what this is (e.g. "DMARC report from a mail server"). Shown only when the conversation is handed over.'
+              : 'One short sentence about what this is (e.g. "DMARC report from a mail server"). Recorded in the log only.',
           ),
       }),
     },
@@ -2780,16 +3599,17 @@ function limitReached(): string {
 function sendImageTool(ctx: ToolCtx) {
   const cfg = ctx.sendImage ?? SEND_IMAGE_DEFAULTS;
   const hosts = cfg.allowedHosts;
-  const guidance = ctx.toolInstructions?.send_image;
-  const description =
-    "Send an IMAGE to the customer as an attachment, given its URL. Use it whenever you have the URL of a picture the customer would rather see than read about (a product photo, a plan, a receipt). The URL must come from data you actually received — another tool's result, the knowledge base, the conversation — never one you compose or guess. Optionally include a short caption. Only the hosts listed below can be reached; anything else is refused, so if the image you have is elsewhere, describe it or send the page link as text instead." +
-    (guidance ? `\n\n${guidance}` : "") +
-    `\n<imagens-permitidas>${
+  const description = withOperatorNote(
+    "Send an IMAGE to the customer as an attachment, given its URL. Use it whenever you have the URL of a picture the customer would rather see than read about (a product photo, a plan, a receipt). The URL must come from data you actually received — another tool's result, the knowledge base, the conversation — never one you compose or guess. Optionally include a short caption. Only the hosts in `<allowed_image_hosts>` below can be reached; anything else is refused, so if the image you have is elsewhere, describe it or send the page link as text instead.",
+    ctx,
+    "send_image",
+    `<allowed_image_hosts>${
       hosts.length
         ? hosts.map((h) => `\n  <host>${xmlEscape(h)}</host>`).join("")
-        : "\n  <nenhum>Nenhum host liberado: a ferramenta vai recusar qualquer URL até o operador configurar a lista.</nenhum>"
-    }\n</imagens-permitidas>`;
-  return failableTool(
+        : "\n  No host is allowed yet, so every URL is refused: describe the image or send its page link as text."
+    }\n</allowed_image_hosts>`,
+  );
+  return nativeFailable(
     async ({ url, caption }: { url: string; caption?: string }) => {
       // Both refusals below are decided BEFORE the fetch. Downloading megabytes over ten
       // seconds only to throw the result away is work a model can ask for repeatedly, and the DNS
@@ -2801,7 +3621,9 @@ function sendImageTool(ctx: ToolCtx) {
       // declines rather than posting behind that gate's back.
       const turnState = ctx.turnState;
       if (!turnState) {
-        return "Não é possível enviar imagem neste momento (mensagem proativa). Responda com o link em texto.";
+        return didNothing(
+          "Não é possível enviar imagem neste momento (mensagem proativa). Responda com o link em texto.",
+        );
       }
       // One model response can carry a batch of tool calls, and the graph's tool-call limit is
       // only re-checked between responses, so the queue needs its own ceiling (every accepted image
@@ -2814,7 +3636,7 @@ function sendImageTool(ctx: ToolCtx) {
         queuedImages(turnState).length + turnState.imagesInFlight >=
         SEND_IMAGE_MAX_PER_TURN;
       if (tooManyQueued) {
-        return limitReached();
+        return didNothing(limitReached());
       }
       turnState.imagesInFlight++;
       const order = turnState.attachmentsSeq++;
@@ -2830,7 +3652,7 @@ function sendImageTool(ctx: ToolCtx) {
           const message = sendImageRefusal(res.reason, res.detail);
           return res.reason === "unreachable" || res.reason === "http_error"
             ? toolFailure(message)
-            : message;
+            : didNothing(message);
         }
         // Re-read the queue and count THIS image in: the batch's other calls may have queued
         // while this one downloaded, and a budget that excludes the candidate lets the last accepted
@@ -2841,7 +3663,7 @@ function sendImageTool(ctx: ToolCtx) {
           0,
         );
         if (queuedBytes + res.bytes.byteLength > SEND_IMAGE_MAX_TURN_BYTES) {
-          return limitReached();
+          return didNothing(limitReached());
         }
         turnState.pendingAttachments.push({
           bytes: res.bytes,
@@ -2855,7 +3677,9 @@ function sendImageTool(ctx: ToolCtx) {
         // NOTE: No file name here. This string is the tool's OUTPUT, and `ToolFlowLogger` stores tool
         // outputs verbatim in `ExecutionLog.detail` — a name derived from the URL path would put back
         // exactly what the argument sanitizer strips out of that column.
-        return "Imagem pronta para envio; ela vai junto com a sua resposta deste turno.";
+        return acted(
+          "Imagem pronta para envio; ela vai junto com a sua resposta deste turno.",
+        );
       } finally {
         turnState.imagesInFlight--;
       }
@@ -2909,21 +3733,24 @@ function sendImageRefusal(reason: ImageFetchFailure, detail?: string): string {
 
 // Utility tool: exact arithmetic without a model round-trip. Context-free, so it is also exposed
 // in the playground (where there is no conversation to act on).
-function calculatorTool(_ctx: ToolCtx) {
-  return tool(
+function calculatorTool(ctx: ToolCtx) {
+  return nativeTool(
     async ({ expression }: { expression: string }) => {
       try {
         const value = evaluateExpression(expression);
-        return `${expression} = ${value}`;
+        return acted(`${expression} = ${value}`);
       } catch (e) {
         const reason = e instanceof CalculatorError ? e.message : "invalid";
-        return `Could not evaluate "${expression}" (${reason}).`;
+        return didNothing(`Could not evaluate "${expression}" (${reason}).`);
       }
     },
     {
       name: "calculator",
-      description:
+      description: withOperatorNote(
         "Evaluate an arithmetic expression exactly (supports + - * / % ^ and parentheses). Use for any math instead of computing it yourself.",
+        ctx,
+        "calculator",
+      ),
       schema: z.object({
         expression: z
           .string()
@@ -2937,7 +3764,7 @@ function calculatorTool(_ctx: ToolCtx) {
 // Utility tool: the current date/time in the agent's timezone, optionally floored to a slot (so
 // the model can reason about "now" without it being baked into a cached system prompt).
 function getCurrentTimeTool(ctx: ToolCtx) {
-  return tool(
+  return nativeTool(
     async ({ roundToMinutes }: { roundToMinutes?: number }) => {
       const tz = ctx.timezone || DEFAULT_TIMEZONE;
       const now = new Date();
@@ -2948,12 +3775,15 @@ function getCurrentTimeTool(ctx: ToolCtx) {
           ? flooredLocalParts(now, tz, roundToMinutes)
           : partsInTimezone(now, tz);
       const iso = formatParts(when, "YYYY-MM-DD HH:mm");
-      return `${formatPartsHuman(when)} (${iso}, ${tz})`;
+      return acted(`${formatPartsHuman(when)} (${iso}, ${tz})`);
     },
     {
       name: "get_current_time",
-      description:
+      description: withOperatorNote(
         "Get the current date and time in the agent's timezone. Use when the customer asks about today's date, the current time, or scheduling relative to 'now'.",
+        ctx,
+        "get_current_time",
+      ),
       schema: z.object({
         roundToMinutes: z
           .number()
@@ -3090,7 +3920,7 @@ function openCaseInInboxTool(ctx: ToolCtx) {
     (ctx.crossInboxCase?.config.resolveOrigin && ctx.turnState
       ? " Once the case is open, this conversation is closed after your reply is delivered."
       : " This tool does NOT close this conversation; close with resolve_conversation if that is the next step.");
-  return failableTool(
+  return nativeFailable(
     async ({
       reason,
       customer_message,
@@ -3107,7 +3937,8 @@ function openCaseInInboxTool(ctx: ToolCtx) {
       summary?: string;
     }) => {
       const cic = ctx.crossInboxCase;
-      if (!cic) return openCaseOutcomeText({ kind: "not_configured" });
+      if (!cic)
+        return didNothing(openCaseOutcomeText({ kind: "not_configured" }));
       const result = await openCaseInInbox(ctx.client, {
         config: cic.config,
         originConversationId: ctx.conversationId,
@@ -3262,7 +4093,7 @@ function openCaseInInboxTool(ctx: ToolCtx) {
             }
           }
         }
-        return openCaseOutcomeText(result, closing);
+        return caseOutcome(result, openCaseOutcomeText(result, closing));
       }
       // NOTE: THE FAILURE BRANCH IS A REQUIREMENT, NOT A DETAIL: the customer asked for help, and a case
       // that did not open must not leave them talking to a bot that cannot deliver it. The
@@ -3283,34 +4114,59 @@ function openCaseInInboxTool(ctx: ToolCtx) {
         // withdrawn must not transfer the conversation the operator just cleared.
         if (ctx.stillWanted && !(await ctx.stillWanted())) {
           ctx.onNoEffect?.(OPEN_CASE_TOOL_NAME);
-          return "Did not open the case, and did not hand off (the run was called off).";
+          return didNothing(
+            "Did not open the case, and did not hand off (the run was called off).",
+          );
         }
+        // The record that the case could not open, which the team needs whoever transfers: filed
+        // also when another transfer of this turn holds the reservation below.
         await ctx.client.sendPrivateNote(
           ctx.conversationId,
           `⚠️ Não consegui abrir o caso na outra caixa (etapa: ${result.step}). O cliente está aguardando atendimento aqui. Motivo informado: ${literalForChatwoot(reason.trim())}`,
         );
-        if (ctx.stillWanted && !(await ctx.stillWanted())) {
-          return "Did not hand off (the run was called off while the note was in flight); the note was already filed.";
+        // The turn's one reservation, taken before the status change: a transfer of this turn that
+        // already happened or is on its way (a `handoff_to_human` of the same step) is the turn's,
+        // and this fallback then leaves the status, the assignment and the customer's line alone.
+        const claim = ctx.handoffState
+          ? reserveHandoff(ctx.handoffState)
+          : null;
+        if (claim === "completed" || claim === "in_flight") {
+          return toolFailure(
+            `Could not open the case (failed at: ${result.step}).${
+              claim === "completed"
+                ? " The conversation was already handed off to a human in this turn, and a note now tells them the case could not be opened. The message of that transfer stands; this call's handoff_message is not sent."
+                : " Another call of this same step is still transferring this conversation, so this one only left a note saying the case could not be opened, and its handoff_message is not sent. Whether the conversation was handed off is in THAT call's result."
+            }`,
+          );
         }
-        await ownStatusChange(ctx, () =>
-          ctx.client.toggleStatus(ctx.conversationId, "open"),
-        );
-        // NOTE: The customer's line goes through the handoff's own delivery: after the transfer, screened
-        // by the output check, and not dropped by the ownership recheck the transfer just tripped,
-        // which is what happens to the model's next reply here. Without a line a person still sees
-        // the conversation; the customer just reads nothing.
-        if (ctx.handoffState) {
+        try {
+          // Asked with the reservation held and right before the write it guards.
+          if (ctx.stillWanted && !(await ctx.stillWanted())) {
+            return didNothing(
+              "Did not hand off (the run was called off while the note was in flight); the note was already filed.",
+            );
+          }
+          await ownStatusChange(ctx, () =>
+            ctx.client.toggleStatus(ctx.conversationId, "open"),
+          );
+          // The customer's line goes through the handoff's own delivery: after the transfer,
+          // screened by the output check, and not dropped by the ownership recheck the transfer
+          // just tripped, which is what happens to the model's next reply here. Without a line a
+          // person still sees the conversation and the customer reads nothing: a SILENT transfer,
+          // said so as `handoff_to_human` says it, or the model's next reply could still go out
+          // before the status webhook reaches the mirror.
           const line = customerLine(handoff_message);
-          ctx.handoffState.customerMessage = line || null;
-          ctx.handoffState.lineByOperator = false;
-          // NOTE: No line is a SILENT transfer, said so as `handoff_to_human` says it: otherwise the model's
-          // next reply could still go out before the status webhook reaches the mirror.
-          ctx.handoffState.declinedToSpeak = !line;
-          ctx.handoffState.completed = true;
+          claim?.complete({
+            line: line || null,
+            byOperator: false,
+            silent: !line,
+          });
+          fallback = line
+            ? ` ${OPEN_CASE_HANDED_MARK} instead, with a note saying why. Your handoff_message will be delivered to the customer; do not repeat it.`
+            : ` ${OPEN_CASE_HANDED_MARK} instead, with a note saying why. No message will reach the customer in this conversation.`;
+        } finally {
+          claim?.release();
         }
-        fallback = customerLine(handoff_message)
-          ? ` ${OPEN_CASE_HANDED_MARK} instead, with a note saying why. Your handoff_message will be delivered to the customer; do not repeat it.`
-          : ` ${OPEN_CASE_HANDED_MARK} instead, with a note saying why. No message will reach the customer in this conversation.`;
       } catch (e) {
         ctx.onSideEffectError?.({
           tool: OPEN_CASE_TOOL_NAME,
@@ -3395,6 +4251,23 @@ export function unverifiedAddressNote(email: string): string {
   return `The reply address ${literalForChatwoot(email)} was typed by a visitor who was not signed in to the application, and is not verified: do not take it as proof of who they are.`;
 }
 
+// The answer of a call to `open_case_in_inbox`, said by what became of the case: with a case of
+// the team's to show for it (opened now, continued, added to, or already open) the call acted.
+// Not when what the call passed on never reached that case (`additionLost`): the case stands, and
+// the team did not get the update.
+export function caseOutcome(r: OpenCaseResult, text: string): Outcome {
+  if (additionLost(r)) return didNothing(text);
+  switch (r.kind) {
+    case "opened":
+    case "continued":
+    case "already_open":
+    case "appended":
+      return acted(text);
+    default:
+      return didNothing(text);
+  }
+}
+
 function detachedOpenCaseOutcomeText(
   r: OpenCaseResult,
   anonymous = false,
@@ -3457,7 +4330,7 @@ function detachedOpenCaseTool(
   // address with the case the first one recorded, and no call changes the contact's address between
   // another's reconciliation and its opening.
   const outcome = (r: OpenCaseResult) =>
-    detachedOpenCaseOutcomeText(r, anonymous);
+    caseOutcome(r, detachedOpenCaseOutcomeText(r, anonymous));
   const open = async ({
     reason,
     customer_message,
@@ -3501,11 +4374,15 @@ function detachedOpenCaseTool(
         !normalized ||
         (deliverable && !deliverable.ok && deliverable.why === "invalid")
       )
-        return "Nothing was opened: that is not a valid email address. Ask the user to type it again.";
-      if (!deliverable?.ok) return NON_ASCII_EMAIL_TEXT("user");
+        return didNothing(
+          "Nothing was opened: that is not a valid email address. Ask the user to type it again.",
+        );
+      if (!deliverable?.ok) return didNothing(NON_ASCII_EMAIL_TEXT("user"));
       try {
         if (!(await detached.userTyped?.(normalized)))
-          return "Nothing was opened: the user did not write that address in this chat. Ask them to type the address where the team should reply, and pass exactly what they wrote.";
+          return didNothing(
+            "Nothing was opened: the user did not write that address in this chat. Ask them to type the address where the team should reply, and pass exactly what they wrote.",
+          );
       } catch {
         return toolFailure(
           "Could not open the case (failed at: read_messages). Tell the user you could not pass the request on to the team right now.",
@@ -3532,7 +4409,9 @@ function detachedOpenCaseTool(
     }
     if (contact === null) return outcome({ kind: "needs_email" });
     if (contact === "held")
-      return "Nothing was opened: that address belongs to someone the team already knows, so a case cannot be opened for it from a chat where nobody signed in. Tell the user to sign in to the application to reach the team.";
+      return didNothing(
+        "Nothing was opened: that address belongs to someone the team already knows, so a case cannot be opened for it from a chat where nobody signed in. Tell the user to sign in to the application to reach the team.",
+      );
     const result = await openCaseInInbox(detached.client, {
       config: cic.config,
       originConversationId: 0,
@@ -3628,7 +4507,7 @@ function detachedOpenCaseTool(
         );
     return outcome(result);
   };
-  return failableTool(
+  return nativeFailable(
     (args: Parameters<typeof open>[0]) =>
       withKeyedQueue(detached.serialKey, () => open(args)),
     {
@@ -3702,11 +4581,16 @@ export function buildNativeTools(
   ctx: ToolCtx,
   allowed?: Iterable<string>,
 ): StructuredToolInterface[] {
-  // NOTE: a muted client IS the observer: it is how an observation reaches the toolset.
+  // NOTE: a muted client IS the observer: it is how an observation reaches the toolset. A note turn
+  // is an observer whose only output is a private note.
   return buildChannelNativeTools(
     ctx,
     allowed,
-    ctx.client?.muted ? OBSERVER_NATIVES : INBOX_NATIVES,
+    ctx.client?.muted
+      ? ctx.noteTurn === true
+        ? NOTE_TURN_NATIVES
+        : OBSERVER_NATIVES
+      : INBOX_NATIVES,
   );
 }
 
@@ -3717,27 +4601,39 @@ export function buildChannelNativeTools(
   allowed: Iterable<string> | undefined,
   natives: NativeHandlers,
 ): StructuredToolInterface[] {
+  // MATERIALIZED ONCE, before anything reads it. `allowed` is an `Iterable<string>`, and a
+  // one-shot one (a generator, a `Set.values()`) is CONSUMED by the first reader: every tool
+  // after it would then be tested against an empty set and the agent would come up with no tools.
+  const allowSet = allowed ? new Set(allowed) : null;
+  // A description that points at another native names it only when this turn offers it: the same
+  // tests the filter below applies, so a tool never sends the model to one it does not have.
+  const muted = ctx.client?.muted === true;
+  const offers: Offers = (name) => {
+    if (allowSet && !allowSet.has(name)) return false;
+    if (isUnsupported(natives[name])) return false;
+    if (muted && isUnsupported(OBSERVER_NATIVES[name])) return false;
+    if (ctx.noteTurn === true && isUnsupported(NOTE_TURN_NATIVES[name]))
+      return false;
+    return true;
+  };
   const all: StructuredToolInterface[] = [
-    handoffTool(ctx),
-    privateNoteTool(ctx),
+    handoffTool(ctx, offers),
+    privateNoteTool(ctx, offers),
     setCustomAttributeTool(ctx),
     setLabelsTool(ctx),
+    setConversationPriorityTool(ctx),
     resolveConversationTool(ctx),
     kanbanMoveTool(ctx),
     updateKanbanTaskTool(ctx),
     setVoicePreferenceTool(ctx),
     reactToMessageTool(ctx),
+    quoteMessageTool(ctx),
     sendImageTool(ctx),
     ...openCaseTools(ctx, natives[OPEN_CASE_TOOL_NAME]),
     skipReplyTool(ctx),
     calculatorTool(ctx),
     getCurrentTimeTool(ctx),
   ];
-  // MATERIALIZED ONCE, before the filter runs. `allowed` is an `Iterable<string>`, and a
-  // one-shot one (a generator, a `Set.values()`) is CONSUMED by the first candidate: every tool
-  // after it would then be tested against an empty set and the agent would come up with no tools.
-  // Cheaper too: one Set instead of one per candidate.
-  const allowSet = allowed ? new Set(allowed) : null;
   const granted = allowSet ? all.filter((t) => allowSet.has(t.name)) : all;
   // update_contact is outside the allowlist: the operator grants it by marking a field
   // writable, so an empty `writable` is the fail-closed state and there is no second switch.
@@ -3745,11 +4641,16 @@ export function buildChannelNativeTools(
   if (writable.length > 0) granted.push(updateContactTool(ctx, writable));
   // A muted client is an observer whatever the channel (the playground estimates an observer's floor
   // on its own map): what only delivers to the customer is not offered to it.
-  const muted = ctx.client?.muted === true;
   return granted.flatMap((t) => {
     const support = natives[t.name as NativeToolName];
     if (isUnsupported(support)) return [];
     if (muted && isUnsupported(OBSERVER_NATIVES[t.name as NativeToolName]))
+      return [];
+    // ...and a note turn, whatever map the channel passed: what it may not do is decided here too.
+    if (
+      ctx.noteTurn === true &&
+      isUnsupported(NOTE_TURN_NATIVES[t.name as NativeToolName])
+    )
       return [];
     return support === "simulated" ? [simulatedTool(t)] : [t];
   });
@@ -3758,10 +4659,21 @@ export function buildChannelNativeTools(
 // Replaces a tool's execution with a no-op that returns a synthetic success — keeps the model-facing
 // name/description/schema so the agent can still decide to call it, but nothing happens for real.
 function simulatedTool(orig: StructuredToolInterface): StructuredToolInterface {
-  return tool(
-    async () =>
-      `[simulated] '${orig.name}' was called — no real effect in the playground.`,
-    { name: orig.name, description: orig.description, schema: orig.schema },
+  return nativeTool(
+    // Said as acted: the playground stands in for the call having worked. A call production refuses
+    // on its declared basis is shown refused, since the operator is watching what the agent decides.
+    async (args: { basis?: unknown } | undefined) => {
+      const noReason = basisRefusal(orig.name, args?.basis);
+      if (noReason) return didNothing(`[simulated] ${noReason.sentence}`);
+      return acted(
+        `[simulated] '${orig.name}' was called — no real effect in the playground.`,
+      );
+    },
+    {
+      name: orig.name,
+      description: orig.description,
+      schema: orig.schema as z.ZodTypeAny,
+    },
   );
 }
 

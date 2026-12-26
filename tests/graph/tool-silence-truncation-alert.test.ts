@@ -162,6 +162,7 @@ describe("the turn's HTTP builder", () => {
       const [tool] = buildHttpTools(
         [
           {
+            id: 1n,
             name: "busca",
             description: null,
             method: "GET",
@@ -172,6 +173,7 @@ describe("the turn's HTTP builder", () => {
             expectedStatuses: [],
             maxResponseChars: null,
             silenceTruncationAlert: true,
+            sensitive: false,
             appointment: null,
             conversationRefIntegrationId: null,
             outputSchema: {},
@@ -296,6 +298,7 @@ function config(over: Partial<AgentConfig>): AgentConfig {
     contactDbId: null,
     conversationDbId: null,
     contactVoiceReply: null,
+    dataTableSelections: [],
     documentSelections: [],
     handoffConfig: HANDOFF_DEFAULTS,
     kanbanConfig: KANBAN_DEFAULTS,

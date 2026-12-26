@@ -18,7 +18,7 @@ import { api } from "@/client/lib/api";
 import { apiErrorMessage } from "@/client/lib/apiError";
 import { secretTypeService } from "@/client/lib/secretTypes";
 import { cn } from "@/client/lib/utils";
-import { invalidateVault } from "@/client/lib/vaultCache";
+import { invalidateVault, VAULT_CHANGED_EVENT } from "@/client/lib/vaultCache";
 
 // Derived from the treaty response, never hand-mirrored (see docs/eden-treaty.md).
 type References = NonNullable<
@@ -71,9 +71,13 @@ export function VaultPanel() {
     kind?: string | null;
     baseUrl?: string | null;
     paramName?: string | null;
+    fieldNames?: string[] | null;
     // "fill" mode: completing a PENDING entry (reference created without a secret). Opened via the
     // ?fill=<id> deeplink; behaves like update but the secret value becomes mandatory.
     fill?: boolean;
+    // The deeplink names a filled entry the current ENCRYPTION_KEY cannot decrypt: the same mandatory
+    // secret, under a title that does not call it pending.
+    reenter?: boolean;
   }>();
   const refsModal = useModalController<{ id: string; name: string }>();
   const deleteModal = useModalController<{ id: string; name: string }>();
@@ -101,6 +105,14 @@ export function VaultPanel() {
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  // NOTE: A change made elsewhere (a credential connected from inside its own form) reloads the
+  // listing.
+  useEffect(() => {
+    const onChanged = () => void load();
+    window.addEventListener(VAULT_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(VAULT_CHANGED_EVENT, onChanged);
   }, [load]);
 
   // Deeplink /resources/vault?fill=<id> opens the fill modal for a pending entry once the
@@ -139,7 +151,9 @@ export function VaultPanel() {
       kind: entry.kind,
       baseUrl: entry.baseUrl,
       paramName: entry.paramName,
+      fieldNames: entry.fieldNames,
       fill: true,
+      reenter: entry.readable === false,
     });
     setSearchParams(
       (prev) => {
@@ -161,6 +175,7 @@ export function VaultPanel() {
       kind: e.kind,
       baseUrl: e.baseUrl,
       paramName: e.paramName,
+      fieldNames: e.fieldNames,
       // A pending entry opens straight into "fill" mode (the secret becomes mandatory).
       fill: e.status === "pending",
     });
@@ -377,7 +392,9 @@ export function VaultPanel() {
         modal={editModal}
         title={
           isFill
-            ? t("vault.fillTitle", "Fill pending credential")
+            ? editModal.payload?.reenter
+              ? t("vault.reenterTitle", "Enter the credential again")
+              : t("vault.fillTitle", "Fill pending credential")
             : isUpdate
               ? t("vault.updateTitle", "Update secret")
               : t("vault.addTitle", "Add secret")
@@ -391,6 +408,7 @@ export function VaultPanel() {
           initialKind={editModal.payload?.kind ?? "generic"}
           initialBaseUrl={editModal.payload?.baseUrl ?? undefined}
           initialParamName={editModal.payload?.paramName ?? undefined}
+          initialFieldNames={editModal.payload?.fieldNames}
           onSaved={() => {
             editModal.close();
             invalidateVault();
