@@ -28,6 +28,8 @@ type TransactionCapable = Pick<PrismaClient, "$extends" | "$transaction">;
 // callers need not pass it) and overrides any caller-supplied tenant_id (anti-spoof).
 const TENANT_SCOPED_MODELS = new Set<string>([
   "Appointment",
+  "GoogleMcpCallCount",
+  "GoogleToolApproval",
   "ChatwootInstance",
   "ChatwootWebhookDelivery",
   "Inbox",
@@ -124,6 +126,7 @@ const TENANT_SCOPED_MODELS = new Set<string>([
   "OccurrenceThemeEvent",
   "OccurrenceCanonical",
   "OccurrenceAlias",
+  "CalendarCreateAttempt",
 ]);
 
 function withTenant<T>(data: T, tenantId: bigint): T {
@@ -342,8 +345,11 @@ export async function runScoped<T>(
 // Audited cross-tenant / fleet path. Becomes the fleet role for the length of this transaction,
 // which is what the `fleet_super_admin` policy on every table under RLS is written `TO`, so RLS
 // allows all rows (incl. tenant_id NULL audit rows and creating new tenants). Caller must have role
-// SUPER_ADMIN; enforce at the call site. The legacy `app.is_super_admin` GUC grants nothing, which
-// `tests/lib/rls-policy-shape.test.ts` asserts.
+// SUPER_ADMIN, or the question must span tenants (whose token this is); enforce at the call site. One
+// exception for the rows of ONE tenant: `listDeliveriesByStatus`
+// (src/modules/webhooks/outbound/deliveries.ts) finds the ids of a page here for that tenant's own
+// caller, and answers only with what the tenant policy lets it read again (docs/tenancy.md). The legacy
+// `app.is_super_admin` GUC grants nothing, which `tests/lib/rls-policy-shape.test.ts` asserts.
 
 // `set_config('role', ...)` rather than `SET LOCAL ROLE`: equally transaction-local, but it takes the
 // role as an EXPRESSION, so the database resolves the name. `Prisma.raw` keeps the function CALL as

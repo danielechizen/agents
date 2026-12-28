@@ -1,5 +1,19 @@
-import { AlertTriangle, Copy, Megaphone, Plus, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Copy,
+  Info,
+  Megaphone,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   Badge,
@@ -20,11 +34,16 @@ import {
 import { api } from "@/client/lib/api";
 import { apiErrorMessage } from "@/client/lib/apiError";
 import { readRefusal } from "@/client/lib/fieldRefusal";
+import { cn } from "@/client/lib/utils";
 import { intRange } from "@/lib/number-range";
 import {
   ANSWER_WINDOW_HOURS_MAX,
+  contentOf,
   PROACTIVE_DESCRIPTION_MAX,
   PROACTIVE_NAME_MAX,
+  PROACTIVE_TEXT_MAX,
+  requiredDataFields,
+  unknownPlaceholder,
 } from "@/modules/proactive-messages/definition";
 import {
   ProactiveOptionEditor,
@@ -37,6 +56,7 @@ import {
   examplePayload,
   formFromDefinition,
   formFromTemplate,
+  keepTemplatesRead,
   type ProactiveForm,
   type ProactiveInboxView,
   type ProactiveTemplateDef,
@@ -59,6 +79,8 @@ type ListData = Awaited<
   ReturnType<(typeof api.api.v1)["proactive-messages"]["get"]>
 >["data"];
 type Definition = NonNullable<ListData>["proactiveMessages"][number];
+// `outdated`: a save was refused because the stored revision is another one, and it was not read yet.
+type ListedDefinition = Definition & { outdated?: true };
 type Dispatch = {
   id: string;
   eventId: string;
@@ -102,14 +124,14 @@ function editingOf(d: Definition): Editing {
 }
 
 // Agent editor "Proactive messages" tab (docs/proactive-messages.md): the messages an external system
-// fires by key through a GENERIC integration's receptor, each sent as an approved WhatsApp template.
+// fires by key through a GENERIC integration's receptor, each an approved template or a text, by inbox.
 // Self-contained and immediate, like Channels: each definition saves on its own.
 export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
   const { t } = useTranslation();
   const { showToast } = useToast();
   const confirm = useModalController<ConfirmPayload>();
   const [loading, setLoading] = useState(true);
-  const [definitions, setDefinitions] = useState<Definition[]>([]);
+  const [definitions, setDefinitions] = useState<ListedDefinition[]>([]);
   const [inboxes, setInboxes] = useState<ProactiveInboxView[]>([]);
   const [integrations, setIntegrations] = useState<GenericIntegration[]>([]);
   const [editing, setEditing] = useState<Editing | null>(null);
@@ -138,20 +160,23 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
         if (read !== reading.current) return;
         setDefinitions(list.data?.proactiveMessages ?? []);
         setReads((n) => n + 1);
-        setInboxes((ibs.data?.inboxes ?? []) as ProactiveInboxView[]);
-        setIntegrations(
-          (ints.data?.instances ?? [])
-            .filter((i) => i.catalogType === "GENERIC")
-            .map((i) => ({ id: String(i.id), name: i.name })),
-        );
+        const answered = (ibs.data?.inboxes ?? []) as ProactiveInboxView[];
+        setInboxes((before) => keepTemplatesRead(answered, before));
+        if (!ints.error)
+          setIntegrations(
+            (ints.data?.instances ?? [])
+              .filter((i) => i.catalogType === "GENERIC")
+              .map((i) => ({ id: String(i.id), name: i.name })),
+          );
       } catch (e) {
+        if (read !== reading.current) return;
         showToast(
           apiErrorMessage(e) ||
             t("proactive.loadError", "Could not load the proactive messages."),
           "error",
         );
       } finally {
-        setLoading(false);
+        if (read === reading.current) setLoading(false);
       }
     },
     [agentId, showToast, t],
@@ -181,7 +206,10 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
     setError(null);
     update((e) => ({ ...e, stale: false }));
     try {
-      const body = proactiveFormBody(sent.form);
+      const body = proactiveFormBody(
+        sent.form,
+        inboxes.find((i) => i.id === sent.form.inboxId)?.content ?? undefined,
+      );
       const res = sent.id
         ? await api.api.v1["proactive-messages"]({ id: sent.id }).patch({
             ...body,
@@ -217,7 +245,10 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
     } catch (e) {
       if (readRefusal(e)?.field === "expectedUpdatedAt") {
         update((cur) => ({ ...cur, stale: true }));
-        // The list too holds the revision just refused, and the next Edit is filled from it.
+        // The list too holds the revision just refused: no Edit is filled from it.
+        setDefinitions((all) =>
+          all.map((d) => (d.id === sent.id ? { ...d, outdated: true } : d)),
+        );
         void load(true);
       } else
         setError(
@@ -229,20 +260,22 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
     }
   }
 
-  // Swaps the open form for the stored message, dropping what was typed.
+  // Opens the form on the stored message, in place of the one open, if any.
   async function reload(id: string) {
     setSaving(true);
     setError(null);
     try {
       const res = await api.api.v1["proactive-messages"]({ id }).get();
       if (res.error) throw res.error;
+      putOnList(res.data.proactiveMessage);
       setEditing(editingOf(res.data.proactiveMessage));
       void load(true);
     } catch (e) {
-      setError(
+      const message =
         apiErrorMessage(e) ||
-          t("proactive.loadError", "Could not load the proactive messages."),
-      );
+        t("proactive.loadError", "Could not load the proactive messages.");
+      if (editingRef.current?.id === id) setError(message);
+      else showToast(message, "error");
     } finally {
       setSaving(false);
     }
@@ -270,7 +303,8 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
           );
           throw res.error;
         }
-        await load();
+        setDefinitions((all) => all.filter((x) => x.id !== d.id));
+        void load(true);
       },
     });
   }
@@ -296,13 +330,14 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
           <p className="text-text-secondary text-sm">
             {t(
               "proactive.intro",
-              "Messages your system fires by key and phone number, sent as an approved WhatsApp template. The agent reads a record of each send and handles the replies.",
+              "Messages your system fires by key and phone number: an approved template on an official WhatsApp API inbox, a text on the others. The agent reads a record of each send and handles the replies.",
             )}
           </p>
         </div>
         {!editing && (
           <Button
             size="sm"
+            disabled={saving}
             onClick={() => {
               setError(null);
               setEditing({
@@ -360,12 +395,16 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
       ) : (
         definitions.map((d) => (
           <DefinitionCard
-            // A list read again draws the cards anew, with their dispatches and address.
-            key={`${d.id}:${reads}`}
+            key={d.id}
             definition={d}
+            reads={reads}
             integrations={integrations}
             busy={saving}
             onEdit={() => {
+              if (d.outdated) {
+                void reload(d.id);
+                return;
+              }
               setError(null);
               setEditing(editingOf(d));
             }}
@@ -375,6 +414,28 @@ export function ProactiveMessagesTab({ agentId }: { agentId: string }) {
       )}
       <ConfirmDialog modal={confirm} />
     </div>
+  );
+}
+
+// What the operator has to know about the inbox picked: a warning, or who it reaches.
+function InboxNotice({
+  warning = false,
+  children,
+}: {
+  warning?: boolean;
+  children: ReactNode;
+}) {
+  const Icon = warning ? AlertTriangle : Info;
+  return (
+    <p
+      className={cn("flex items-start gap-2 rounded-md p-3 text-sm", {
+        "bg-warning-soft text-warning": warning,
+        "bg-bg-tertiary text-text-secondary": !warning,
+      })}
+    >
+      <Icon className="mt-0.5 size-4 shrink-0" />
+      <span>{children}</span>
+    </p>
   );
 }
 
@@ -408,6 +469,8 @@ function DefinitionForm({
     templates.find((tp) => templateKey(tp) === form.templateKey) ?? null;
   const variables = chosen ? templateVariables(chosen) : null;
   const choices = useActionChoices(agentId);
+  const badPlaceholder = unknownPlaceholder(form.text);
+  const textFields = requiredDataFields({ kind: "text", text: form.text });
 
   return (
     <Card className="flex flex-col gap-4 p-4">
@@ -458,16 +521,31 @@ function DefinitionForm({
           ))}
         </Select>
       </FormField>
-      {inbox && !inbox.supportsTemplates && (
-        <p className="bg-warning-soft text-warning flex items-start gap-2 rounded-md p-3 text-sm">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+      {inbox && inbox.content === null && (
+        <InboxNotice warning>
           {t(
             "proactive.inboxUnsupported",
-            "This inbox cannot send an approved template. Only an official WhatsApp API inbox can, so every dispatch to this message is refused.",
+            "This inbox does not send proactive messages, so every dispatch of this message is refused.",
           )}
-        </p>
+        </InboxNotice>
       )}
-      {inbox?.supportsTemplates && !inbox.templatesRead && (
+      {inbox?.banRisk && (
+        <InboxNotice warning>
+          {t(
+            "proactive.inboxBanRisk",
+            "This is an unofficial WhatsApp connection. Writing first to people who never talked to this number can get it banned.",
+          )}
+        </InboxNotice>
+      )}
+      {inbox?.textReach === "existing_conversation" && (
+        <InboxNotice>
+          {t(
+            "proactive.inboxOpenConversation",
+            "This inbox only reaches customers who already have a conversation in it, inside the channel's reply window when it has one. For anyone else the dispatch ends as not_sent.",
+          )}
+        </InboxNotice>
+      )}
+      {inbox?.content === "template" && !inbox.templatesRead && (
         <p className="bg-warning-soft text-warning rounded-md p-3 text-sm">
           {t(
             "proactive.templatesUnreadable",
@@ -476,7 +554,46 @@ function DefinitionForm({
         </p>
       )}
 
-      {inbox?.supportsTemplates && (
+      {inbox?.content === "text" && (
+        <FormField
+          label={t("proactive.text", "Text")}
+          hint={t(
+            "proactive.textHint",
+            "Write {{example}} where a field of the dispatch data goes.",
+            { example: "{{data.order}}" },
+          )}
+          error={
+            badPlaceholder
+              ? t(
+                  "proactive.textBadPlaceholder",
+                  "{{placeholder}} is not a field of the data. Write it as {{example}}.",
+                  { placeholder: badPlaceholder, example: "{{data.order}}" },
+                )
+              : undefined
+          }
+          required
+        >
+          <Textarea
+            rows={4}
+            maxLength={PROACTIVE_TEXT_MAX}
+            value={form.text}
+            onChange={(e) => onChange({ ...form, text: e.target.value })}
+            placeholder={t(
+              "proactive.textPlaceholder",
+              "Hi {{name}}, your order {{order}} is on its way.",
+              { name: "{{data.name}}", order: "{{data.order}}" },
+            )}
+          />
+        </FormField>
+      )}
+      {inbox?.content === "text" && textFields.length > 0 && (
+        <p className="text-text-secondary text-sm">
+          {t("proactive.textFields", "Fields every dispatch must send:")}{" "}
+          <code className="text-text-primary">{textFields.join(", ")}</code>
+        </p>
+      )}
+
+      {inbox?.content === "template" && (
         <FormField
           label={t("proactive.template", "Approved template")}
           required
@@ -502,7 +619,7 @@ function DefinitionForm({
         </FormField>
       )}
 
-      {chosen && variables && (
+      {inbox?.content === "template" && chosen && variables && (
         <div className="flex flex-col gap-3">
           {chosen.body && (
             <p className="bg-bg-tertiary text-text-secondary rounded-md p-3 text-sm whitespace-pre-wrap">
@@ -590,6 +707,7 @@ function DefinitionForm({
                   <ProactiveOptionEditor
                     key={o.index}
                     agentId={agentId}
+                    inboxId={form.inboxId}
                     option={o}
                     choices={choices}
                     onChange={(next) =>
@@ -668,12 +786,15 @@ function DefinitionForm({
 
 function DefinitionCard({
   definition: d,
+  reads,
   integrations,
   busy,
   onEdit,
   onDelete,
 }: {
   definition: Definition;
+  // How many times the list was read: each one reads the dispatches and the address again.
+  reads: number;
   integrations: GenericIntegration[];
   // A save or a reload is running: its form is the one on screen until it ends.
   busy: boolean;
@@ -683,7 +804,9 @@ function DefinitionCard({
   const { t, i18n } = useTranslation();
   const { showToast } = useToast();
   const [dispatches, setDispatches] = useState<Dispatch[] | null>(null);
-  const [integrationId, setIntegrationId] = useState(integrations[0]?.id ?? "");
+  const [picked, setPicked] = useState("");
+  const integrationId =
+    (integrations.find((i) => i.id === picked) ?? integrations[0])?.id ?? "";
   const [fetchedUrl, setFetchedUrl] = useState<{
     integrationId: string;
     url: string | null;
@@ -692,18 +815,26 @@ function DefinitionCard({
   const urlPending =
     integrationId !== "" && fetchedUrl?.integrationId !== integrationId;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `reads` is what asks for them again.
   useEffect(() => {
     let live = true;
     void api.api.v1["proactive-messages"]({ id: d.id })
       .dispatches.get({ query: { limit: 10 } })
       .then((res) => {
-        if (live) setDispatches((res.data?.dispatches ?? []) as Dispatch[]);
+        // A read that failed leaves the ones on screen.
+        if (live)
+          setDispatches((shown) =>
+            res.error
+              ? (shown ?? [])
+              : ((res.data?.dispatches ?? []) as Dispatch[]),
+          );
       });
     return () => {
       live = false;
     };
-  }, [d.id]);
+  }, [d.id, reads]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `reads` is what asks for it again.
   useEffect(() => {
     if (!integrationId) return;
     let live = true;
@@ -712,20 +843,24 @@ function DefinitionCard({
       .get()
       .then((res) => {
         if (live)
-          setFetchedUrl({
-            integrationId,
-            url: res.data?.integration.inboundUrl ?? null,
-          });
+          setFetchedUrl((shown) =>
+            res.error && shown?.integrationId === integrationId
+              ? shown
+              : {
+                  integrationId,
+                  url: res.data?.integration.inboundUrl ?? null,
+                },
+          );
       });
     return () => {
       live = false;
     };
-  }, [integrationId]);
+  }, [integrationId, reads]);
 
-  const payload = useMemo(
-    () => (d.template ? examplePayload(d.key, d.template) : null),
-    [d.key, d.template],
-  );
+  const payload = useMemo(() => {
+    const content = contentOf({ template: d.template, text: d.text });
+    return content && examplePayload(d.key, content);
+  }, [d.key, d.template, d.text]);
 
   return (
     <Card className="flex flex-col gap-3 p-4">
@@ -736,15 +871,20 @@ function DefinitionCard({
             <code className="bg-bg-tertiary text-text-secondary rounded px-1.5 py-0.5 text-xs">
               {d.key}
             </code>
-            {!d.inboxSupportsTemplates && (
+            {!d.canSend && (
               <Badge variant="warning">
-                {t("proactive.cannotSend", "Inbox cannot send templates")}
+                {t("proactive.cannotSend", "Inbox cannot send this message")}
               </Badge>
             )}
           </div>
           {d.template && (
             <span className="text-text-muted text-xs">
               {d.template.name} ({d.template.language})
+            </span>
+          )}
+          {d.text !== null && (
+            <span className="text-text-muted text-xs whitespace-pre-wrap">
+              {d.text}
             </span>
           )}
         </div>
@@ -779,7 +919,7 @@ function DefinitionCard({
               {integrations.length > 1 && (
                 <Select
                   value={integrationId}
-                  onChange={(e) => setIntegrationId(e.target.value)}
+                  onChange={(e) => setPicked(e.target.value)}
                   wrapperClassName="w-48"
                   aria-label={t("proactive.integration", "Integration")}
                 >

@@ -61,6 +61,8 @@ import {
   parseToolPreconditionList,
 } from "@/modules/agents/tool-preconditions";
 import { auditMutation } from "@/modules/audit/service";
+import { keepOutOfHoursChoice } from "@/modules/availability/choice";
+import { retimeResumesOfAgents } from "@/modules/availability/resume";
 import { isOutOfHoursNow, parseSchedule } from "@/modules/business-hours/hours";
 import type { LoadChatwootClientDeps } from "@/modules/chatwoot/instance";
 import { renameAgentBots } from "@/modules/chatwoot/provisioning";
@@ -107,6 +109,7 @@ import {
   withTurnReviewJudgeInPlace,
 } from "@/modules/guardrails/settings";
 import { getCatalogEntry } from "@/modules/integrations/catalog";
+import { assertOneCalendarPath } from "@/modules/integrations/one-calendar-path";
 import {
   getToolpackToolNames,
   getToolpackToolViews,
@@ -2573,6 +2576,9 @@ export async function updateAgentAndGrants(
     // that is both partial and carries a bad value has a bigger problem than the value.
     if (beforeRow) assertVoiceAgentMode(beforeRow.kind, rest.mode);
     // NOTE: a declared replace writes exactly the bag it carries, the creation default included.
+    keepOutOfHoursChoice(rest.settings, before?.settings, {
+      replace: opts.settingsMode === "replace",
+    });
     if (opts.settingsMode !== "replace") {
       keepCreationDefaults(rest.settings, before?.settings);
       assertSettingsBlocksKept(rest.settings, before?.settings);
@@ -2731,6 +2737,10 @@ export async function updateAgentAndGrants(
   if (rest.settings !== undefined && ctx.tenantId !== null) {
     if (wantsFollowUpSweep(dto.settings))
       await ensureTenantSweep(ctx.tenantId, base);
+  }
+  // The answers owed from the closed hours follow the schedule the agent has now.
+  if (hasBh && ctx.tenantId !== null) {
+    await retimeResumesOfAgents(ctx.tenantId, [id], base);
   }
   // Keep the persona's Chatwoot bot name(s) in sync on rename (best-effort; no-op if not bound).
   if (rest.name !== undefined && ctx.tenantId !== null) {
@@ -3949,6 +3959,7 @@ async function assertAllPresent(
 async function assertGrantTargetsExist(
   db: ScopedDb,
   grants: NormalizedGrant[],
+  agentId?: bigint,
 ): Promise<void> {
   const tdIds = [
     ...new Set(
@@ -4056,6 +4067,7 @@ async function assertGrantTargetsExist(
     },
   );
   if (intIds.length > 0) {
+    await assertOneCalendarPath(db, intIds, agentId);
     // This one GATHERS rather than counts (the catalog type of each instance is the next rule's
     // input), so its short-circuit is the same comparison one chunk at a time.
     const instances: Array<{ id: bigint; catalogType: string }> = [];
@@ -4103,9 +4115,12 @@ export async function assertAgentToolGrantsResolvable(
   ctx: TenantContext,
   input: ToolGrantInput[],
   base: PrismaClient = basePrisma,
+  agentId?: bigint,
 ): Promise<void> {
   const grants = normalizeGrants(input);
-  await runScopedOn(base, ctx, (db) => assertGrantTargetsExist(db, grants));
+  await runScopedOn(base, ctx, (db) =>
+    assertGrantTargetsExist(db, grants, agentId),
+  );
 }
 
 // The grant set replaced inside a transaction that already holds the tool-name lock and the agent
@@ -4117,7 +4132,7 @@ async function writeGrantSet(
   agentId: bigint,
   grants: NormalizedGrant[],
 ): Promise<ToolSelectionView> {
-  await assertGrantTargetsExist(db, grants);
+  await assertGrantTargetsExist(db, grants, agentId);
   // The set as it stands, read before the delete-and-recreate replaces it. Same shape the view
   // returns, so the row's two halves are comparable.
   const grantsBefore = await readGrantSet(db, agentId);
