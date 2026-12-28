@@ -5,9 +5,9 @@ import { resetLandedAfter } from "@/graph/reset-episode";
 import { runScopedOn, type TenantContext } from "@/lib/tenancy";
 import {
   type ChatwootMessageRow,
+  outboundAuthor,
   pendingIncoming,
 } from "@/modules/chatwoot/messages";
-import { phoneReplyMarked } from "@/modules/chatwoot/normalize";
 
 // `Conversation.lastHandledMessageId` marks the last inbound message the bot either answered or
 // deliberately skipped (handoff mid-turn, human-owned period, consumed /commands, guardrail
@@ -39,12 +39,20 @@ export type WatermarkDispensal =
   // decided one by one is not a range, and a caller that has the ids uses `messages`.
   | { kind: "range"; afterMessageId: number | null };
 
+// Who asked for a reply. `automatic` answers what is still open. `operator` is a person pressing the
+// re-engage button, and `opening` the agent's schedule opening over a message it silenced: both may
+// answer over a dispensal, and only the operator over a fixed action that already ran.
+export type ReplyInitiator = "automatic" | "operator" | "opening";
+
 export interface AdvanceHandledWatermarkParams {
   tenantId: bigint;
   conversationDbId: bigint;
   // Chatwoot id of the newest message now considered handled.
   toMessageId: number;
   dispensed: WatermarkDispensal;
+  // Messages at or below the mark this decision left alone: they stay open to a later burst. The mark
+  // alone would close them, and so would a range that spans them.
+  spared?: readonly number[];
   base?: PrismaClient;
 }
 
@@ -118,12 +126,16 @@ export async function advanceHandledWatermark(
 ): Promise<boolean> {
   const base = params.base ?? basePrisma;
   return runScopedOn(base, sysCtx(params.tenantId), async (db) => {
-    // NOTE: lock the parent row first whenever a child row will be written. Both child tables carry
+    // Lock the parent row first whenever a child row will be written. Both child tables carry
     // an FK to `conversations`, so the insert takes `KEY SHARE` on it while `claimReplyBurst` holds
     // `FOR UPDATE`. The CAS usually takes the lock on the way past, but not when the mark already
     // covers `toMessageId` (it matches nothing), and the reversed lock order then deadlocks and
     // Postgres aborts one of the two turns. `kind: "claimed"` writes no child and needs no lock.
+    const spared = [...new Set(params.spared ?? [])]
+      .filter((m) => m <= params.toMessageId)
+      .sort((a, b) => a - b);
     if (
+      spared.length > 0 ||
       (params.dispensed.kind === "messages" &&
         params.dispensed.messageIds.length > 0) ||
       params.dispensed.kind === "range"
@@ -132,6 +144,16 @@ export async function advanceHandledWatermark(
                           WHERE "id" = ${params.conversationDbId}
                             FOR UPDATE`;
     }
+    // The per-message era begins with the first message left open below the mark, at the floor the scalars
+    // hold before it moves: under it a row says nothing, and the mark would close what this spares.
+    if (spared.length > 0)
+      await db.$executeRaw`
+        UPDATE "conversations"
+           SET "reply_claim_floor_message_id" =
+               GREATEST(COALESCE("last_handled_message_id", 0),
+                        COALESCE("last_replied_message_id", 0))
+         WHERE "id" = ${params.conversationDbId}
+           AND "reply_claim_floor_message_id" IS NULL`;
     const cas = await db.conversation.updateMany({
       where: {
         id: params.conversationDbId,
@@ -158,14 +180,25 @@ export async function advanceHandledWatermark(
          ORDER BY m
             ON CONFLICT ("conversation_id", "message_id") DO NOTHING`;
     } else if (d.kind === "range") {
-      await db.replyDispensal.create({
-        data: {
-          tenantId: params.tenantId,
-          conversationId: params.conversationDbId,
-          fromMessageId: d.afterMessageId,
-          toMessageId: params.toMessageId,
-        },
-      });
+      // One range per stretch between two spared messages.
+      const ranges: Array<{ from: number | null; to: number }> = [];
+      let from = d.afterMessageId;
+      for (const m of [
+        ...spared.filter((x) => from === null || x > from),
+        params.toMessageId + 1,
+      ]) {
+        if (from === null || m - 1 > from) ranges.push({ from, to: m - 1 });
+        from = m;
+      }
+      if (ranges.length > 0)
+        await db.replyDispensal.createMany({
+          data: ranges.map((r) => ({
+            tenantId: params.tenantId,
+            conversationId: params.conversationDbId,
+            fromMessageId: r.from,
+            toMessageId: r.to,
+          })),
+        });
     }
     return cas.count > 0;
   });
@@ -178,7 +211,7 @@ function scalarClaimRefusal(
   params: {
     toMessageId: number;
     maxHandledAllowed: number | null;
-    initiatedBy: "automatic" | "operator" | "transfer";
+    initiatedBy: ReplyInitiator | "transfer";
   },
   lowest: number,
 ): "claimed" | "handled" | null {
@@ -227,13 +260,13 @@ export async function claimReplyBurst(params: {
   // filtered by the caller's reading of the channel: a foreign outgoing message closes everything
   // before it, one of ours closes only the ids it claimed.
   messageIds: readonly number[];
-  // Only `"operator"` (the re-engage click) changes anything: it may overturn a dispensal, since the
-  // button exists to overturn a deliberate silence. Declared rather than derived from the ids,
+  // `"operator"` (the re-engage click) and `"opening"` (the answer owed to a message received out of
+  // hours) may overturn a dispensal, since both exist to overturn a deliberate silence. Declared rather than derived from the ids,
   // because a delayed redelivery of an old message looks the same by arithmetic and must not be
-  // answered twice. Required, so a new path cannot inherit `"operator"` by omission. `"transfer"`
+  // answered twice. Required, so a new path cannot inherit one of them by omission. `"transfer"`
   // is the closing line of a hand-over this turn completed: it overturns silences too, with no
   // handled ceiling, since the silence was the gate reading the conversation as the team's.
-  initiatedBy: "automatic" | "operator" | "transfer";
+  initiatedBy: ReplyInitiator | "transfer";
   // Messages this reply also answers without deciding the claim: an older message whose own turn
   // stood down as superseded, whose words the newer turn's model read. Written CLAIMED in the same
   // transaction once the claim is won, so a redelivery of one finds it answered. A message a row or a
@@ -306,6 +339,7 @@ export async function claimReplyBurst(params: {
         ? // NOTE: the one write that overturns a row: a DISPENSED row becomes CLAIMED because the
           // operator overruled the silence, while a CLAIMED row fails the `WHERE`, is not returned,
           // and the count below refuses the whole claim. The only place `reason` decides anything.
+          // The row takes the claim's date: the silence it overturns can be a night older.
           await db.$queryRaw<Array<{ message_id: number }>>`
           INSERT INTO "message_reply_claims"
                  ("tenant_id", "conversation_id", "message_id", "reason")
@@ -313,7 +347,8 @@ export async function claimReplyBurst(params: {
             FROM unnest(${ids}::int[]) AS m
            ORDER BY m
               ON CONFLICT ("conversation_id", "message_id") DO UPDATE
-                 SET "reason" = 'CLAIMED'::"ReplyClaimReason"
+                 SET "reason" = 'CLAIMED'::"ReplyClaimReason",
+                     "created_at" = EXCLUDED."created_at"
                WHERE "message_reply_claims"."reason" = 'DISPENSED'::"ReplyClaimReason"
            RETURNING "message_id"`
         : await db.$queryRaw<Array<{ message_id: number }>>`
@@ -409,7 +444,7 @@ export async function peekReplyClaim(params: {
   toMessageId: number;
   maxHandledAllowed: number | null;
   messageIds: readonly number[];
-  initiatedBy: "automatic" | "operator" | "transfer";
+  initiatedBy: ReplyInitiator | "transfer";
   base?: PrismaClient;
 }): Promise<ReplyClaimPeek> {
   const ids = [...new Set(params.messageIds)].sort((a, b) => a - b);
@@ -607,14 +642,13 @@ export function foreignReplyBoundary(
 ): number {
   let boundary = 0;
   for (const m of page) {
+    // A message under the platform's mark is nobody's answer: its author is "platform", not a person.
+    const by = outboundAuthor(m, opts.whatsappProvider);
     const somebodyElse =
-      m.senderType === "user" ||
-      (m.senderType === "agent_bot" &&
-        (opts.managedBotId === null || m.senderId !== opts.managedBotId)) ||
-      (m.senderType === null && phoneReplyMarked(m, opts.whatsappProvider));
+      by === "person" ||
+      (by === "agent_bot" &&
+        (opts.managedBotId === null || m.senderId !== opts.managedBotId));
     if (
-      (m.messageType === "outgoing" || m.messageType === "template") &&
-      !m.private &&
       // NOTE: a reaction is not a reply. The fork stores an operator's emoji react as a public
       // outgoing `user` message; same exclusion as `isHumanAgentMessage`.
       !m.isReaction &&
@@ -657,8 +691,7 @@ export interface SelectionState {
 // both, and so does `/reset`. A union rather than a flag, so the reply identity is required exactly
 // where the boundary is computed.
 export type SelectionPurpose =
-  | ({ purpose: "reply" } & ReplyIdentity)
-  | { purpose: "memory" };
+  ({ purpose: "reply" } & ReplyIdentity) | { purpose: "memory" };
 // The messages on the page still open for the question `purpose` names. Every gate that asks it
 // (the flush's burst, both supersede gates, the observer) calls this one function so they cannot
 // drift. `scalarFloor` is `max(last_handled, last_replied)` and decides below the per-message floor;

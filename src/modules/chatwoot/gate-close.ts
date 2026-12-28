@@ -1,4 +1,4 @@
-import type { HumanReplyRoute } from "./normalize";
+import type { TakeoverRoute } from "./normalize";
 
 // Why an ownership gate closed, in the one vocabulary every closing gate answers in. The webhook,
 // the debounce flush and the runtime's post-LLM recheck all ask `shouldBotHandle`, and two
@@ -7,8 +7,7 @@ import type { HumanReplyRoute } from "./normalize";
 // resolved, one still `pending` is held by another party's bot). The status rides along instead of
 // being re-read where the line is written, because a second query answers about another moment.
 export type GateCloseDetail =
-  | { outcome: "taken_over" }
-  | { outcome: "ownership_lost"; status: string };
+  { outcome: "taken_over" } | { outcome: "ownership_lost"; status: string };
 
 // The same word for the moment a person takes over by answering the customer. That transition
 // assigns nobody (no Chatwoot `User` behind a reply typed on the paired phone), so the next gate
@@ -17,12 +16,10 @@ export type GateCloseDetail =
 // rest of this vocabulary; a test walks `src` to hold that.
 export type HumanTakeoverDetail = {
   outcome: "taken_over";
-  via: HumanReplyRoute;
+  via: TakeoverRoute;
 };
 
-export function describeHumanTakeover(
-  via: HumanReplyRoute,
-): HumanTakeoverDetail {
+export function describeHumanTakeover(via: TakeoverRoute): HumanTakeoverDetail {
   return { outcome: "taken_over", via };
 }
 
@@ -42,12 +39,12 @@ export type TakeoverRefusal =
 
 export type RefusedTakeoverDetail = {
   outcome: "refused";
-  via: HumanReplyRoute;
+  via: TakeoverRoute;
   reason: TakeoverRefusal;
 };
 
 export function describeRefusedTakeover(
-  via: HumanReplyRoute,
+  via: TakeoverRoute,
   reason: TakeoverRefusal,
 ): RefusedTakeoverDetail {
   return { outcome: "refused", via, reason };

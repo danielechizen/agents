@@ -8,6 +8,7 @@ import {
 } from "@/api/lib/openapi";
 import { parseQueryText } from "@/api/lib/query-filters";
 import { confirmStepUp, STEP_UP_PASSWORD_DESCRIPTION } from "@/api/lib/step-up";
+import { uploadedFile } from "@/api/lib/uploaded-file";
 import { tenancyPlugin } from "@/api/middlewares/tenancy";
 import config from "@/config";
 import { requireDbId } from "@/lib/db-id";
@@ -37,6 +38,7 @@ import {
   updateAgentAndGrants,
 } from "@/modules/agents/service";
 import { exportAgent, importAgent } from "@/modules/agents/transfer";
+import { readAvailabilityConfig } from "@/modules/availability/away";
 import { listOutOfOfficeInboxes } from "@/modules/chatwoot/management";
 import {
   previewAgentStop,
@@ -49,6 +51,7 @@ import {
   guardrailHealthWindowStart,
   readGuardrailHealth,
 } from "@/modules/guardrails/health";
+import { readAgentGoogleIssues } from "@/modules/integrations/google-mcp/agent-health";
 import { listProviderModels } from "@/modules/models/service";
 import { getPlaygroundMedia } from "@/modules/playground/media";
 import {
@@ -501,13 +504,19 @@ export const agentsController = new Elysia({
       return {
         instance: instanceIdentity,
         agent,
-        effective: { limits: readLimitsConfig(agent.settings) },
+        effective: {
+          limits: readLimitsConfig(agent.settings),
+          availability: {
+            outOfHoursAction: readAvailabilityConfig(agent.settings)
+              .outOfHoursAction,
+          },
+        },
       };
     },
     {
       detail: doc(
         "Get agent",
-        "Returns one agent, with `agent.settings` as stored, which a PATCH sends back. `effective.limits`, read-only, is what the runtime enforces, an absent or `null` field read as its default: `maxToolCalls` 10, `maxHistoryTokens` none, `retrySilence` true, `allowJsonReply` false, `maxTurnsPerHour` 60 and `maxProactivePerDay` 10. A stored `0` on the last two means no limit.",
+        "Returns one agent, with `agent.settings` as stored, which a PATCH sends back. `effective`, read-only, is what the runtime enforces, an absent or `null` field read as its default: `limits` (`maxToolCalls` 10, `maxHistoryTokens` none, `retrySilence` true, `allowJsonReply` false, `maxTurnsPerHour` 60, `maxProactivePerDay` 10) and `availability.outOfHoursAction` (`answer_at_opening`). A `0` on the last two limits means no limit.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -536,6 +545,32 @@ export const agentsController = new Elysia({
       detail: doc(
         "Get guardrail health",
         "Counts the guardrail analyses that could not run for this agent in the recent window, with the most recent one and its error. A check counted here judged nothing, but the other direction may still have screened the turn, and a split output analysis can carry an error from one half and a violation from the other.",
+      ),
+      response: errors(400, 401, 403, 404),
+      requireRole: "TENANT_ADMIN",
+      params: t.Object({
+        id: t.String({
+          description: "Agent id, a BigInt encoded as a decimal string.",
+        }),
+      }),
+    },
+  )
+  // The Google Calendar integrations of this agent whose credential Google refused on its latest
+  // calls, for the editor's warning panel: a missing AI agent flag or a Workspace policy shows up
+  // only as Google's answer to a call, never in the configuration.
+  .get(
+    "/:id/google-health",
+    async ({ tenantContext, params }) => ({
+      instance: instanceIdentity,
+      issues: await readAgentGoogleIssues(
+        ctxOrThrow(tenantContext),
+        requireDbId(params.id),
+      ),
+    }),
+    {
+      detail: doc(
+        "Get Google credential health",
+        "Lists this agent's Google Calendar integrations whose credential Google refused on its latest calls in seven days, with the cause: token_refused, service_disabled, admin_blocked, access_denied, agent_policy (held for a person's approval) or approval_refused (held after it was approved). approval_expiring and approval_expired go by the approval's estimated end, in expiresAt.",
       ),
       response: errors(400, 401, 403, 404),
       requireRole: "TENANT_ADMIN",
@@ -1313,7 +1348,7 @@ export const agentsController = new Elysia({
         ...(await runPlaygroundTranscribe({
           ctx,
           agentId: requireDbId(params.id),
-          file: b.file,
+          file: uploadedFile(b.file),
           overrides: parseDraft(b.draft),
         })),
       };
@@ -1364,7 +1399,7 @@ export const agentsController = new Elysia({
         ...(await runPlaygroundAudioTurn({
           ctx,
           agentId: requireDbId(params.id),
-          file: b.file,
+          file: uploadedFile(b.file),
           threadId: b.threadId,
           overrides,
           forceAudio: b.forceAudio === "true",
@@ -1438,7 +1473,7 @@ export const agentsController = new Elysia({
         ...(await runPlaygroundExtract({
           ctx,
           agentId: requireDbId(params.id),
-          file: b.file,
+          file: uploadedFile(b.file),
           threadId: b.threadId,
           overrides: parseDraft(b.draft),
         })),
@@ -1498,7 +1533,7 @@ export const agentsController = new Elysia({
         ...(await runPlaygroundFileTurn({
           ctx,
           agentId: requireDbId(params.id),
-          file: b.file,
+          file: uploadedFile(b.file),
           threadId: b.threadId,
           overrides,
           forceAudio: b.forceAudio === "true",

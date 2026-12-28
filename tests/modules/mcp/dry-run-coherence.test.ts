@@ -48,8 +48,7 @@ type Case = { args: Record<string, unknown>; why: string };
 // covering its tool. So every row shaped that way carries what was measured on a row that EXISTS,
 // and the test below refuses a new one without it.
 type Row =
-  | (Case & { also?: Case[]; pastOwnership?: string })
-  | { skip: string };
+  (Case & { also?: Case[]; pastOwnership?: string }) | { skip: string };
 
 const TABLE: Record<string, Row> = {
   agent_clone: {
@@ -370,6 +369,12 @@ const TABLE: Record<string, Row> = {
     why: "instance does not exist",
     pastOwnership:
       "measured on an integration GRANTED to an agent: the grant cascades.",
+  },
+  integration_switch: {
+    args: { integration_id: NOPE, to: "GOOGLE_CALENDAR_MCP" },
+    why: "instance does not exist",
+    pastOwnership:
+      "the preview and the apply run the same review (calendar-switch.ts); the apply adds only the confirmation of a missing permission, which the preview lists.",
   },
   integration_update: {
     args: { integration_id: NOPE, name: "x" },

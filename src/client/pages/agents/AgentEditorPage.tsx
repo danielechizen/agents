@@ -117,6 +117,10 @@ import {
   PROTECTED_LABELS_MAX,
   WRITABLE_ATTRIBUTES_MAX,
 } from "@/modules/agents/tool-guidance";
+import {
+  type OutOfHoursChoice,
+  readAvailabilityConfig,
+} from "@/modules/availability/away";
 import type { Schedule } from "@/modules/business-hours/hours";
 import {
   CHANNEL_REDIRECT_DEFAULTS,
@@ -386,6 +390,11 @@ type Agent = NonNullable<AgentResp["data"]>["agent"];
 // Derived, never hand-declared (docs/eden-treaty.md): a mirrored interface drifts the moment the
 // controller adds a field, and a missing `lastError` (the part that names the vendor's refusal)
 // leaves the warning it feeds with generic advice about a cause the server already identified.
+type GoogleHealthResp = NonNullable<
+  Awaited<
+    ReturnType<ReturnType<typeof api.api.v1.agents>["google-health"]["get"]>
+  >["data"]
+>;
 type GuardrailHealthResp = NonNullable<
   Awaited<
     ReturnType<
@@ -592,6 +601,7 @@ function readBehaviorState(a: Agent) {
   const tg = (s.toolGuidance ?? {}) as Record<string, unknown>;
   const ac = (s.attributeContext ?? {}) as Record<string, unknown>;
   const av = (s.availability ?? {}) as Record<string, unknown>;
+  const savedAvailability = readAvailabilityConfig(s);
   const ca = (s.contactAuth ?? {}) as Record<string, unknown>;
   const caRule = readContactAuthRuleForm(ca.rule);
 
@@ -641,6 +651,10 @@ function readBehaviorState(a: Agent) {
     settings: s,
     awayEnabled: av.enabled === true,
     awayMessage: str(av.awayMessage),
+    outOfHours: {
+      action: savedAvailability.outOfHoursAction,
+      unconfirmed: savedAvailability.outOfHoursUnconfirmed,
+    },
     debounce: {
       enabled: typeof d.enabled === "boolean" ? d.enabled : true,
       windowSeconds: num(d.windowSeconds) || "15",
@@ -991,6 +1005,10 @@ function AgentEditor() {
   const [businessHoursId, setBusinessHoursId] = useState("");
   const [awayEnabled, setAwayEnabled] = useState(false);
   const [awayMessage, setAwayMessage] = useState("");
+  const [outOfHours, setOutOfHours] = useState<OutOfHoursChoice>({
+    action: "answer_at_opening",
+    unconfirmed: false,
+  });
   const [followUpHoursId, setFollowUpHoursId] = useState("");
   const [debounce, setDebounce] = useState({
     enabled: true,
@@ -1845,6 +1863,7 @@ function AgentEditor() {
       setBusinessHoursId(b.businessHoursId);
       setAwayEnabled(b.awayEnabled);
       setAwayMessage(b.awayMessage);
+      setOutOfHours(b.outOfHours);
       setFollowUpHoursId(b.followUpHoursId);
       setDebounce(b.debounce);
       setStt(b.stt);
@@ -1900,6 +1919,7 @@ function AgentEditor() {
     setBusinessHoursId(b.businessHoursId);
     setAwayEnabled(b.awayEnabled);
     setAwayMessage(b.awayMessage);
+    setOutOfHours(b.outOfHours);
     setFollowUpHoursId(b.followUpHoursId);
     setDebounce(b.debounce);
     setStt(b.stt);
@@ -2160,7 +2180,11 @@ function AgentEditor() {
   // read at `now`, so a window that closed between two reads is not an edit.
   function behaviorStateOf(f: SnapForm, now: Date): BehaviorState {
     return {
-      availability: { awayEnabled: f.awayEnabled, awayMessage: f.awayMessage },
+      availability: {
+        awayEnabled: f.awayEnabled,
+        awayMessage: f.awayMessage,
+        outOfHours: f.outOfHours,
+      },
       debounce: f.debounce,
       stt: f.stt,
       contactAuth: f.contactAuth,
@@ -2206,6 +2230,7 @@ function AgentEditor() {
     const {
       awayEnabled,
       awayMessage,
+      outOfHours,
       debounce,
       stt,
       contactAuth,
@@ -2230,7 +2255,12 @@ function AgentEditor() {
       otherInboxes,
     } = f;
     return {
-      availability: { enabled: awayEnabled, awayMessage: awayMessage.trim() },
+      availability: {
+        enabled: awayEnabled,
+        awayMessage: awayMessage.trim(),
+        outOfHoursAction: outOfHours.action,
+        ...(outOfHours.unconfirmed ? { outOfHoursUnconfirmed: true } : {}),
+      },
       debounce: {
         enabled: debounce.enabled,
         windowSeconds: Number(debounce.windowSeconds) || 15,
@@ -2421,6 +2451,7 @@ function AgentEditor() {
     businessHoursId: typeof businessHoursId;
     awayEnabled: boolean;
     awayMessage: string;
+    outOfHours: OutOfHoursChoice;
     followUpHoursId: typeof followUpHoursId;
     debounce: typeof debounce;
     stt: typeof stt;
@@ -2467,6 +2498,7 @@ function AgentEditor() {
     businessHoursId,
     awayEnabled,
     awayMessage,
+    outOfHours,
     followUpHoursId,
     debounce,
     stt,
@@ -2531,6 +2563,7 @@ function AgentEditor() {
       businessHoursId: b.businessHoursId,
       awayEnabled: b.awayEnabled,
       awayMessage: b.awayMessage,
+      outOfHours: b.outOfHours,
       followUpHoursId: b.followUpHoursId,
       debounce: b.debounce,
       stt: b.stt,
@@ -2863,6 +2896,31 @@ function AgentEditor() {
       alive = false;
     };
   }, [id, guardrailsOn, serverSyncTick]);
+
+  // Google's refusals of this agent's calendar credentials, read from the calls Google answered:
+  // same snapshot rule as the guardrail reading above.
+  const [googleHealth, setGoogleHealth] = useState<GoogleHealthResp | null>(
+    null,
+  );
+  useEffect(() => {
+    if (!id || serverSyncTick === 0) {
+      setGoogleHealth(null);
+      return;
+    }
+    let alive = true;
+    api.api.v1
+      .agents({ id })
+      ["google-health"].get()
+      .then(({ data }) => {
+        if (alive) setGoogleHealth(data ?? null);
+      })
+      .catch(() => {
+        if (alive) setGoogleHealth(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [id, serverSyncTick]);
 
   // Chatwoot's OWN out-of-hours reply, on the inboxes this agent is bound to. Same snapshot rule as
   // the reading above, and live on the server rather than read off the inbox mirror: the mirror is
@@ -3235,6 +3293,7 @@ function AgentEditor() {
     embeddingCredentialRef,
     langfuseCredentialRef,
     mcpConnections: grantedMcpConnections,
+    googleCredentialIssues: googleHealth?.issues,
     redirectEnabled: channelRedirect.enabled,
     redirectEntryInboxId: channelRedirect.entryInboxId,
     redirectWidgetInboxId: channelRedirect.widgetInboxId,
@@ -3350,6 +3409,7 @@ function AgentEditor() {
       guardrailWindowHours: guardrailHealth?.windowHours ?? 24,
       guardrailLastError: guardrailHealth?.lastError ?? "",
       formatWhen: (iso) => formatRelativeTime(iso, i18n.language),
+      formatDate: (iso) => new Date(iso).toLocaleDateString(i18n.language),
       watcher,
     });
   }
@@ -3685,6 +3745,7 @@ function AgentEditor() {
     setBusinessHoursId(b.businessHoursId);
     setAwayEnabled(b.awayEnabled);
     setAwayMessage(b.awayMessage);
+    setOutOfHours(b.outOfHours);
     setFollowUpHoursId(b.followUpHoursId);
     setDebounce(b.debounce);
     setStt(b.stt);
@@ -3800,12 +3861,13 @@ function AgentEditor() {
     force ? { settingsMode: "replace" as const } : {};
 
   // A 409 means another writer advanced the agent since we loaded. Surface the banner + stash a retry
-  // that re-runs the SAME save forcing the overwrite. Returns true when handled (caller stops).
+  // that re-runs the SAME save forcing the overwrite. Returns true when handled (caller stops). A 409
+  // that names a field is about that value, and forcing the save would be refused again.
   function handleConflict(
     err: { status?: number } | null | undefined,
     retry: () => void,
   ): boolean {
-    if (err && err.status === 409) {
+    if (err && err.status === 409 && !readRefusal(err)?.field) {
       setConflictRetry(() => retry);
       setStaleNotice(true);
       showToast(
@@ -5830,6 +5892,8 @@ function AgentEditor() {
                 setAwayEnabled={setAwayEnabled}
                 awayMessage={awayMessage}
                 setAwayMessage={setAwayMessage}
+                outOfHours={outOfHours}
+                setOutOfHours={setOutOfHours}
                 followUpHoursId={followUpHoursId}
                 setFollowUpHoursId={setFollowUpHoursId}
                 debounce={debounce}

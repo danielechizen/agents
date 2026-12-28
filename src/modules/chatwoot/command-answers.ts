@@ -25,6 +25,14 @@ const RESET_PARTS = {
     en: "summary for other inboxes",
     es: "resumen para otras bandejas",
   },
+  "resposta na abertura do horário": {
+    en: "answer at the opening",
+    es: "respuesta en la apertura del horario",
+  },
+  "abertura da conversa para a equipe": {
+    en: "opening the conversation for the team",
+    es: "apertura de la conversación para el equipo",
+  },
   "follow-up de redirecionamento": {
     en: "redirect follow-up",
     es: "seguimiento de redirección",
@@ -58,10 +66,7 @@ export type ResetPart = keyof typeof RESET_PARTS;
 
 // Why the agent does not answer after a `/reset`, when it does not.
 export type ResetHeldBack =
-  | "disabled"
-  | "disabled-held"
-  | "still-replying"
-  | "taken-over";
+  "disabled" | "disabled-held" | "still-replying" | "taken-over";
 
 interface CommandTexts {
   // `/teste`

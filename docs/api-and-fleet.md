@@ -163,13 +163,15 @@ The value appears in no read, MCP preview or diff, audit row, delivery record or
 
 TENANT_ADMIN, RLS-scoped, keyset paginated by id desc (same shape as `/v1/logs`). Added by issue #305: before it there was no delivery-facing route at all, so watching for events that never arrived meant reading `outbound_webhook_deliveries` in Postgres — a table whose columns the worker owns and changes without a deprecation window.
 
-- `GET /webhooks/deliveries` — filters `status` (`PENDING|SENDING|DELIVERED|DEAD`, unknown → 400), `subscriptionId`, `event`, `since`/`until`, `limit` (default 50, max 200), `cursor`. `status=DEAD` is the dead-letter view.
+- `GET /webhooks/deliveries` — filters `status` (`PENDING|SENDING|DELIVERED|DEAD`, unknown → 400), `subscriptionId`, `event`, `since`/`until`, `limit` (default 50, max 200), `cursor`. `status=DEAD` is the dead-letter view. A page filtered by `status` alone costs a page whatever the size of the ledger (tenancy.md, "A scoped read cannot index an enum column"). `event`, `subscriptionId`, `since` and `until` have no index in that order: when few rows pass them, the read walks the tenant's rows, those of the status when one is given.
 - `GET /webhooks/deliveries/:id` — one delivery.
 - `POST /webhooks/deliveries/:id/requeue` — put a **DEAD** delivery back in the worker's queue.
 
 **The payload never crosses this surface.** It is the tenant's own data, it does not go through the PII scrub `execution_logs` rows get at write, and the subscriber already receives it at their endpoint — the ledger answers whether the event arrived, not what was in it. Same call as the dead-delivery alert line (#325).
 
 **A payload can have a period** (`contentRetentionDays` on the subscription, off by default): past it the payload of a finished delivery is cleared, `contentClearedAt` says when, and a requeue of it is refused with that reason (logs.md, "Content retention").
+
+**A finished delivery leaves the ledger**: 7 days after it was delivered for a `heartbeat`, `FLOWLOG_RETENTION_DAYS` after it ended for every other one, or the subscription's `contentRetentionDays` when that is longer (logs.md, "Retention"). From then on its id answers 404, a requeue included.
 
 **Requeue semantics.** `status` → `PENDING`, `attempts` → **0**, `nextAttemptAt` and `firstAttemptAt` → null, `lastError` kept. The reset is what makes it a requeue: `finalizeFailure` gives up at the subscription's attempts and retry window, so a row put back with its old count dies on its first post while the same row at 0 earns the full ladder. The requeue also ends a pause of the subscription, and the deliveries waiting on it go out too. The count it died at survives in the `webhook` flow-log line. Only `DEAD` is accepted, and the guard is the `status: "DEAD"` in the update's own `where` rather than a branch above it: `SENDING` means a POST is in flight and a second claim would deliver it twice, `PENDING` is already queued, and replaying a `DELIVERED` event is a different promise. Any other status is refused with 409 naming it. The requeue writes one `info` `webhook` flow-log line (`action: "requeued"`, `attemptsBefore`, `subscriptionEnabled`) — `info` never pages, since `dispatchAlertsForEvent` only routes `warn`/`error`.
 

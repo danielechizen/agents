@@ -116,12 +116,31 @@ export type ConfigIssueKey =
   // agent, which reads a schedule Chatwoot cannot see, serves the customer through it.
   | "outOfHoursBoth"
   | "outOfHoursChatwoot"
+  // What the agent does with a message received out of hours was chosen by the upgrade, and nobody has
+  // confirmed or changed it.
+  | "outOfHoursUnconfirmed"
   | "textCap"
   // The tenant's Langfuse credential, and the credential of an MCP connection granted to this agent,
   // when the current ENCRYPTION_KEY cannot decrypt them. Raised for that state only: tracing is
   // optional, and an MCP connection's other states are its own editor's to report.
   | "langfuse"
-  | "mcpCredential";
+  | "mcpCredential"
+  // A Google Calendar integration this agent is granted whose credential Google refused on its
+  // latest calls: the OAuth client without the AI agent flag, the MCP service off, a Workspace admin
+  // block, or every write held for a person's approval. Observed from the calls, not deduced.
+  | "googleCredential"
+  | "googleApproval";
+
+// Why Google refuses a credential, as the recorded calls tell it (google-mcp/usage.ts).
+export type GoogleCredentialProblemKey =
+  | "token_refused"
+  | "service_disabled"
+  | "admin_blocked"
+  | "access_denied"
+  | "agent_policy"
+  | "approval_refused"
+  | "approval_expiring"
+  | "approval_expired";
 
 export interface ConfigIssue {
   key: ConfigIssueKey;
@@ -179,6 +198,12 @@ export interface ConfigIssue {
   inboxNames?: string[];
   // For "decisionsRuleNotGranted": the tools the rules run that the agent is not granted, by name.
   tools?: string[];
+  // For "googleCredential": what Google refuses, the integration and the credential it uses.
+  googleProblem?: GoogleCredentialProblemKey;
+  // For "googleApproval": the estimated date the permission saved in Google lapses.
+  approvalExpiresAt?: string;
+  integrationName?: string;
+  credentialName?: string;
 }
 
 // Whether the warning row can offer an action. Everything else in this list has a fix the editor can
@@ -355,6 +380,15 @@ export interface ConfigHealthInput {
   // The MCP connections this agent is granted tools of, enabled, with their credential refs ("" for
   // none). Judged like the Langfuse ref: only an undecryptable credential raises `mcpCredential`.
   mcpConnections?: { name: string; credentialRef: string }[];
+  // The granted Google Calendar integrations whose credential Google currently refuses, read from
+  // the recorded calls (the server's reading; the editor fetches the same list).
+  googleCredentialIssues?: {
+    integrationName: string;
+    credentialName: string;
+    vaultId: string;
+    problem: GoogleCredentialProblemKey;
+    expiresAt?: string;
+  }[];
   // WhatsApp→web-chat redirect: enabled but missing one of the two required inboxes → it cannot run.
   redirectEnabled?: boolean;
   redirectEntryInboxId?: string;
@@ -479,6 +513,8 @@ export const VOICE_AGENT_ISSUES: ReadonlySet<string> = new Set([
   "embedding",
   "textCap",
   "mcpCredential",
+  "googleCredential",
+  "googleApproval",
 ]);
 
 export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
@@ -1201,6 +1237,19 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
       });
     }
   }
+  for (const g of input.googleCredentialIssues ?? []) {
+    // A permission near or past its estimated end stops nothing: Google is still asked every time.
+    const lapsing =
+      g.problem === "approval_expiring" || g.problem === "approval_expired";
+    issues.push({
+      key: lapsing ? "googleApproval" : "googleCredential",
+      tab: "tools",
+      googleProblem: g.problem,
+      ...(g.expiresAt ? { approvalExpiresAt: g.expiresAt } : {}),
+      integrationName: g.integrationName,
+      credentialName: g.credentialName,
+    });
+  }
   // Redirect is on but one of its two required inboxes is unset → the funnel is inert. Deep-link to the
   // Redirect tab's entry section so the operator can complete it (the runtime already no-ops meanwhile).
   if (
@@ -1242,6 +1291,18 @@ export function computeConfigIssues(input: ConfigHealthInput): ConfigIssue[] {
       // screen — but every move the operator can make from this console starts there.
       sectionId: "availability",
       inboxNames: outOfOffice.map((i) => i.name),
+    });
+  }
+  // Asked only of an agent whose schedule closes: with none, the choice has nothing to act on.
+  if (
+    !input.agentMonitoring &&
+    scheduleCanClose(input.savedSchedule) &&
+    readAvailabilityConfig(input.settings).outOfHoursUnconfirmed
+  ) {
+    issues.push({
+      key: "outOfHoursUnconfirmed",
+      tab: "behavior",
+      sectionId: "availability",
     });
   }
   // Last: these are about text already in the row, not about a feature that cannot run, so they read

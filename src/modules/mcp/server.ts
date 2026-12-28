@@ -45,6 +45,11 @@ import { APPROVAL_TTL_HOURS } from "@/modules/documents/templates";
 import { EXPERIMENT_WEIGHT_RANGE } from "@/modules/experiments/service";
 import { FLOW_LEVELS, SELECTABLE_STAGES } from "@/modules/flowlog/stages";
 import { ALERT_CATEGORIES } from "@/modules/instance-health/categories";
+import {
+  type CalendarType,
+  LEGACY_CALENDAR_TYPE,
+  MCP_CALENDAR_TYPE,
+} from "@/modules/integrations/google-calendar-paths";
 import { mcpHeadersArg } from "@/modules/mcp-connections/headers";
 import {
   runPlaygroundAudioTurn,
@@ -367,6 +372,7 @@ import {
   alertChannelUpdate,
   integrationCreate,
   integrationDelete,
+  integrationSwitch,
   integrationUpdate,
   type WebhookHeaderArg,
   webhookCreate,
@@ -485,8 +491,8 @@ export interface McpPlaygroundAttachment {
 // Builds a File from an MCP playground attachment so it can flow through the SAME audio/file turn
 // the UI uses. The model supplies bytes inline (`data_base64`, also accepts a full `data:` URL) or a
 // remote `url` (anti-SSRF + https-only, no redirects). The explicit `mime` is honored verbatim
-// (we construct the File directly, so unlike the multipart path Bun does not re-derive it from the
-// filename). NEVER carries a secret — media only.
+// (we construct the File directly, so unlike an uploaded one it does not pass through `uploadedFile`,
+// which reads the type from the name). NEVER carries a secret — media only.
 export async function mcpAttachmentToFile(
   att: McpPlaygroundAttachment,
 ): Promise<File> {
@@ -1837,7 +1843,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "proactive_message_list",
       {
         description:
-          "List an agent's proactive messages: what an external system fires by key through a GENERIC integration's receptor, sent as an approved WhatsApp template.",
+          "List an agent's proactive messages: what an external system fires by key through a GENERIC integration's receptor, as a template or a text.",
         inputSchema: { agent_id: z.string() },
       },
       async (args: { agent_id: string }, eff) =>
@@ -1850,7 +1856,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "proactive_message_inboxes",
       {
         description:
-          "An agent's inboxes for a proactive message: whether each can send a template (official WhatsApp API only), and its templates.",
+          "An agent's inboxes for a proactive message: what each sends, to whom, the ban risk, its templates.",
         inputSchema: { agent_id: z.string() },
       },
       async (args: { agent_id: string }, eff) =>
@@ -3396,7 +3402,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "integration_update",
       {
         description:
-          'Update an integration instance (name, enabled, config, credentials, inbound auth). credential_ref/inbound_secret_ref are vault entry NAMES (null clears). content_retention_days clears received content that old, for good. Previews a diff and applies NOTHING unless dry_run is false. The `config` shape depends on catalogType. GOOGLE_CALENDAR: {calendarIds(allowlist of calendar ids the agent may operate on; empty ⇒ the tools refuse until one is picked), blockingCalendarIds(calendars only RESPECTED by availability, never operated on, e.g. holidays/closures; EVERY event on them blocks slots; max 10, availability refuses beyond that), calendarLabels(id→name), timeZone(IANA), businessHoursId(the BusinessHours profile bounding bookable slots; empty ⇒ no time-of-day limit), slotDurationMinutes, slotGranularityMinutes, createMeetLink(default true: calendar_create_event asks Google for a Meet room and returns its meetLink; set false when the calendar is a pure busy-block), inviteCustomer("contact"|"agent"; absent ⇒ off), appointmentReminders:{enabled,offsetsHours(array of hours-before-start, e.g. [24,1]),askConfirmationOnLast}}. GOOGLE_DRIVE: {folderId, folderName}. GOOGLE_SHEETS: {spreadsheetId, sheetId(numeric tab gid)}.',
+          'Update an integration instance (name, enabled, config, credentials, inbound auth). credential_ref/inbound_secret_ref are vault entry NAMES (null clears). content_retention_days clears received content that old, for good. Previews a diff and applies NOTHING unless dry_run is false. The `config` shape depends on catalogType. GOOGLE_CALENDAR_MCP and GOOGLE_CALENDAR (legacy): {calendarIds(allowlist of calendar ids the agent may operate on; empty ⇒ the tools refuse until one is picked), blockingCalendarIds(calendars only RESPECTED by availability, never operated on, e.g. holidays/closures; EVERY event on them blocks slots; max 10, availability refuses beyond that), calendarLabels(id→name), timeZone(IANA), businessHoursId(the BusinessHours profile bounding bookable slots; empty ⇒ no time-of-day limit), slotDurationMinutes, slotGranularityMinutes, createMeetLink(default true: calendar_create_event asks Google for a Meet room and returns its meetLink; set false when the calendar is a pure busy-block), inviteCustomer("contact"|"agent"; absent ⇒ off), appointmentReminders:{enabled,offsetsHours(array of hours-before-start, e.g. [24,1]),askConfirmationOnLast}}. GOOGLE_DRIVE: {folderId, folderName}. GOOGLE_SHEETS: {spreadsheetId, sheetId(numeric tab gid)}.',
         inputSchema: {
           integration_id: z.string(),
           name: z.string().optional(),
@@ -3425,6 +3431,31 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
         },
         eff,
       ) => writeContent(await integrationUpdate(eff, args)),
+    );
+
+    registerTenantTool(
+      server,
+      principal,
+      "integration_switch",
+      {
+        description:
+          "Switch a Google Calendar integration to the other type, `to`, with every one of its type that shares an agent. Towards GOOGLE_CALENDAR_MCP the connection test has to pass. When missingApproval is not empty, applying needs confirm_missing_permission. Towards GOOGLE_CALENDAR, MCP bookings moved go to the team. Previews and applies NOTHING unless dry_run is false.",
+        inputSchema: {
+          integration_id: z.string(),
+          to: z.enum([LEGACY_CALENDAR_TYPE, MCP_CALENDAR_TYPE]),
+          confirm_missing_permission: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+        },
+      },
+      async (
+        args: {
+          integration_id: string;
+          to: CalendarType;
+          confirm_missing_permission?: boolean;
+          dry_run?: boolean;
+        },
+        eff,
+      ) => writeContent(await integrationSwitch(eff, args)),
     );
 
     registerTenantTool(
@@ -4034,7 +4065,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
             })
             .optional()
             .describe(
-              `Silent retry when it may pass, same Idempotency-Key per tap: the route must be idempotent. Default on, ${ACTION_RETRY_DEFAULT.attempts} calls, ${ACTION_RETRY_DEFAULT.windowSeconds} s.`,
+              `Silent retry when it may pass, same Idempotency-Key per tap: the route must be idempotent. Default on, ${ACTION_RETRY_DEFAULT.attempts} calls, ${ACTION_RETRY_DEFAULT.windowSeconds} s, or as stored.`,
             ),
           on_failure: z
             .object({
@@ -4043,7 +4074,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
             })
             .optional()
             .describe(
-              "After the last failure: labels, team (not while a person holds it). Default none.",
+              "After the last failure: labels, team (not while a person holds it). Default none, or as stored.",
             ),
           reply_success: z.string(),
           reply_failure: z.string(),
@@ -4060,6 +4091,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       inbox_id: z.string().optional(),
       description: z.string().optional(),
       template: proactiveTemplateArg.optional(),
+      text: z.string().optional(),
       options: z.array(proactiveOptionArg).optional(),
       answer_window_hours: z
         .number()
@@ -4076,7 +4108,7 @@ export function buildMcpServer(principal: VerifiedToken): McpServer {
       "proactive_message_create",
       {
         description:
-          "Register a proactive message on an agent. key (unique in the workspace) is what the external system sends as `message`. template names an approved template of inbox_id. body_fields/header_fields map each variable, in order, to a dispatch data field, button_fields one per button (the field ending a dynamic URL, else empty). options: one per quick-reply button, behavior `agent` (default) or `action` (a fixed tool run, no model). Creates NOTHING unless dry_run is false.",
+          "Register a proactive message on an agent. key (unique in the workspace) is what the external system sends as `message`. inbox_id decides template or text (with {{data.<field>}}). template: an approved one, body_fields/header_fields map each variable, in order, to a dispatch data field, button_fields one per button (the field ending a dynamic URL, else empty). options: one per quick-reply button, behavior `agent` (default) or `action` (a fixed tool run, no model). Creates NOTHING unless dry_run is false.",
         inputSchema: { agent_id: z.string(), ...proactiveWriteArgs },
       },
       async (

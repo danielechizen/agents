@@ -24,7 +24,11 @@ import { replyKeyOf } from "./constants";
 import { channelErrorCode } from "./error-code";
 import { type LoadChatwootClientDeps, loadChatwootClient } from "./instance";
 import { literalForChatwoot } from "./liquid";
-import { chatwootMessageListLength, parseChatwootMessages } from "./messages";
+import {
+  chatwootMessageListLength,
+  outboundAuthor,
+  parseChatwootMessages,
+} from "./messages";
 import { parseLiveConversation, shouldBotHandle } from "./normalize";
 import { reconcileMirrorFromLive } from "./reconcile";
 import type { NormalizedChatwootEvent } from "./types";
@@ -81,11 +85,7 @@ const ACCOUNT_ERROR_CODES = new Set([
 const RATE_LIMIT_ERROR_CODES = new Set(["4", "80007", "130429", "131056"]);
 
 export type ChannelFailureClass =
-  | "media"
-  | "delivery"
-  | "account"
-  | "rate_limit"
-  | "unknown";
+  "media" | "delivery" | "account" | "rate_limit" | "unknown";
 
 // The delay before a resend: short for a generic refusal, which Meta answers with "try again", and
 // longer for a throughput ceiling, which needs time to pass before the same send can land.
@@ -131,11 +131,7 @@ export function replacedMessageId(sendId: string | null): number | null {
 
 // What `handleChannelFailure` did about a refusal, as its `channel_error` line records it.
 export type ChannelFailureAction =
-  | "text_fallback"
-  | "resend"
-  | "not_resent"
-  | "no_text"
-  | "none";
+  "text_fallback" | "resend" | "not_resent" | "no_text" | "none";
 
 export interface ChannelFailure {
   messageId: number;
@@ -398,12 +394,13 @@ export function newerThanFailure(
   );
   if (after.some((m) => m.messageType === "incoming"))
     return "the customer wrote after the failed reply";
-  const sent = after.filter(
-    (m) => m.messageType === "outgoing" || m.messageType === "template",
-  );
-  if (sent.some((m) => m.senderType === "agent_bot"))
+  // A message under the platform's mark answers nothing, so the refused reply is still owed.
+  const authors = after
+    .map((m) => outboundAuthor(m, null))
+    .filter((by) => by !== null && by !== "platform");
+  if (authors.includes("agent_bot"))
     return "the bot already sent something newer";
-  if (sent.length > 0) return "a person already sent something newer";
+  if (authors.length > 0) return "a person already sent something newer";
   return null;
 }
 

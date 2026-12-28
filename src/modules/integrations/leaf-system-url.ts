@@ -3,13 +3,7 @@
 // `/api` or `/api/v2`. A slash already stored is still stripped at call time.
 
 export type LeafSystemUrlProblem =
-  | "empty"
-  | "invalid"
-  | "https"
-  | "slash"
-  | "userinfo"
-  | "query"
-  | "api";
+  "empty" | "invalid" | "https" | "slash" | "userinfo" | "query" | "api";
 
 export function leafSystemUrlProblem(
   raw: unknown,
